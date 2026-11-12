@@ -191,8 +191,99 @@ def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> di
     report.update(_storage_report(s, tables, schema, limit))
     report["partitions"] = _partition_report(s, flt_t, sch_args, limit)
     skipped: list[dict[str, str]] = []
+    report["fk_type_mismatch"] = fk_type_mismatch_report(s, schema, limit, skipped)
+    report.update(column_collation_report(s, schema, limit, skipped))
     report["stale_histograms"] = _stale_histogram_report(s, schema, limit, skipped)
     return {"schema": schema, "tables_checked": len(tables), "skipped_checks": skipped, **report}
+
+
+def _missing_section(name: str, reason: str, skipped: list[dict[str, str]]) -> dict[str, Any]:
+    skipped.append({"check": name, "reason": reason})
+    return {"available": False, "reason": reason, "count": 0, "truncated": False, "items": []}
+
+
+def fk_type_mismatch_report(
+    s: Session, schema: str | None, limit: int, skipped: list[dict[str, str]]
+) -> dict[str, Any]:
+    """Foreign keys whose child and parent columns differ in type, signedness or collation.
+
+    One catalog query (KEY_COLUMN_USAGE joined to COLUMNS for the child and the parent
+    column); fail-soft into ``skipped``.
+    """
+    args: list[Any] = list(SYSTEM_SCHEMAS)
+    flt = ""
+    if schema:
+        flt = " AND k.TABLE_SCHEMA = %s"
+        args.append(schema)
+    try:
+        rows = s.all(
+            f"""SELECT k.TABLE_SCHEMA AS child_schema, k.TABLE_NAME AS child_table,
+                       k.COLUMN_NAME AS child_column, k.CONSTRAINT_NAME AS constraint_name,
+                       k.REFERENCED_TABLE_SCHEMA AS parent_schema,
+                       k.REFERENCED_TABLE_NAME AS parent_table,
+                       k.REFERENCED_COLUMN_NAME AS parent_column,
+                       cc.DATA_TYPE AS child_data_type, cc.COLUMN_TYPE AS child_column_type,
+                       cc.CHARACTER_MAXIMUM_LENGTH AS child_length,
+                       cc.COLLATION_NAME AS child_collation,
+                       pc.DATA_TYPE AS parent_data_type, pc.COLUMN_TYPE AS parent_column_type,
+                       pc.CHARACTER_MAXIMUM_LENGTH AS parent_length,
+                       pc.COLLATION_NAME AS parent_collation
+                FROM information_schema.KEY_COLUMN_USAGE k
+                JOIN information_schema.COLUMNS cc
+                  ON cc.TABLE_SCHEMA = k.TABLE_SCHEMA AND cc.TABLE_NAME = k.TABLE_NAME
+                 AND cc.COLUMN_NAME = k.COLUMN_NAME
+                JOIN information_schema.COLUMNS pc
+                  ON pc.TABLE_SCHEMA = k.REFERENCED_TABLE_SCHEMA
+                 AND pc.TABLE_NAME = k.REFERENCED_TABLE_NAME
+                 AND pc.COLUMN_NAME = k.REFERENCED_COLUMN_NAME
+                WHERE k.REFERENCED_TABLE_NAME IS NOT NULL
+                  AND k.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt}
+                ORDER BY k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION
+                LIMIT 50000""",
+            args,
+        )
+    except pymysql.err.MySQLError as exc:
+        return _missing_section(
+            "fk_type_mismatch",
+            f"information_schema.KEY_COLUMN_USAGE: {exc.args[-1] if exc.args else exc}",
+            skipped,
+        )
+    return advisor.fk_type_mismatch_section(rows, limit)
+
+
+def column_collation_report(
+    s: Session, schema: str | None, limit: int, skipped: list[dict[str, str]]
+) -> dict[str, Any]:
+    """column_collation_drift and utf8mb3_columns sections from one COLUMNS query."""
+    args: list[Any] = list(SYSTEM_SCHEMAS)
+    flt = ""
+    if schema:
+        flt = " AND c.TABLE_SCHEMA = %s"
+        args.append(schema)
+    try:
+        rows = s.all(
+            f"""SELECT c.TABLE_SCHEMA AS TABLE_SCHEMA, c.TABLE_NAME AS TABLE_NAME,
+                       c.COLUMN_NAME AS COLUMN_NAME, c.COLUMN_TYPE AS COLUMN_TYPE,
+                       c.CHARACTER_SET_NAME AS CHARACTER_SET_NAME,
+                       c.COLLATION_NAME AS COLLATION_NAME, t.TABLE_COLLATION AS TABLE_COLLATION
+                FROM information_schema.COLUMNS c
+                JOIN information_schema.TABLES t
+                  ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+                WHERE t.TABLE_TYPE = 'BASE TABLE' AND c.COLLATION_NAME IS NOT NULL
+                  AND (c.COLLATION_NAME <> t.TABLE_COLLATION
+                       OR c.CHARACTER_SET_NAME IN ('utf8', 'utf8mb3'))
+                  AND c.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt}
+                ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION
+                LIMIT 50000""",
+            args,
+        )
+    except pymysql.err.MySQLError as exc:
+        reason = f"information_schema.COLUMNS: {exc.args[-1] if exc.args else exc}"
+        return {
+            "column_collation_drift": _missing_section("column_collation_drift", reason, skipped),
+            "utf8mb3_columns": _missing_section("utf8mb3_columns", reason, skipped),
+        }
+    return advisor.column_collation_sections(rows, limit)
 
 
 def _stale_histogram_report(

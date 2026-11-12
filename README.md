@@ -11,7 +11,8 @@ Supported servers: MySQL 5.7, 8.0, 8.4 and MariaDB 10.6+ (tested in CI against
 
 | Tool | What it returns |
 | --- | --- |
-| `health_check` | **Start here.** One ranked report (`overall` ok/warning/critical): status counters, configuration, replication health, long transactions and history list length, row and metadata lock waits, risky accounts, InnoDB checkpoint age and dirty pages. Checks the account cannot run are listed in `skipped_checks` instead of failing the report. Sections run cheapest first (status, config, replication, transactions, locks, DDL, then accounts, error log, `query_review` and `client_activity`) under a time budget (`MYSQL_HEALTH_BUDGET_SECONDS`, default 20): once it is spent no further section starts, each is listed in `skipped_checks` with reason `time budget exhausted`, and `budget_exhausted` is `true`. `timings` gives `elapsed_ms` per section that ran. Also warns when a DDL has run over 1 hour and is critical when 5 or more sessions queue behind a DDL (`ddl_progress`). Optional `min_severity` (`info` default, `warning` or `critical`) drops lower findings from `findings` while `counts_by_severity` and `overall` still cover all of them. Optional `sections` (list of the `timings` keys: `status`, `variables`, `replication`, `innodb`, `long_transactions`, `lock_waits`, `ddl_progress`, `deadlock`, `cluster`, `users`, `access`, `user_data_size`, `error_log`, `query_review`, `clients`) runs only those; the rest are not executed and appear in `skipped_checks` with reason `not requested` (`innodb` also needs `status` and `variables`). Unknown names fail with the list of valid ones |
+| `list_targets` | Configured database targets: `name`, `host` or `socket`, `port`, `user`, `database` and `tls` mode. `default` is the instance configured through `MYSQL_HOST` and friends; the others come from `MYSQL_TARGETS_FILE` (see Multiple instances). Never returns passwords or password-file contents. Every other tool takes an optional `target` (a name from this list); an unknown name fails with the valid names |
+| `health_check` | **Start here.** One ranked report (`overall` ok/warning/critical): status counters, configuration, replication health, long transactions and history list length, row and metadata lock waits, risky accounts, InnoDB checkpoint age and dirty pages. Checks the account cannot run are listed in `skipped_checks` instead of failing the report. Sections run cheapest first (status, config, replication, transactions, locks, DDL, then accounts, error log, `query_review` and `client_activity`) under a time budget (`MYSQL_HEALTH_BUDGET_SECONDS`, default 20): once it is spent no further section starts, each is listed in `skipped_checks` with reason `time budget exhausted`, and `budget_exhausted` is `true`. `timings` gives `elapsed_ms` per section that ran. Also warns when a DDL has run over 1 hour and is critical when 5 or more sessions queue behind a DDL (`ddl_progress`). Optional `min_severity` (`info` default, `warning` or `critical`) drops lower findings from `findings` while `counts_by_severity` and `overall` still cover all of them. Optional `sections` (list of the `timings` keys: `status`, `variables`, `replication`, `innodb`, `long_transactions`, `lock_waits`, `ddl_progress`, `deadlock`, `cluster`, `users`, `access`, `user_data_size`, `error_log`, `query_review`, `schema_columns`, `clients`) runs only those; the rest are not executed and appear in `skipped_checks` with reason `not requested` (`innodb` also needs `status` and `variables`). Unknown names fail with the list of valid ones. Section `schema_columns` adds the warning `fk_type_mismatch` for foreign keys whose child and parent column differ in type, signedness, length or collation |
 | `config_review` | Rule-based findings over global variables (durability, binlog retention, slow log, `performance_schema`, TLS, `sql_mode`, buffer pool and redo size...), aware of MySQL vs MariaDB and the version. Also role-aware replication/HA rules (replica = `SHOW REPLICA STATUS` returns rows, MariaDB `SHOW ALL REPLICAS STATUS`; source = `log_bin` ON and `SHOW REPLICAS` not empty): replica with `read_only`/`super_read_only` OFF (warning), `relay_log_recovery` OFF (warning), `binlog_format` not ROW on a replica or source (warning), MySQL `gtid_mode` not ON while replicating (info), `log_replica_updates`/`log_slave_updates` OFF on a replica (info), MySQL `replica_parallel_workers` > 1 with `replica_preserve_commit_order` OFF (warning), `binlog_row_image=FULL` on a source above 100 writes/s (info). Nothing fires on a standalone server; an unreadable role is listed in `skipped_checks`. Returns `role`, `findings`, `counts_by_severity`, `checked_rules`, `skipped_checks` |
 | `server_info` | Flavor, version, uptime, data size, feature detection |
 | `server_status` | Key counters with derived ratios (buffer pool hit rate, connection usage) and findings; optional `pattern` filter |
@@ -38,13 +39,13 @@ Supported servers: MySQL 5.7, 8.0, 8.4 and MariaDB 10.6+ (tested in CI against
 | `table_sizes` | Largest tables (data, index, free bytes, rows); optional `fresh_stats` |
 | `index_sizes` | Index sizes from `mysql.innodb_index_stats` |
 | `unused_indexes` | Non-unique indexes never read since server start (`performance_schema` index I/O); UNIQUE indexes are never listed. Each candidate carries a text-only `safer_step`: on MySQL 8.0+ ``ALTER TABLE `s`.`t` ALTER INDEX `i` INVISIBLE; watch for a week; then DROP``, on MariaDB 10.6+ the same with `IGNORED`. MySQL 5.7 and MariaDB before 10.6 get a drop-only note. The statement is advice and is never executed (the same `safer_step` appears on redundant indexes in `schema_review` and on `unused_candidate` indexes in `table_detail`) |
-| `schema_review` | From `information_schema`: tables without a primary key, non-InnoDB tables, duplicate/redundant indexes, non-utf8mb4 tables, AUTO_INCREMENT columns over 75% of their type, tablespace fragmentation, stale InnoDB statistics a `stale_histograms` section (info: optimizer histograms last built more than 30 days ago on MySQL 8.0+, rebuild is advice only; MariaDB keeps no build time, 5.7 has no histograms, both recorded in `skipped_checks` where they apply) and a `partitions` section (RANGE / RANGE COLUMNS whose last bound is not `MAXVALUE` is a warning, error 1526; LIST without a catch-all, info; more than 1024 partitions, warning; one partition over 80% of the rows, info; HASH/KEY only checked for count; fixes appear as comments, never executed) (thresholds below); optional `schema`, `limit` |
+| `schema_review` | From `information_schema`: tables without a primary key, non-InnoDB tables, duplicate/redundant indexes, non-utf8mb4 tables, AUTO_INCREMENT columns over 75% of their type, tablespace fragmentation, stale InnoDB statistics a `stale_histograms` section (info: optimizer histograms last built more than 30 days ago on MySQL 8.0+, rebuild is advice only; MariaDB keeps no build time, 5.7 has no histograms, both recorded in `skipped_checks` where they apply) and a `partitions` section (RANGE / RANGE COLUMNS whose last bound is not `MAXVALUE` is a warning, error 1526; LIST without a catch-all, info; more than 1024 partitions, warning; one partition over 80% of the rows, info; HASH/KEY only checked for count; fixes appear as comments, never executed) (thresholds below); optional `schema`, `limit`. Column-level sections (each `count`, `truncated`, `items`): `fk_type_mismatch` (warning: foreign key whose child and parent column differ in type, signedness, character length or collation), `column_collation_drift` (info: column collation differs from its table) and `utf8mb3_columns` (info: columns still on `utf8`/`utf8mb3`). Each runs one catalog query and is listed in `skipped_checks` when it cannot run |
 | `explain_digest` | `EXPLAIN FORMAT=JSON` of the sample captured for a digest from `top_queries`, with access types, full scans, filesort/temporary flags |
 | `index_advice` | Candidate indexes for full-scan digests (top N, default 10, max 25), built from the `EXPLAIN FORMAT=JSON` of captured samples through the same safety gate as `explain_digest` (captured, complete, single SELECT; never caller SQL, never `EXPLAIN ANALYZE`). Columns are ordered equality, then range, then `ORDER BY`; tables that already have an index starting with those columns are listed as `already_indexed`. Advisory only: output carries an illustrative `CREATE INDEX` comment, a rationale and a "verify with EXPLAIN after creating" caveat; nothing is executed. Each item carries `histogram_notes` from the optimizer histograms of the suggested columns (a singleton histogram means few distinct values, so a lone index is unlikely to be selective; a histogram elsewhere means the scan is not a missing-statistics problem); unreadable histograms are listed under `skipped_checks`. Rejected samples are listed under `skipped` with the reason. Needs `performance_schema` |
 | `deadlock_analysis` | Parses the `LATEST DETECTED DEADLOCK` section of `SHOW ENGINE INNODB STATUS` (MySQL 5.7/8.x and MariaDB): timestamp, both transactions (trx id, thread, `user@host`, statement cut to 1 KB, tables), the locks each holds and waits for (table, index, mode, gap/next-key/insert-intention, record) and the victim. Also returns the deadlock counter and `innodb_print_all_deadlocks`. Unrecognised text gives `parse_error` plus the raw text. `health_check` warns when the latest deadlock is under 1 hour old by server `NOW()` and names the tables and index. Needs `PROCESS` |
 | `variables` | Important global variables, or those matching `pattern` |
 | `users` | Accounts with auth plugin, lock/expiry state and risk flags: `native_password`, `remote_superuser` (unlocked, non-local host, SUPER / GRANT OPTION / all privileges, own or through a role), `remote_without_tls` (only while `require_secure_transport` is OFF) and `password_never_expires` (`password_lifetime` NULL and `default_password_lifetime` 0). On MySQL 8.0+ roles are expanded transitively from `mysql.role_edges` and `mysql.default_roles` (cycle-safe) into `roles`, `default_roles` and `superuser_via_role`. Password hashes and other secret columns are never selected. The monitoring account's own write privileges are reported by `access_check` (`access_excess_privileges`). Findings feed `health_check` |
-| `upgrade_check` | Read-only upgrade readiness for MySQL 5.7 to 8.0, 8.0 to 8.4 and 8.4 to 9.0. `target` defaults to the next version; an unknown or not-newer target is an error. Findings (severity, evidence, advice) cover removed and deprecated variables (`performance_schema.variables_info` on 8.0+, documented defaults otherwise), removed `sql_mode` flags, `mysql_native_password` accounts, `utf8mb3`, deprecated column types, newly reserved words used as identifiers and non-InnoDB partitions (5.7 path). Checks that cannot run are listed in `skipped_checks`. MariaDB returns `unsupported_target` |
+| `upgrade_check` | Read-only upgrade readiness for MySQL 5.7 to 8.0, 8.0 to 8.4 and 8.4 to 9.0. `target` defaults to the next version; an unknown or not-newer target is an error. Findings (severity, evidence, advice) cover removed and deprecated variables (`performance_schema.variables_info` on 8.0+, documented defaults otherwise), removed `sql_mode` flags, `mysql_native_password` accounts, `utf8mb3`, deprecated column types, newly reserved words used as identifiers and non-InnoDB partitions (5.7 path). Checks that cannot run are listed in `skipped_checks`. MariaDB returns `unsupported_target`. `target_version` selects the version (a version passed as `target` is still accepted); `target` otherwise names the instance |
 
 Every tool is annotated `readOnlyHint`. Version differences are handled in `compat.py`, for example
 `performance_schema.processlist` (MySQL 8.0.22+ with `performance_schema` ON, otherwise `information_schema.PROCESSLIST`; both need the `PROCESS` privilege to see other users' sessions), `SHOW REPLICA STATUS` vs `SHOW SLAVE STATUS`, `SHOW BINARY LOG STATUS` vs `SHOW MASTER STATUS`,
@@ -181,11 +182,50 @@ Loopback hosts (`127.0.0.1`, `localhost`, `::1`) do not require a token. stdio i
 | `MYSQL_REDACT_SQL` | `true` | Replace literals in returned SQL text with `?` and drop comments |
 | `MCP_ENABLED_TOOLS` | none | Comma list: expose only these tools (flag `--enable-tools`) |
 | `MCP_DISABLED_TOOLS` | none | Comma list: hide these tools (flag `--disable-tools`) |
+| `MYSQL_TARGETS_FILE` | none | JSON file of named instances (see Multiple instances). A bad file stops startup with exit code 2 |
+| `MYSQL_CONNECT_RETRIES` | `2` | Extra attempts when opening a connection fails with client error 2002, 2003, 2006 or 2013 or a socket error, waiting 0.5 s then 1 s. Connect and version handshake only; never 1045 or 1040, never after a tool's first query. `0` disables |
+| `MCP_MAX_RESPONSE_KB` | `256` | Largest tool response in KiB of JSON; above it the longest lists are halved until it fits (see Response size budget). `0` disables |
 
 Tool lists accept tool names and the group `sensitive` (`users`, `session_detail`, `processlist`, `error_log`, `explain_digest`, `client_activity`). An unknown name exits with code 2 and prints the valid names; setting both lists is an error. Prompts are kept when a tool they mention is removed: each prompt then ends with a line naming the disabled tools, so the client knows why a step is unavailable.
 
 A bad number or inconsistent TLS/password settings stop the server at startup with a one-line message on
 stderr and exit code 2. Secrets are never logged or echoed.
+
+### Multiple instances
+
+Set `MYSQL_TARGETS_FILE` to a JSON file mapping a name to connection settings. The instance configured through
+`MYSQL_HOST` and friends stays the implicit `default` target; every tool takes an optional `target` argument and
+`list_targets` shows the names.
+
+```json
+{
+  "replica": {
+    "host": "db-replica.internal",
+    "port": 3306,
+    "user": "monitor",
+    "password_file": "/run/secrets/replica_password",
+    "database": "mysql"
+  }
+}
+```
+
+An inline `password` key is rejected so secrets stay in password files. Timeouts, retries and SQL redaction come from
+the environment and apply to every target. The file is validated at startup (a bad file exits with code 2). An unknown
+`target` fails with the list of valid names.
+
+### Connection errors and retries
+
+Opening a connection is retried `MYSQL_CONNECT_RETRIES` times (default 2, waiting 0.5 s then 1 s) for transient
+failures only: client errors 2002, 2003, 2006, 2013 and socket errors. Authentication (1045) and too many connections
+(1040) are never retried, and nothing is retried once a tool's first query has run. Errors come back as `ToolError`
+text with a hint and never include a password: 1045, 1040/1203, 2002/2003 (unreachable after N attempts), 3024 and 1969
+(statement timeout). Read-only guard violations pass through unchanged.
+
+### Response size budget
+
+A tool result above `MCP_MAX_RESPONSE_KB` (default 256) is trimmed: the longest list anywhere in the result is halved,
+repeatedly, until it fits. Lists keep their head, so ranked `findings` keep the most severe entries. Each dict that
+holds a trimmed list gets `"truncated": true` and the result gains a top-level `response_truncated`. `0` disables it.
 
 ### Client configuration
 

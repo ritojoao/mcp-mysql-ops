@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Round 12
+
+- Named multi-instance targets: `MYSQL_TARGETS_FILE` (JSON name to connection settings; inline `password` rejected; bad file exits 2), `Settings.for_target`, an optional `target` argument on every tool (`upgrade_check` renames its version argument to `target_version`, still accepting a version in `target`) and the new `list_targets` tool. An unknown target raises a `ToolError` listing the valid names.
+- Connection retry: `MYSQL_CONNECT_RETRIES` (default 2, 0.5 s then 1 s backoff) on client errors 2002, 2003, 2006, 2013 and socket errors, connect and handshake only; never 1045 or 1040, never after a tool's first query. `server.run` maps 1045, 1040/1203, 2002/2003, 3024 and 1969 to `ToolError` with a hint and no password.
+- `schema_review` gains `fk_type_mismatch`, `column_collation_drift` and `utf8mb3_columns`; `health_check` gains section `schema_columns` and the `fk_type_mismatch` finding.
+- `MCP_MAX_RESPONSE_KB` response budget (default 256, 0 disables) halves the longest lists of oversized results and sets `truncated` and `response_truncated`.
+- `tools.py` split finished: `collectors/queries.py`, `collectors/activity.py` and `collectors/upgrade.py`; moved names are re-exported from `tools`.
+
 ### Round 11
 
 - FastMCP server instructions are generated from the enabled tools (`TOOL_BLURBS`, filtered by `apply_tool_filter`), so they cannot drift from the tool list; drift tests in `tests/test_server.py`.

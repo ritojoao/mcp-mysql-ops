@@ -135,3 +135,106 @@ def test_main_prints_one_line_and_exits_2(monkeypatch, capsys):
     assert exc.value.code == 2
     err = capsys.readouterr().err.strip()
     assert "MYSQL_PORT" in err and "\n" not in err and "Traceback" not in err
+
+
+# --- connection retry ---------------------------------------------------------
+
+
+class _Cur:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql):
+        pass
+
+    def fetchone(self):
+        return ("8.4.0", "MySQL Community Server")
+
+
+class _Conn:
+    closed = False
+
+    def cursor(self):
+        return _Cur()
+
+    def close(self):
+        self.closed = True
+
+
+def flaky(monkeypatch, errors):
+    calls: list[int] = []
+
+    def fake(**kw):
+        calls.append(1)
+        if len(calls) <= len(errors):
+            raise errors[len(calls) - 1]
+        return _Conn()
+
+    monkeypatch.setattr(pymysql, "connect", fake)
+    return calls
+
+
+def test_retry_then_success_waits_half_then_one_second(monkeypatch):
+    calls = flaky(
+        monkeypatch,
+        [pymysql.err.OperationalError(2003, "refused"), pymysql.err.OperationalError(2013, "lost")],
+    )
+    sleeps: list[float] = []
+    with db.open_session(Settings(), sleep=sleeps.append) as s:
+        assert s.info.flavor == "mysql"
+    assert len(calls) == 3 and sleeps == [0.5, 1.0]
+
+
+def test_retry_gives_up_with_attempt_count(monkeypatch):
+    calls = flaky(monkeypatch, [pymysql.err.OperationalError(2003, "refused")] * 5)
+    sleeps: list[float] = []
+    with pytest.raises(pymysql.err.OperationalError) as exc:
+        with db.open_session(Settings(), sleep=sleeps.append):
+            pass
+    assert len(calls) == 3 and sleeps == [0.5, 1.0] and exc.value.mcp_attempts == 3
+
+
+def test_oserror_is_retried(monkeypatch):
+    calls = flaky(monkeypatch, [ConnectionResetError("reset")])
+    with db.open_session(Settings(), sleep=lambda _w: None):
+        pass
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("code", [1045, 1040])
+def test_auth_and_too_many_connections_never_retried(monkeypatch, code):
+    calls = flaky(monkeypatch, [pymysql.err.OperationalError(code, "no")] * 5)
+    sleeps: list[float] = []
+    with pytest.raises(pymysql.err.OperationalError):
+        with db.open_session(Settings(), sleep=sleeps.append):
+            pass
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_no_retry_after_first_query(monkeypatch):
+    calls = flaky(monkeypatch, [])
+    sleeps: list[float] = []
+    with pytest.raises(pymysql.err.OperationalError):
+        with db.open_session(Settings(), sleep=sleeps.append):
+            raise pymysql.err.OperationalError(2013, "lost during query")
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_retries_zero_disables(monkeypatch):
+    calls = flaky(monkeypatch, [pymysql.err.OperationalError(2003, "refused")] * 5)
+    with pytest.raises(pymysql.err.OperationalError):
+        with db.open_session(Settings(connect_retries=0), sleep=lambda _w: None):
+            pass
+    assert len(calls) == 1
+
+
+def test_connect_retries_env():
+    assert Settings.from_env({}).connect_retries == 2
+    assert Settings.from_env({"MYSQL_CONNECT_RETRIES": "0"}).connect_retries == 0
+    with pytest.raises(ValueError, match="MYSQL_CONNECT_RETRIES"):
+        Settings.from_env({"MYSQL_CONNECT_RETRIES": "abc"})
+    with pytest.raises(ValueError, match="MYSQL_CONNECT_RETRIES"):
+        Settings.from_env({"MYSQL_CONNECT_RETRIES": "99"})

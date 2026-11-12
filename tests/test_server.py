@@ -1,8 +1,13 @@
 import re
 from pathlib import Path
 
+import pymysql
+import pytest
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 
+from mcp_mysql_ops import server
+from mcp_mysql_ops.db import ReadOnlyViolation, Settings
 from mcp_mysql_ops.server import mcp
 
 EXPECTED = {
@@ -38,6 +43,7 @@ EXPECTED = {
     "index_advice",
     "session_detail",
     "table_detail",
+    "list_targets",
     "upgrade_check",
     "client_activity",
 }
@@ -48,7 +54,7 @@ async def test_tools_registered_read_only():
         listed = await client.list_tools()
     names = {t.name for t in listed}
     assert names == EXPECTED
-    assert len(listed) == len(EXPECTED) == 34
+    assert len(listed) == len(EXPECTED) == 35
     for t in listed:
         assert (
             t.annotations is not None and getattr(t.annotations, "read_only_hint", None) is True
@@ -98,9 +104,6 @@ async def test_top_queries_rejects_unknown_order():
 # --- HTTP authentication ------------------------------------------------------------------
 
 import httpx2 as httpx  # noqa: E402
-import pytest  # noqa: E402
-
-from mcp_mysql_ops import server  # noqa: E402
 
 TOKEN = "s3cret-test-token"
 
@@ -265,3 +268,78 @@ def test_enable_list_instructions_only_name_kept_tools(restore_tools):
     server.apply_tool_filter("health_check, lock_waits", None)
     text = server.mcp.instructions
     assert "lock_waits" in text and "top_queries" not in text and "Storage:" not in text
+
+
+async def test_every_tool_but_list_targets_takes_target():
+    async with Client(mcp) as client:
+        listed = await client.list_tools()
+    for t in listed:
+        props = t.input_schema.get("properties", {})
+        if t.name == "list_targets":
+            assert "target" not in props
+        else:
+            assert "target" in props, t.name
+            assert "target" not in t.input_schema.get("required", []), t.name
+
+
+# --- error mapping in run() ---------------------------------------------------
+
+
+def _raising(exc):
+    def fake_open(_settings):
+        raise exc
+
+    return fake_open
+
+
+def _err(code, msg):
+    return pymysql.err.OperationalError(code, msg)
+
+
+@pytest.mark.parametrize(
+    ("exc", "needle"),
+    [
+        (
+            _err(1045, "Access denied for user 'u'@'h' (using password: YES)"),
+            "authentication failed",
+        ),
+        (_err(1040, "Too many connections"), "too many connections"),
+        (_err(1203, "max_user_connections"), "too many connections"),
+        (_err(2003, "Can't connect"), "host unreachable"),
+        (_err(2002, "Can't connect via socket"), "host unreachable"),
+        (_err(3024, "Query execution was interrupted"), "statement timeout"),
+        (_err(1969, "Query execution was interrupted"), "statement timeout"),
+        (ConnectionRefusedError("refused"), "host unreachable"),
+    ],
+)
+def test_run_maps_errors(monkeypatch, exc, needle):
+    monkeypatch.setattr(server, "open_session", _raising(exc))
+    server.set_settings(Settings(password="hunter2"))
+    try:
+        with pytest.raises(ToolError, match=needle) as got:
+            server.run(lambda s: {})
+    finally:
+        server.set_settings(None)
+    assert "hunter2" not in str(got.value)
+
+
+def test_run_reports_attempts(monkeypatch):
+    exc = _err(2003, "refused")
+    exc.mcp_attempts = 3  # type: ignore[attr-defined]
+    monkeypatch.setattr(server, "open_session", _raising(exc))
+    server.set_settings(Settings())
+    try:
+        with pytest.raises(ToolError, match="after 3 attempt"):
+            server.run(lambda s: {})
+    finally:
+        server.set_settings(None)
+
+
+def test_run_passes_read_only_violation_through(monkeypatch):
+    monkeypatch.setattr(server, "open_session", _raising(ReadOnlyViolation("blocked: DROP")))
+    server.set_settings(Settings())
+    try:
+        with pytest.raises(ReadOnlyViolation):
+            server.run(lambda s: {})
+    finally:
+        server.set_settings(None)

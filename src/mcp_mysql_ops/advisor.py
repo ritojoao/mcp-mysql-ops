@@ -1069,6 +1069,134 @@ def review_schema(
 
 
 # ---------------------------------------------------------------------------
+# schema_review: column-level findings (FK type/collation, collation drift, utf8mb3 columns)
+
+_UTF8MB3_NAMES = ("utf8", "utf8mb3")
+
+
+def _is_unsigned(column_type: Any) -> bool:
+    return "unsigned" in str(column_type or "").lower()
+
+
+def fk_type_mismatch_items(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Foreign key column pairs whose child and parent definitions differ (pure).
+
+    ``rows`` carry one FK column pair: child_schema, child_table, child_column, constraint_name,
+    parent_schema, parent_table, parent_column and, with prefix ``child_`` / ``parent_``,
+    data_type, column_type, length (CHARACTER_MAXIMUM_LENGTH) and collation. Integer display
+    widths are ignored; signedness, DATA_TYPE, character length and collation are compared.
+    """
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        diffs: list[str] = []
+        if (
+            str(r.get("child_data_type") or "").lower()
+            != str(r.get("parent_data_type") or "").lower()
+        ):
+            diffs.append("data_type")
+        if _is_unsigned(r.get("child_column_type")) != _is_unsigned(r.get("parent_column_type")):
+            diffs.append("signedness")
+        cl, pl = r.get("child_length"), r.get("parent_length")
+        if cl is not None and pl is not None and _to_float(cl) != _to_float(pl):
+            diffs.append("length")
+        cc, pc = r.get("child_collation"), r.get("parent_collation")
+        if cc and pc and str(cc).lower() != str(pc).lower():
+            diffs.append("collation")
+        if not diffs:
+            continue
+        out.append(
+            {
+                "constraint_name": r.get("constraint_name"),
+                "child": f"{r['child_schema']}.{r['child_table']}.{r['child_column']}",
+                "child_type": r.get("child_column_type"),
+                "child_collation": cc,
+                "parent": f"{r['parent_schema']}.{r['parent_table']}.{r['parent_column']}",
+                "parent_type": r.get("parent_column_type"),
+                "parent_collation": pc,
+                "differences": diffs,
+            }
+        )
+    return sorted(out, key=lambda i: (i["child"], str(i["constraint_name"])))
+
+
+def fk_type_mismatch_section(rows: Iterable[dict[str, Any]], limit: int) -> dict[str, Any]:
+    return {**_section(fk_type_mismatch_items(rows), limit), "severity": "warning"}
+
+
+def _column_ref(r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "table_schema": r["TABLE_SCHEMA"],
+        "table_name": r["TABLE_NAME"],
+        "column_name": r["COLUMN_NAME"],
+        "column_type": r.get("COLUMN_TYPE"),
+        "character_set": r.get("CHARACTER_SET_NAME"),
+        "collation": r.get("COLLATION_NAME"),
+    }
+
+
+def column_collation_drift_items(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Character columns whose collation differs from their table's default (pure)."""
+    out = []
+    for r in rows:
+        col, tab = r.get("COLLATION_NAME"), r.get("TABLE_COLLATION")
+        if col and tab and str(col).lower() != str(tab).lower():
+            out.append({**_column_ref(r), "table_collation": tab})
+    return out
+
+
+def utf8mb3_column_items(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Columns still on utf8 / utf8mb3 (pure)."""
+    return [
+        _column_ref(r)
+        for r in rows
+        if str(r.get("CHARACTER_SET_NAME") or "").lower() in _UTF8MB3_NAMES
+    ]
+
+
+def column_collation_sections(rows: Sequence[dict[str, Any]], limit: int) -> dict[str, Any]:
+    """The column_collation_drift and utf8mb3_columns sections (both info). Pure."""
+    return {
+        "column_collation_drift": {
+            **_section(column_collation_drift_items(rows), limit),
+            "severity": "info",
+        },
+        "utf8mb3_columns": {
+            **_section(utf8mb3_column_items(rows), limit),
+            "severity": "info",
+            "note": "utf8mb3 is deprecated; upgrade_check lists the same columns per schema "
+            "(rule upgrade_utf8mb3).",
+        },
+    }
+
+
+def fk_mismatch_findings(section: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """health_check finding from the fk_type_mismatch section. Pure."""
+    reason = _unavailable_reason(section)
+    if reason:
+        skipped.append(_skipped("schema_columns", reason))
+        return []
+    items = section.get("items") or []
+    if not items:
+        return []
+    shown = ", ".join(
+        f"{i['child']} -> {i['parent']} ({'/'.join(i['differences'])})" for i in items[:5]
+    )
+    return [
+        make_finding(
+            "fk_type_mismatch",
+            "warning",
+            "schema",
+            f"{section.get('count', len(items))} foreign key column(s) differ from the column they "
+            "reference",
+            f"{shown}.",
+            "Mismatched types or collations force implicit conversions, make join indexes "
+            "unusable and make FK changes fail. Align the child column with its parent through "
+            "a planned ALTER TABLE by the operator; schema_review lists every pair.",
+        )
+    ]
+
+
+# ---------------------------------------------------------------------------
 # schema_review: tablespace fragmentation and stale InnoDB statistics
 
 FRAGMENTATION_MIN_FREE_BYTES = GIB  # DATA_FREE at or above this ...
@@ -3015,6 +3143,8 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         findings += _error_log_findings(inputs["error_log"], skipped)
     if inputs.get("query_review") is not None:
         findings += _query_review_health(inputs["query_review"], findings, skipped)
+    if inputs.get("schema_columns") is not None:
+        findings += fk_mismatch_findings(inputs["schema_columns"], skipped)
     if inputs.get("clients") is not None:
         findings += client_findings(inputs["clients"], skipped)
     if variables.get("performance_schema") is not None and not _is_on(

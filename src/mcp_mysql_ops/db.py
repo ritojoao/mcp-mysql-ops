@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import datetime as dt
 import decimal
+import json
 import os
 import re
-from collections.abc import Iterator, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -20,6 +22,12 @@ from .compat import ServerInfo, parse_version
 _SYNTAX_ERRORS = {1064}
 
 
+# Client-side errors that mean "could not reach / lost the server": 2002 cannot connect (socket),
+# 2003 cannot connect (TCP), 2006 server has gone away, 2013 lost connection during the query.
+RETRYABLE_CONNECT_ERRORS = frozenset({2002, 2003, 2006, 2013})
+CONNECT_BACKOFF_SECONDS = (0.5, 1.0)  # fixed waits between attempts; the last one repeats
+DEFAULT_CONNECT_RETRIES = 2
+
 SSL_MODES = ("DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY")
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -31,6 +39,38 @@ DEFAULT_HEARTBEAT_WARN_SECONDS = 30.0
 
 class ConfigError(ValueError):
     """Invalid connection settings; the message names the variable, never a secret."""
+
+
+class UnknownTarget(ConfigError):
+    """A tool was called with a target name that is not configured."""
+
+
+DEFAULT_TARGET = "default"
+TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+# targets-file key -> the environment variable whose validation it shares
+_TARGET_FIELDS = {
+    "host": "MYSQL_HOST",
+    "port": "MYSQL_PORT",
+    "unix_socket": "MYSQL_SOCKET",
+    "user": "MYSQL_USER",
+    "password_file": "MYSQL_PASSWORD_FILE",
+    "database": "MYSQL_DATABASE",
+    "ssl_ca": "MYSQL_SSL_CA",
+    "ssl_cert": "MYSQL_SSL_CERT",
+    "ssl_key": "MYSQL_SSL_KEY",
+    "ssl_verify_identity": "MYSQL_SSL_VERIFY_IDENTITY",
+    "ssl_mode": "MYSQL_SSL_MODE",
+    "heartbeat_table": "MYSQL_HEARTBEAT_TABLE",
+}
+# process-wide knobs every target inherits from the environment
+_SHARED_ENV = (
+    "MYSQL_CONNECT_TIMEOUT",
+    "MYSQL_QUERY_TIMEOUT",
+    "MYSQL_REDACT_SQL",
+    "MYSQL_LOCK_WAIT_TIMEOUT",
+    "MYSQL_HEARTBEAT_WARN_SECONDS",
+    "MYSQL_CONNECT_RETRIES",
+)
 
 
 def validate_heartbeat_table(value: str | None) -> str | None:
@@ -54,6 +94,13 @@ def _env_int(e: Mapping[str, str], name: str, default: int) -> int:
         return int(raw.strip())
     except ValueError:
         raise ConfigError(f"{name} must be an integer (got {raw!r})") from None
+
+
+def _connect_retries(e: Mapping[str, str]) -> int:
+    n = _env_int(e, "MYSQL_CONNECT_RETRIES", DEFAULT_CONNECT_RETRIES)
+    if n < 0 or n > 10:
+        raise ConfigError("MYSQL_CONNECT_RETRIES must be between 0 and 10")
+    return n
 
 
 def _env_bool(e: Mapping[str, str], name: str) -> bool | None:
@@ -102,6 +149,9 @@ class Settings:
     lock_wait_timeout: int = 5  # MYSQL_LOCK_WAIT_TIMEOUT: seconds to wait on metadata locks
     heartbeat_table: str | None = None  # MYSQL_HEARTBEAT_TABLE: pt-heartbeat table, schema.table
     heartbeat_warn_seconds: float = DEFAULT_HEARTBEAT_WARN_SECONDS  # MYSQL_HEARTBEAT_WARN_SECONDS
+    connect_retries: int = DEFAULT_CONNECT_RETRIES  # MYSQL_CONNECT_RETRIES: extra attempts
+    # MYSQL_TARGETS_FILE: named instances next to the implicit "default" (this object)
+    targets: Mapping[str, Settings] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -132,6 +182,8 @@ class Settings:
             ) from None
         if heartbeat_warn <= 0:
             raise ConfigError("MYSQL_HEARTBEAT_WARN_SECONDS must be greater than 0")
+        targets_file = (e.get("MYSQL_TARGETS_FILE") or "").strip()
+        targets = load_targets(targets_file, e) if targets_file else {}
         return cls(
             host=e.get("MYSQL_HOST", "127.0.0.1"),
             port=_env_int(e, "MYSQL_PORT", 3306),
@@ -150,7 +202,35 @@ class Settings:
             lock_wait_timeout=_env_int(e, "MYSQL_LOCK_WAIT_TIMEOUT", 5),
             heartbeat_table=heartbeat_table,
             heartbeat_warn_seconds=heartbeat_warn,
+            connect_retries=_connect_retries(e),
+            targets=targets,
         )
+
+    def target_names(self) -> list[str]:
+        return [DEFAULT_TARGET, *sorted(self.targets)]
+
+    def for_target(self, name: str | None) -> Settings:
+        """Settings of a named target; None or "default" is the environment-configured instance."""
+        if name is None or name == DEFAULT_TARGET:
+            return self
+        try:
+            return self.targets[name]
+        except KeyError:
+            raise UnknownTarget(
+                f"unknown target {name!r}. Valid targets: {', '.join(self.target_names())}"
+            ) from None
+
+    def tls_mode(self) -> str:
+        """Human label of the TLS behaviour: disabled, preferred, required, verify_ca, ..."""
+        kw = self.ssl_kwargs()
+        if not kw:
+            return "disabled"
+        if self.ssl_mode:
+            return self.ssl_mode.lower()
+        ssl = kw["ssl"]
+        if ssl.get("verify_mode") is False:
+            return "required"
+        return "verify_identity" if ssl.get("check_hostname") else "verify_ca"
 
     def ssl_kwargs(self) -> dict[str, Any]:
         """PyMySQL ``ssl``/``ssl_verify_*`` kwargs for these settings (empty: no TLS)."""
@@ -182,6 +262,76 @@ class Settings:
             out["ssl_verify_cert"] = False
         out["ssl"] = ssl
         return out
+
+
+def load_targets(path: str, env: Mapping[str, str]) -> dict[str, Settings]:
+    """Parse MYSQL_TARGETS_FILE: ``{name: {host, port, ..., password_file}}``.
+
+    Inline ``password`` keys are refused so secrets stay in password files. Every entry is
+    validated like the environment configuration. Messages never include file contents.
+    """
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except OSError as exc:
+        raise ConfigError(
+            f"MYSQL_TARGETS_FILE could not be read ({type(exc).__name__}: {exc.strerror})"
+        ) from None
+    except ValueError as exc:  # JSONDecodeError and UnicodeDecodeError
+        where = (
+            f" at line {exc.lineno} column {exc.colno}"
+            if isinstance(exc, json.JSONDecodeError)
+            else ""
+        )
+        raise ConfigError(f"MYSQL_TARGETS_FILE is not valid JSON{where}") from None
+    if not isinstance(raw, dict) or not raw:
+        raise ConfigError("MYSQL_TARGETS_FILE must be a JSON object mapping name to settings")
+    base_dir = os.path.dirname(os.path.abspath(path))
+    shared = {k: env[k] for k in _SHARED_ENV if k in env}
+    out: dict[str, Settings] = {}
+    for name, entry in raw.items():
+        if not TARGET_NAME_RE.match(name):
+            raise ConfigError(
+                f"MYSQL_TARGETS_FILE: target name {name!r} must be 1-64 characters of "
+                "letters, digits, _ . -"
+            )
+        if name == DEFAULT_TARGET:
+            raise ConfigError(
+                "MYSQL_TARGETS_FILE: 'default' is reserved for the instance configured through "
+                "MYSQL_HOST and friends"
+            )
+        if not isinstance(entry, dict):
+            raise ConfigError(f"MYSQL_TARGETS_FILE: target {name!r} must be a JSON object")
+        if "password" in entry:
+            raise ConfigError(
+                f"MYSQL_TARGETS_FILE: target {name!r} has an inline 'password'; use "
+                "'password_file' so secrets stay out of this file"
+            )
+        unknown = sorted(set(entry) - set(_TARGET_FIELDS))
+        if unknown:
+            raise ConfigError(
+                f"MYSQL_TARGETS_FILE: target {name!r} has unknown key(s) {', '.join(unknown)}. "
+                f"Valid keys: {', '.join(_TARGET_FIELDS)}"
+            )
+        mapped = dict(shared)
+        for key, value in entry.items():
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                value = "true" if value else "false"
+            elif not isinstance(value, (str, int)):
+                raise ConfigError(
+                    f"MYSQL_TARGETS_FILE: target {name!r} key {key!r} must be a scalar"
+                )
+            text = str(value)
+            if key == "password_file" and not os.path.isabs(text):
+                text = os.path.join(base_dir, text)
+            mapped[_TARGET_FIELDS[key]] = text
+        try:
+            out[name] = Settings.from_env(mapped)
+        except ConfigError as exc:
+            raise ConfigError(f"MYSQL_TARGETS_FILE: target {name!r}: {exc}") from None
+    return out
 
 
 def to_jsonable(value: Any) -> Any:
@@ -359,14 +509,51 @@ def connect(settings: Settings) -> pymysql.connections.Connection:
     return pymysql.connect(**kwargs)
 
 
+def is_retryable_connect_error(exc: BaseException) -> bool:
+    """True for transient connection-establishment failures (never auth or too many connections)."""
+    if isinstance(exc, pymysql.err.MySQLError):
+        return bool(exc.args) and exc.args[0] in RETRYABLE_CONNECT_ERRORS
+    return isinstance(exc, (OSError, ConnectionError))
+
+
+def _establish(
+    settings: Settings, sleep: Callable[[float], None]
+) -> tuple[pymysql.connections.Connection, ServerInfo]:
+    """Open the connection and read the version, retrying only transient failures.
+
+    Retries cover connection establishment and the version handshake only; nothing a tool runs
+    afterwards is ever repeated. The raised exception carries ``mcp_attempts``.
+    """
+    retries = max(0, settings.connect_retries)
+    attempt = 0
+    while True:
+        attempt += 1
+        conn: pymysql.connections.Connection | None = None
+        try:
+            conn = connect(settings)
+            with conn.cursor() as cur:
+                cur.execute("SELECT VERSION(), @@version_comment")
+                version, comment = cur.fetchone()
+            return conn, parse_version(str(version), str(comment or ""))
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001 - the connection is already broken
+                    pass
+            exc.mcp_attempts = attempt  # type: ignore[attr-defined]
+            if attempt > retries or not is_retryable_connect_error(exc):
+                raise
+            wait = CONNECT_BACKOFF_SECONDS[min(attempt - 1, len(CONNECT_BACKOFF_SECONDS) - 1)]
+            sleep(wait)
+
+
 @contextmanager
-def open_session(settings: Settings) -> Iterator[Session]:
-    conn = connect(settings)
+def open_session(
+    settings: Settings, sleep: Callable[[float], None] = time.sleep
+) -> Iterator[Session]:
+    conn, info = _establish(settings, sleep)
     try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT VERSION(), @@version_comment")
-            version, comment = cur.fetchone()
-        info = parse_version(str(version), str(comment or ""))
         session = Session(conn, info, settings.redact_sql)
         session.heartbeat_table = validate_heartbeat_table(settings.heartbeat_table)
         session.heartbeat_warn_seconds = settings.heartbeat_warn_seconds

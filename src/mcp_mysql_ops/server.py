@@ -16,6 +16,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 
 from . import __version__, tools
+from .budget import response_budget_kb, trim_to_budget
 from .db import ConfigError, Session, Settings, open_session
 
 log = logging.getLogger("mcp_mysql_ops")
@@ -42,15 +43,67 @@ def set_settings(settings: Settings | None) -> None:
     _settings = settings
 
 
-def run(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
-    try:
-        with open_session(get_settings()) as s:
-            result: dict[str, Any] = fn(s, *args, **kwargs)
-            return result
-    except pymysql.err.MySQLError as exc:
-        code = exc.args[0] if exc.args else "?"
+_UPGRADE_VERSIONS = ("8.0", "8.4", "9.0")
+
+
+def _where(settings: Settings | None) -> str:
+    if settings is None:
+        return "the server"
+    return settings.unix_socket or f"{settings.host}:{settings.port}"
+
+
+def map_error(exc: BaseException, settings: Settings | None) -> str:
+    """Actionable ToolError text for a database or connection error. Never includes secrets."""
+    attempts = getattr(exc, "mcp_attempts", 1)
+    code = exc.args[0] if isinstance(exc, pymysql.err.MySQLError) and exc.args else None
+    if code == 1045:
+        who = f"{settings.user}@{_where(settings)}" if settings else "the configured user"
+        return (
+            f"MySQL error 1045: authentication failed for {who} "
+            "(check MYSQL_USER / MYSQL_PASSWORD_FILE)"
+        )
+    if code in (1040, 1203):
+        return (
+            f"MySQL error {code}: too many connections on {_where(settings)}; the server or the "
+            "account (max_connections / max_user_connections) is at its limit. Free a connection "
+            "or retry later; this server does not retry it."
+        )
+    if code in (2002, 2003) or (code is None and isinstance(exc, (ConnectionError, TimeoutError))):
+        return (
+            f"MySQL error {code or 2003}: host unreachable ({_where(settings)}) after "
+            f"{attempts} attempt(s). Check that the server is running and reachable "
+            "(MYSQL_HOST / MYSQL_PORT / MYSQL_SOCKET), or raise MYSQL_CONNECT_RETRIES."
+        )
+    if code in (2006, 2013):
+        return (
+            f"MySQL error {code}: connection to {_where(settings)} lost after {attempts} "
+            "attempt(s); the server may have restarted or failed over. Retry the call."
+        )
+    if code in (3024, 1969):
+        return (
+            f"MySQL error {code}: statement timeout (max_execution_time on MySQL, "
+            "max_statement_time on MariaDB). Raise MYSQL_QUERY_TIMEOUT or narrow the call with "
+            "schema/limit."
+        )
+    if code is not None:
         msg = exc.args[-1] if exc.args else str(exc)
-        raise ToolError(f"MySQL error {code}: {msg}") from exc
+        return f"MySQL error {code}: {msg}"
+    return str(exc)
+
+
+def run(
+    fn: Callable[..., Any], *args: Any, target: str | None = None, **kwargs: Any
+) -> dict[str, Any]:
+    settings: Settings | None = None
+    try:
+        settings = get_settings().for_target(target)
+        with open_session(settings) as s:
+            result: dict[str, Any] = fn(s, *args, **kwargs)
+        return trim_to_budget(result, response_budget_kb())
+    except pymysql.err.MySQLError as exc:
+        raise ToolError(map_error(exc, settings)) from exc
+    except (ConnectionError, TimeoutError) as exc:
+        raise ToolError(map_error(exc, settings)) from exc
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
 
@@ -60,7 +113,32 @@ def _tool(fn: Callable[..., Any]) -> Any:
 
 
 @_tool
-def health_check(min_severity: str = "info", sections: list[str] | None = None) -> dict[str, Any]:
+def list_targets() -> dict[str, Any]:
+    """Configured database targets: name, host or socket, port, user and TLS mode. "default" is
+    the instance configured through MYSQL_HOST and friends; others come from MYSQL_TARGETS_FILE.
+    Pass a name as the target argument of any other tool. No passwords or file contents."""
+    settings = get_settings()
+    items = []
+    for name in settings.target_names():
+        st = settings.for_target(name)
+        items.append(
+            {
+                "name": name,
+                "host": None if st.unix_socket else st.host,
+                "socket": st.unix_socket,
+                "port": None if st.unix_socket else st.port,
+                "user": st.user,
+                "database": st.database,
+                "tls": st.tls_mode(),
+            }
+        )
+    return {"count": len(items), "targets": items}
+
+
+@_tool
+def health_check(
+    min_severity: str = "info", sections: list[str] | None = None, target: str | None = None
+) -> dict[str, Any]:
     """Start here. One ranked findings report (overall ok/warning/critical) across status,
     configuration, replication, long transactions, lock waits and risky accounts.
     Checks that need privileges or views the account lacks are listed in skipped_checks.
@@ -68,39 +146,44 @@ def health_check(min_severity: str = "info", sections: list[str] | None = None) 
     counts_by_severity and overall keep covering all of them. sections limits the run to the
     named timings keys (status, variables, replication, innodb, long_transactions, lock_waits,
     ddl_progress, deadlock, cluster, users, access, user_data_size, error_log, query_review,
-    clients); the rest are skipped as 'not requested'."""
-    return run(tools.health_check, min_severity=min_severity, sections=sections)
+    schema_columns, clients); the rest are skipped as 'not requested'."""
+    return run(tools.health_check, target=target, min_severity=min_severity, sections=sections)
 
 
 @_tool
-def upgrade_check(target: str | None = None) -> dict[str, Any]:
-    """Read-only upgrade readiness for MySQL 5.7 to 8.0, 8.0 to 8.4 and 8.4 to 9.0. target is
-    8.0, 8.4 or 9.0 (default: the next version after the server's). Reports removed variables
-    and sql_modes, mysql_native_password accounts, utf8mb3, deprecated column types, new
-    reserved words and non-InnoDB partitions; checks it cannot run are in skipped_checks."""
-    return run(tools.upgrade_check, target)
+def upgrade_check(target_version: str | None = None, target: str | None = None) -> dict[str, Any]:
+    """Read-only upgrade readiness for MySQL 5.7 to 8.0, 8.0 to 8.4 and 8.4 to 9.0.
+    target_version is 8.0, 8.4 or 9.0 (default: the next version after the server's). Reports
+    removed variables and sql_modes, mysql_native_password accounts, utf8mb3, deprecated column
+    types, new reserved words and non-InnoDB partitions; checks it cannot run are in
+    skipped_checks. target names the instance (see list_targets); a version number given there is
+    still accepted as target_version for older clients."""
+    settings = get_settings()
+    if target_version is None and target in _UPGRADE_VERSIONS and target not in settings.targets:
+        target_version, target = target, None
+    return run(tools.upgrade_check, target_version, target=target)
 
 
 @_tool
-def config_review() -> dict[str, Any]:
+def config_review(target: str | None = None) -> dict[str, Any]:
     """Rule-based review of global variables (durability, binlog retention, logging, security,
     memory, redo size), aware of MySQL vs MariaDB and the server version."""
-    return run(tools.config_review)
+    return run(tools.config_review, target=target)
 
 
 @_tool
-def server_info() -> dict[str, Any]:
+def server_info(target: str | None = None) -> dict[str, Any]:
     """Version, flavor (mysql/mariadb), uptime, role flags (read_only, gtid, binlog),
     user data size and which version-specific statements this server needs."""
-    return run(tools.server_info)
+    return run(tools.server_info, target=target)
 
 
 @_tool
-def server_status(pattern: str | None = None) -> dict[str, Any]:
+def server_status(pattern: str | None = None, target: str | None = None) -> dict[str, Any]:
     """Health summary from SHOW GLOBAL STATUS: connections, QPS, buffer pool hit ratio,
     temp tables on disk, row lock waits, plus a list of findings.
     pattern: optional LIKE filter to also return raw counters (e.g. 'Innodb_row_lock%')."""
-    return run(tools.server_status, pattern=pattern)
+    return run(tools.server_status, target=target, pattern=pattern)
 
 
 @_tool
@@ -111,6 +194,7 @@ def processlist(
     user: str | None = None,
     db: str | None = None,
     command: str | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Current sessions, longest running first. Sleeping/daemon threads hidden by default.
     user, db, command: optional exact-match filters (command='Sleep' also shows sleeping)."""
@@ -126,42 +210,44 @@ def processlist(
 
 
 @_tool
-def connection_summary() -> dict[str, Any]:
+def connection_summary(target: str | None = None) -> dict[str, Any]:
     """Session counts grouped by user, client host, db and command, with max_connections use."""
-    return run(tools.connection_summary)
+    return run(tools.connection_summary, target=target)
 
 
 @_tool
-def client_activity(limit: int = 20) -> dict[str, Any]:
+def client_activity(limit: int = 20, target: str | None = None) -> dict[str, Any]:
     """Connections per account (performance_schema.accounts), connect errors per client host
     (host_cache: blocked hosts, distance to max_connect_errors), per-account status counters
     (MySQL) and global Aborted_connects / Connection_errors_*. Sources that are missing or
     disabled are listed in skipped_checks. Host names are sensitive."""
-    return run(tools.client_activity, limit=limit)
+    return run(tools.client_activity, target=target, limit=limit)
 
 
 @_tool
-def long_transactions(min_seconds: int = 60, limit: int = 50) -> dict[str, Any]:
+def long_transactions(
+    min_seconds: int = 60, limit: int = 50, target: str | None = None
+) -> dict[str, Any]:
     """Open InnoDB transactions older than min_seconds, with their session and InnoDB
     history list length (purge lag)."""
-    return run(tools.long_transactions, min_seconds=min_seconds, limit=limit)
+    return run(tools.long_transactions, target=target, min_seconds=min_seconds, limit=limit)
 
 
 @_tool
-def lock_waits(limit: int = 50) -> dict[str, Any]:
+def lock_waits(limit: int = 50, target: str | None = None) -> dict[str, Any]:
     """Who blocks whom: InnoDB row lock waits (performance_schema on MySQL 8,
     information_schema on 5.7/MariaDB) and pending metadata locks (e.g. ALTER waiting)."""
-    return run(tools.lock_waits, limit=limit)
+    return run(tools.lock_waits, target=target, limit=limit)
 
 
 @_tool
-def session_detail(pid: int) -> dict[str, Any]:
+def session_detail(pid: int, target: str | None = None) -> dict[str, Any]:
     """Drill-down on one thread (pid from processlist or lock_waits): processlist row, current
     statement and the last 10 (rows examined, no index, tmp tables), current wait, open InnoDB
     transaction, locks held, metadata locks, memory by event and client program. Sections the
     server cannot provide come back as {available: false, reason}; an unknown pid gives
     {found: false}. Read-only: it never kills the session."""
-    return run(tools.session_detail, pid=pid)
+    return run(tools.session_detail, target=target, pid=pid)
 
 
 @_tool
@@ -178,27 +264,32 @@ def top_queries(
     ] = "total_latency",
     limit: int = 10,
     schema: str | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Heaviest normalized statements from performance_schema
     events_statements_summary_by_digest. Latencies in seconds."""
-    return run(tools.top_queries, order_by=order_by, limit=limit, schema=schema)
+    return run(tools.top_queries, target=target, order_by=order_by, limit=limit, schema=schema)
 
 
 @_tool
-def query_review(schema: str | None = None, limit: int = 20) -> dict[str, Any]:
+def query_review(
+    schema: str | None = None, limit: int = 20, target: str | None = None
+) -> dict[str, Any]:
     """Ranked workload findings per statement digest from performance_schema: full scans,
     rows examined per row sent, on-disk temp tables, sort merge passes, error rate and a
     dominant statement. Each finding names a digest to pass to explain_digest."""
-    return run(tools.query_review, schema=schema, limit=limit)
+    return run(tools.query_review, target=target, schema=schema, limit=limit)
 
 
 @_tool
-def index_advice(limit: int = 10, schema: str | None = None) -> dict[str, Any]:
+def index_advice(
+    limit: int = 10, schema: str | None = None, target: str | None = None
+) -> dict[str, Any]:
     """Candidate indexes for full-scan statement digests (top N, default 10, max 25). Derived
     from the EXPLAIN JSON of captured samples through the explain_digest safety gate: columns
     ordered equality, then range, then ORDER BY; skips tables that already have an index with
     that prefix. Advisory only: verify with EXPLAIN after creating; nothing is executed."""
-    return run(tools.index_advice, limit=limit, schema=schema)
+    return run(tools.index_advice, target=target, limit=limit, schema=schema)
 
 
 @_tool
@@ -207,6 +298,7 @@ def error_log(
     min_priority: Literal["System", "Error", "Warning", "Note"] = "Warning",
     subsystem: str | None = None,
     limit: int = 50,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Recent server error log entries from performance_schema.error_log (MySQL 8.0.22+),
     newest first, with counts by priority and the top error codes. since_minutes 1-10080,
@@ -221,18 +313,21 @@ def error_log(
 
 
 @_tool
-def status_sample(interval_seconds: int = 10) -> dict[str, Any]:
+def status_sample(interval_seconds: int = 10, target: str | None = None) -> dict[str, Any]:
     """Per-second rates between two SHOW GLOBAL STATUS snapshots taken interval_seconds apart
     (clamped to 1-30; the call blocks for that long): queries, commands, tmp tables, handler
     reads, InnoDB I/O and more, plus the buffer pool miss ratio of the interval and the
     Threads_running / Threads_connected gauges. A counter that went backwards (restart or
     FLUSH STATUS) is listed in counter_resets with a null rate, never a negative one."""
-    return run(tools.status_sample, interval_seconds=interval_seconds)
+    return run(tools.status_sample, target=target, interval_seconds=interval_seconds)
 
 
 @_tool
 def workload_sample(
-    interval_seconds: int = 10, limit: int = 20, schema: str | None = None
+    interval_seconds: int = 10,
+    limit: int = 20,
+    schema: str | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """What is hurting right now: two snapshots of the statement digest summary
     interval_seconds apart (clamped to 1-60; the call blocks that long), ranked by the latency
@@ -240,150 +335,168 @@ def workload_sample(
     the no_index_used / tmp_disk_tables deltas, with p95_ms / p99_ms on MySQL 8.0+ (absent, with
     a note, on MariaDB and 5.7). Digests whose counters went down (table truncated) are listed
     in reset_digests and dropped. Needs performance_schema."""
-    return run(tools.workload_sample, interval_seconds=interval_seconds, limit=limit, schema=schema)
+    return run(
+        tools.workload_sample,
+        target=target,
+        interval_seconds=interval_seconds,
+        limit=limit,
+        schema=schema,
+    )
 
 
 @_tool
-def ddl_progress() -> dict[str, Any]:
+def ddl_progress(target: str | None = None) -> dict[str, Any]:
     """Running ALTER TABLE / CREATE INDEX / OPTIMIZE: pid, statement (redacted), stage, percent
     done, elapsed seconds and a naive ETA, plus how many sessions wait for the table's metadata
     lock behind it. MySQL uses the stage/innodb/alter% instruments (disabled instruments are
     listed in skipped_checks, never changed), MariaDB the processlist STAGE/MAX_STAGE/PROGRESS
     columns, 5.7 falls back to processlist state. Advice is text only; nothing is killed."""
-    return run(tools.ddl_progress)
+    return run(tools.ddl_progress, target=target)
 
 
 @_tool
-def cluster_status() -> dict[str, Any]:
+def cluster_status(target: str | None = None) -> dict[str, Any]:
     """Group Replication / InnoDB Cluster members and queues, or Galera cluster state.
     Returns type group_replication, galera or none; a server that is not clustered is a
     normal answer (type none), not an error. Findings flag members that are not ONLINE, a
     non-Primary Galera node, flow control, queues and groups under 3 members."""
-    return run(tools.cluster_status)
+    return run(tools.cluster_status, target=target)
 
 
 @_tool
-def access_check() -> dict[str, Any]:
+def access_check(target: str | None = None) -> dict[str, Any]:
     """What the connected account can do: parsed SHOW GRANTS, privileges beyond monitoring
     (high severity), recommended grants it lacks mapped to the tools that degrade,
     performance_schema consumers and instruments readiness, and the session safety state
     (read-only transaction, statement timeout). Privileges granted through roles are listed
     but not expanded."""
-    return run(tools.access_check)
+    return run(tools.access_check, target=target)
 
 
 @_tool
-def memory_usage(limit: int = 20) -> dict[str, Any]:
+def memory_usage(limit: int = 20, target: str | None = None) -> dict[str, Any]:
     """Memory allocated now from performance_schema instrumentation: total, top event names with
     high-water marks, top threads and users; plus an 'estimate' block, a worst-case upper bound
     computed from global variables (buffer pool + per-connection buffers x max_connections +
     tmp_table_size). Sections the server or account cannot provide are reported unavailable."""
-    return run(tools.memory_usage, limit=limit)
+    return run(tools.memory_usage, target=target, limit=limit)
 
 
 @_tool
-def replication_status(include_raw: bool = False) -> dict[str, Any]:
+def replication_status(include_raw: bool = False, target: str | None = None) -> dict[str, Any]:
     """Replica side (IO/SQL threads, lag, errors, GTID) and source side (binlog position,
     connected replicas). Column names normalized to Source/Replica on every version."""
-    return run(tools.replication_status, include_raw=include_raw)
+    return run(tools.replication_status, target=target, include_raw=include_raw)
 
 
 @_tool
-def innodb_status(sections: list[str] | None = None) -> dict[str, Any]:
+def innodb_status(sections: list[str] | None = None, target: str | None = None) -> dict[str, Any]:
     """SHOW ENGINE INNODB STATUS split into sections (e.g. 'LATEST DETECTED DEADLOCK',
     'TRANSACTIONS', 'BUFFER POOL AND MEMORY'). Pass sections to return only those."""
-    return run(tools.innodb_status, sections=sections)
+    return run(tools.innodb_status, target=target, sections=sections)
 
 
 @_tool
-def deadlock_analysis() -> dict[str, Any]:
+def deadlock_analysis(target: str | None = None) -> dict[str, Any]:
     """Structured LATEST DETECTED DEADLOCK: timestamp, both transactions (trx id, thread,
     user@host, statement), the lock each holds and waits for (table, index, mode such as X/S,
     gap, next-key, insert-intention, record), the victim, the deadlock counter and
     innodb_print_all_deadlocks. Unrecognised text returns parse_error plus the raw text.
     Needs PROCESS."""
-    return run(tools.deadlock_analysis)
+    return run(tools.deadlock_analysis, target=target)
 
 
 @_tool
-def innodb_metrics() -> dict[str, Any]:
+def innodb_metrics(target: str | None = None) -> dict[str, Any]:
     """Structured InnoDB metrics: buffer pool (size, pages, dirty %, hit ratio, wait_free), redo log
     and checkpoint age as % of redo capacity, history list length (purge), row lock waits/time,
     pending reads/writes/fsyncs and enabled INNODB_METRICS counters. Needs PROCESS for the
     redo/purge part; without it that part is reported unavailable."""
-    return run(tools.innodb_metrics)
+    return run(tools.innodb_metrics, target=target)
 
 
 @_tool
-def io_hotspots(schema: str | None = None, limit: int = 20) -> dict[str, Any]:
+def io_hotspots(
+    schema: str | None = None, limit: int = 20, target: str | None = None
+) -> dict[str, Any]:
     """Where the server spends I/O time, from performance_schema summaries: hottest tables by
     read/write latency and rows, busiest files by bytes and latency, top non-idle wait events.
     Times in ms. Reports which instruments or consumers are disabled instead of failing."""
-    return run(tools.io_hotspots, schema=schema, limit=limit)
+    return run(tools.io_hotspots, target=target, schema=schema, limit=limit)
 
 
 @_tool
 def table_sizes(
-    schema: str | None = None, limit: int = 20, fresh_stats: bool = False
+    schema: str | None = None, limit: int = 20, fresh_stats: bool = False, target: str | None = None
 ) -> dict[str, Any]:
     """Largest user tables: data, index and free bytes, row estimate.
     fresh_stats=true bypasses MySQL 8 statistics cache."""
-    return run(tools.table_sizes, schema=schema, limit=limit, fresh_stats=fresh_stats)
+    return run(
+        tools.table_sizes, target=target, schema=schema, limit=limit, fresh_stats=fresh_stats
+    )
 
 
 @_tool
-def index_sizes(schema: str | None = None, limit: int = 30) -> dict[str, Any]:
+def index_sizes(
+    schema: str | None = None, limit: int = 30, target: str | None = None
+) -> dict[str, Any]:
     """Largest InnoDB indexes from mysql.innodb_index_stats."""
-    return run(tools.index_sizes, schema=schema, limit=limit)
+    return run(tools.index_sizes, target=target, schema=schema, limit=limit)
 
 
 @_tool
-def unused_indexes(schema: str | None = None, limit: int = 50) -> dict[str, Any]:
+def unused_indexes(
+    schema: str | None = None, limit: int = 50, target: str | None = None
+) -> dict[str, Any]:
     """Non-unique secondary indexes with zero reads since server start (performance_schema).
     UNIQUE indexes enforce constraints and are never listed."""
-    return run(tools.unused_indexes, schema=schema, limit=limit)
+    return run(tools.unused_indexes, target=target, schema=schema, limit=limit)
 
 
 @_tool
-def schema_review(schema: str | None = None, limit: int = 200) -> dict[str, Any]:
+def schema_review(
+    schema: str | None = None, limit: int = 200, target: str | None = None
+) -> dict[str, Any]:
     """Design review from information_schema: tables without a primary key, non-InnoDB tables,
     duplicate/redundant indexes, non-utf8mb4 tables, AUTO_INCREMENT columns over 75% of
-    their type, tablespace fragmentation (file-per-table, DATA_FREE of at least 1 GiB and 25%)
-    and stale InnoDB statistics (older than 30 days and row count off by 50% or more)."""
-    return run(tools.schema_review, schema=schema, limit=limit)
+    their type, tablespace fragmentation (file-per-table, DATA_FREE of at least 1 GiB and 25%),
+    stale InnoDB statistics (older than 30 days and row count off by 50% or more) and column
+    level problems: fk_type_mismatch (FK column differs from the column it references),
+    column_collation_drift and utf8mb3_columns."""
+    return run(tools.schema_review, target=target, schema=schema, limit=limit)
 
 
 @_tool
-def table_detail(schema: str, table: str) -> dict[str, Any]:
+def table_detail(schema: str, table: str, target: str | None = None) -> dict[str, Any]:
     """One table in depth: engine, row format, collation, size and fragmentation, columns
     (AUTO_INCREMENT usage), indexes (cardinality, selectivity, size, reads/writes, unused
     candidates; UNIQUE and PRIMARY never flagged), foreign keys both ways, triggers,
     partitions, InnoDB statistics age, table I/O and lock waits, the top 5 digests that
     mention the table, and table-scoped schema findings. Names are bind parameters checked
     against information_schema.TABLES; an unknown table returns {found: false}."""
-    return run(tools.table_detail, schema=schema, table=table)
+    return run(tools.table_detail, target=target, schema=schema, table=table)
 
 
 @_tool
-def explain_digest(digest: str) -> dict[str, Any]:
+def explain_digest(digest: str, target: str | None = None) -> dict[str, Any]:
     """EXPLAIN FORMAT=JSON for a statement digest from top_queries, using the sample the server
     captured (never caller SQL, never EXPLAIN ANALYZE). Only complete single SELECTs are
     explained. Returns the plan, access types, full scans and filesort/temporary flags."""
-    return run(tools.explain_digest, digest=digest)
+    return run(tools.explain_digest, target=target, digest=digest)
 
 
 @_tool
-def variables(pattern: str | None = None) -> dict[str, Any]:
+def variables(pattern: str | None = None, target: str | None = None) -> dict[str, Any]:
     """Global variables. No pattern: curated list of tuning/safety settings.
     pattern: LIKE filter, e.g. 'innodb_%'."""
-    return run(tools.variables, pattern=pattern)
+    return run(tools.variables, target=target, pattern=pattern)
 
 
 @_tool
-def users() -> dict[str, Any]:
+def users(target: str | None = None) -> dict[str, Any]:
     """Accounts from mysql.user with auth plugin, lock/expiry state and risk flags
     (anonymous, empty password, any host, SUPER). Password hashes are never returned."""
-    return run(tools.users)
+    return run(tools.users, target=target)
 
 
 # ---------------------------------------------------------------------------
@@ -528,6 +641,7 @@ def tool_names() -> list[str]:
 # below, filtered by the tools that are still registered (see apply_tool_filter). Blurbs must
 # not name other tools, so a disabled tool never leaks into the text.
 TOOL_BLURBS: dict[str, str] = {
+    "list_targets": "configured database targets (pass a name as the target argument)",
     "health_check": "ranked findings (critical/warning/info) over every area; start here",
     "server_info": "version, flavor, uptime, key settings",
     "server_status": "global status counters",
@@ -568,6 +682,7 @@ INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Triage",
         (
+            "list_targets",
             "health_check",
             "server_info",
             "server_status",
@@ -627,6 +742,11 @@ def build_instructions(available: Sequence[str] | None = None) -> str:
     if "health_check" in have:
         head += (
             " Start with health_check; checks the account cannot run are listed in skipped_checks."
+        )
+    if "list_targets" in have:
+        head += (
+            " Every other tool takes an optional target (a name from list_targets); without it"
+            " the default instance is used."
         )
     lines = [head]
     for label, names in INSTRUCTION_GROUPS:
@@ -714,7 +834,8 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         get_settings()
-    except ConfigError as exc:
+        response_budget_kb()
+    except (ConfigError, ValueError) as exc:
         print(f"mcp-mysql-ops: configuration error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
 
