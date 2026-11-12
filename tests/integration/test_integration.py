@@ -9,7 +9,7 @@ import pytest
 from fastmcp import Client
 
 from mcp_mysql_ops import server, tools
-from mcp_mysql_ops.db import Settings, open_session
+from mcp_mysql_ops.db import ReadOnlyViolation, Settings, open_session
 
 from .conftest import HOST, PORT, root_connect
 
@@ -38,8 +38,13 @@ def test_server_info(monitor_settings):
 def test_session_is_read_only(root_settings):
     # root has UPDATE privilege, so failure proves the session itself is read-only
     with open_session(root_settings) as s:
-        with pytest.raises(pymysql.err.MySQLError):
+        # Round 8 added a client-side guard that refuses the statement before it is sent.
+        with pytest.raises(ReadOnlyViolation):
             s.all("UPDATE opsdb.orders SET amount = 0 WHERE id = 1")
+        # The original server-side proof is kept: bypassing the guard must still fail on the server.
+        with pytest.raises(pymysql.err.MySQLError):
+            with s.conn.cursor() as cur:
+                cur.execute("UPDATE opsdb.orders SET amount = 0 WHERE id = 1")
 
 
 def test_status_and_variables(monitor_settings):
@@ -62,7 +67,8 @@ def test_processlist_sees_running_query(monitor_settings):
         def find():
             with open_session(monitor_settings) as s:
                 rows = tools.processlist(s)["sessions"]
-            return [r for r in rows if r["query"] and "SLEEP(4)" in r["query"]]
+            # processlist redacts literals (round 2), so SLEEP(4) is reported as SLEEP(?)
+            return [r for r in rows if r["query"] and "SLEEP(" in r["query"]]
 
         assert wait_for(find, timeout=3)
         with open_session(monitor_settings) as s:
@@ -249,6 +255,11 @@ async def test_all_tools_through_mcp(monitor_settings):
                 args = {"schema": "opsdb"} if "schema" in props else {}
                 if "digest" in props:
                     args = {"digest": "0" * 64}
+                # tools added after round 5 have required arguments; give them valid fixture values
+                if "pid" in props:
+                    args = {"pid": 1}
+                if "table" in props:
+                    args = {"schema": "opsdb", "table": "orders"}
                 if "interval_seconds" in props:
                     args = {"interval_seconds": 1}
                 res = await client.call_tool(t.name, args, raise_on_error=False)

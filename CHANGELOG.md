@@ -13,9 +13,9 @@ All notable changes to this project are documented here. The format follows
 - `workload_sample(interval_seconds, limit, schema)`: digest deltas over a window (calls/s, average latency, rows examined/s, rows sent/s, `no_index_used` and tmp disk table deltas), pure `compute_digest_deltas`, truncated digests flagged in `reset_digests`.
 - `p95_ms` / `p99_ms` (`QUANTILE_95` / `QUANTILE_99`) in `top_queries` and `workload_sample` on MySQL 8.0+; absent with a `quantiles_note` on MariaDB and 5.7.
 - `ddl_progress()`: running ALTER / CREATE INDEX / OPTIMIZE with stage, percent done, elapsed, naive ETA and the sessions queued behind its metadata lock (MySQL stage instruments, MariaDB `PROGRESS`, 5.7 processlist fallback; disabled instruments are listed in `skipped_checks`, never changed). `health_check` warns on DDL over 1 hour and is critical with 5 or more queued sessions. Mentioned in the `lock_contention` prompt.
-- The integration tests for this round (`tests/integration/test_round8_integration.py`) were written but not run: less than 5 GiB was free on C:.
+- The integration tests for this round (`tests/integration/test_round8_integration.py`) were run on mysql:8.4 and mariadb:11.8 (`WITH_REPLICA=1`, `scripts/test-docker.sh`): 641 passed on 8.4.13, 640 passed and 1 skipped on 11.8.
 - `MYSQL_REDACT_SQL` (default on): literals in every returned SQL text (processlist, sessions, lock waits, transactions, deadlocks, digests, plans) are replaced by `?` and comments dropped (`redact_sql`).
-- Errant GTID detection in `replication_status` and `health_check` (`parse_gtid_set`, tagged GTIDs of 8.4, MariaDB `gtid_binlog_pos` vs `gtid_slave_pos`), new `gtid` section and advisor warning `errant_gtid`. Unit tests cover it; the integration test (`tests/integration/test_round7_integration.py`) was written but not run because the Docker disk budget (5 GiB free) was not available.
+- Errant GTID detection in `replication_status` and `health_check` (`parse_gtid_set`, tagged GTIDs of 8.4, MariaDB `gtid_binlog_pos` vs `gtid_slave_pos`), new `gtid` section and advisor warning `errant_gtid`. Unit tests cover it and the integration test (`tests/integration/test_round7_integration.py`) ran on the replica of mysql:8.4 (passed); it is skipped on mariadb:11.8 by design (domain-server-seq GTIDs are covered by unit tests).
 - `upgrade_check(target)`: read-only readiness for 5.7 to 8.0, 8.0 to 8.4 and 8.4 to 9.0 with rules as data in `advisor.py`, findings (severity, evidence, advice) and `skipped_checks`. MariaDB reports `unsupported_target`.
 - Account review in `users` and the advisor: `native_password`, `remote_superuser`, `remote_without_tls`, `password_never_expires` flags and transitive role expansion on MySQL 8.0+ (cycle-safe, no secret columns selected).
 - `MCP_ENABLED_TOOLS` / `MCP_DISABLED_TOOLS` and `--enable-tools` / `--disable-tools`, with the `sensitive` group. Unknown names exit 2, both lists together is an error. Prompts stay and name the disabled tools.
@@ -41,6 +41,15 @@ All notable changes to this project are documented here. The format follows
 - `schema_review`: `partitions` section (RANGE / RANGE COLUMNS without a `MAXVALUE` last bound,
   LIST without catch-all, more than 1024 partitions, skewed partitions). Thresholds in
   `storage_thresholds()`.
+
+### Changed
+
+- Replication, binlog, applier, GTID and cluster collectors moved from `tools.py` to `collectors/replication.py` (shared helpers in `collectors/_common.py`); `tools.py` imports the public names back. No behaviour change; `tests/test_readonly_guard.py` audits SQL in `collectors/` too.
+
+### Fixed
+
+- Integration tests of rounds 6 to 8 were finally exercised on mysql:8.4 and mariadb:11.8. Three test assertions were stale and were corrected, not weakened: `test_session_is_read_only` now expects the round 8 client-side `ReadOnlyViolation` and still proves the server-side refusal by bypassing the guard; `test_processlist_sees_running_query` matches `SLEEP(` because literals are redacted since round 2; `test_all_tools_through_mcp` passes the required arguments of `session_detail` and `table_detail`. No product code needed a fix.
+- `scripts/test-docker.sh`: `--pull never`, image preflight (exit 3) and `MIN_FREE_GB` check (default 2, exit 4).
 
 ## [0.2.0] - 2026-11-12
 

@@ -56,7 +56,7 @@ server_args() {
 start() {
   local name=$1 port=$2 id=$3
   # shellcheck disable=SC2046
-  d run -d --rm --name "$name" --network "$NET" \
+  d run -d --rm --pull never --name "$name" --network "$NET" \
     -p "127.0.0.1:$port:3306" --tmpfs /var/lib/mysql:rw \
     -e "$PW_ENV=$ROOT_PW" "$DB_IMAGE" $(server_args "$id") >/dev/null
 }
@@ -76,6 +76,20 @@ wait_ready() {
   d logs "$name" 2>&1 | tail -30 >&2
   return 1
 }
+
+# Preflight: image must be cached (no pulls) and the Windows drive must have room.
+if ! d image inspect "$DB_IMAGE" >/dev/null 2>&1; then
+  echo "image $DB_IMAGE not present locally; pull it manually (this script never pulls)" >&2
+  exit 3
+fi
+MIN_FREE_GB=${MIN_FREE_GB:-2}
+if [ "$MIN_FREE_GB" != 0 ] && command -v df >/dev/null 2>&1; then
+  FREE_KB=$(df -Pk "${FREE_PATH:-/c}" 2>/dev/null | awk 'NR==2{print $4}' || true)
+  if [ -n "${FREE_KB:-}" ] && [ "$FREE_KB" -lt $((MIN_FREE_GB * 1024 * 1024)) ]; then
+    echo "only $((FREE_KB / 1024 / 1024)) GB free on ${FREE_PATH:-/c}; need MIN_FREE_GB=$MIN_FREE_GB" >&2
+    exit 4
+  fi
+fi
 
 d network create "$NET" >/dev/null
 start "$SRC" "$SRC_PORT" 1
