@@ -446,7 +446,8 @@ def query_review(s: Session, schema: str | None = None, limit: int = 20) -> dict
                    SUM_ROWS_EXAMINED AS rows_examined, SUM_ROWS_SENT AS rows_sent,
                    SUM_ROWS_AFFECTED AS rows_affected, SUM_NO_INDEX_USED AS no_index_used,
                    SUM_CREATED_TMP_DISK_TABLES AS tmp_disk_tables,
-                   SUM_SORT_MERGE_PASSES AS sort_merge_passes, SUM_ERRORS AS errors,
+                   SUM_SORT_MERGE_PASSES AS sort_merge_passes,
+                   SUM_SELECT_FULL_JOIN AS full_joins, SUM_ERRORS AS errors,
                    FIRST_SEEN AS first_seen, LAST_SEEN AS last_seen
             FROM performance_schema.events_statements_summary_by_digest
             WHERE {" AND ".join(where)}
@@ -460,6 +461,7 @@ def query_review(s: Session, schema: str | None = None, limit: int = 20) -> dict
         "digests_examined": len(rows),
         "note": "Computed over the heaviest digests by total latency since the last reset.",
         "thresholds": advisor.query_review_thresholds(),
+        "workload_mix": advisor.workload_mix(rows),
         "findings": findings,
     }
 

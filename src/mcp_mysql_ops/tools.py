@@ -13,7 +13,7 @@ from typing import Any
 
 import pymysql
 
-from . import advisor
+from . import advisor, changes
 from .collectors._common import (
     _ACCESS_DENIED as _ACCESS_DENIED,
     _IN_LIST_RE as _IN_LIST_RE,
@@ -162,6 +162,7 @@ from .collectors.queries import (
 )
 from .collectors.replication import (
     applier_status as applier_status,
+    binlog_events as binlog_events,
     binlog_files as binlog_files,
     cluster_status as cluster_status,
     gtid_count as gtid_count,
@@ -1235,6 +1236,8 @@ def health_check(
     clock: Callable[[], float] = time.monotonic,
     min_severity: str = "info",
     sections: list[str] | None = None,
+    since_last: bool = False,
+    store_key: str | None = None,
 ) -> dict[str, Any]:
     """One ranked report across status, configuration, replication, transactions, locks, accounts.
 
@@ -1248,6 +1251,11 @@ def health_check(
     needs ``status`` and ``variables``. ``min_severity`` drops findings below it from
     ``findings``; ``counts_by_severity`` and ``overall`` still cover every finding of the sections
     that ran. Unknown names raise ValueError listing the valid ones.
+
+    Every call remembers its finding set (code plus subject) in process memory under
+    ``store_key`` (the target name; a few targets at most, nothing on disk). ``since_last=True``
+    adds a ``changes`` block against the previous call: ``new``, ``resolved``, ``worsened``
+    (severity went up) and ``previous_run_at``; a first run returns it empty with a ``note``.
     """
     if min_severity not in advisor.SEVERITIES:
         raise ValueError(
@@ -1352,6 +1360,16 @@ def health_check(
     inputs["heartbeat_warn_seconds"] = getattr(s, "heartbeat_warn_seconds", 30.0)
     inputs["skipped_checks"] = skipped
     report = advisor.evaluate_health(inputs)
+    run_changes = changes.record_and_diff(
+        store_key,
+        report["findings"],
+        [str(c.get("check")) for c in report.get("skipped_checks") or [] if isinstance(c, dict)],
+    )
+    mix = (inputs.get("query_review") or {}).get("workload_mix")
+    if isinstance(mix, dict):
+        report["workload_mix"] = mix
+    if since_last:
+        report["changes"] = run_changes
     if min_severity != "info":
         floor = advisor.SEVERITIES.index(min_severity)
         report["findings"] = [

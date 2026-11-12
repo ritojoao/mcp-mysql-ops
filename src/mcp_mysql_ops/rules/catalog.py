@@ -166,6 +166,16 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "SHOW VARIABLES LIKE 'innodb_flush_log_at_trx_commit'.",
         "Use 1 unless the data is rebuildable and the loss window is accepted.",
     ),
+    "binlog_large_transaction": (
+        "info",
+        "replication",
+        "Large transaction or statement in the binary log",
+        "A transaction with many row events or many bytes, or a very large statement event, is "
+        "applied by a replica in one piece: it delays everything behind it and raises lag.",
+        "binlog_events (the large_transactions list has the GTID, positions and tables).",
+        "Find the writer and split the change into smaller batches; on replicas consider "
+        "parallel applier settings only after the transaction size is under control.",
+    ),
     "backup_no_pitr": (
         "warning",
         "backup",
@@ -573,6 +583,15 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "Sorts spill to disk because sort_buffer_size is too small for the result.",
         "Run query_review for the digest.",
         "Support the ORDER BY with an index, or raise sort_buffer_size for the session.",
+    ),
+    "query_full_joins": (
+        "warning",
+        "queries",
+        "Statement joins without an index on the joined table",
+        "A joined table is read in full for every row of the previous table, so cost grows "
+        "with the product of the table sizes.",
+        "Run query_review, then explain_digest on the digest and look for access type ALL.",
+        "Index the join column of the joined table; keep type and collation equal on both sides.",
     ),
     "query_errors": (
         "warning",

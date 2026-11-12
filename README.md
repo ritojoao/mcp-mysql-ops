@@ -105,7 +105,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | Tool | What it returns |
 |---|---|
 | `list_targets` | Configured database targets (name, host, port, user, TLS); no passwords. |
-| `health_check` | Start here: ranked findings across config, workload, replication and storage, with `skipped_checks`. |
+| `health_check` | Start here: ranked findings across config, workload, replication and storage, with `skipped_checks`. `since_last=true` adds `changes` (new, resolved, worsened findings) against the previous run in the same server process (memory only). |
 | `fleet_overview` | `health_check` summary for every configured target, worst first. |
 | `config_drift` | Global variables whose values differ between targets. |
 | `schema_diff` | Table, column and index differences between two named targets. |
@@ -121,13 +121,14 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `lock_waits` | Who blocks whom, with the blocking statement. |
 | `session_detail` | Drill-down on one thread: statements, locks, memory, DDL state. |
 | `top_queries` | Heaviest statement digests from `performance_schema`. |
-| `query_review` | Ranked workload findings per statement digest. |
+| `query_review` | Ranked workload findings per statement digest (disk temp tables, sort merges, full joins) and a workload mix by statement type with read/write ratio. |
 | `index_advice` | Candidate indexes for full-scan digests. |
 | `error_log` | Recent server error log entries with counts by priority. |
 | `status_sample` | Per-second status rates between two snapshots. |
 | `workload_sample` | What is hurting right now: statement and wait deltas over a short interval. |
 | `ddl_progress` | Running ALTER TABLE / CREATE INDEX / OPTIMIZE with stage progress and blockers. |
 | `cluster_status` | Group Replication / InnoDB Cluster or Galera state. |
+| `binlog_events` | Bounded `SHOW BINLOG EVENTS` for one validated binary log file: type, position, server_id, end_log_pos, redacted Query text, counts by type and large-transaction flags (MySQL and MariaDB). |
 | `backup_readiness` | Read-only recoverability signals: binary log (point-in-time recovery), retention, durability, GTID, backup source and backup lock. |
 | `explain_finding` | Explains one finding code: meaning, how to verify, text-only fix. Resource `mysqlops://findings` lists all. |
 | `access_check` | What the connected account can do, missing and excess privileges. |

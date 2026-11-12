@@ -146,3 +146,15 @@ def test_static_audit_covers_slow_log_select() -> None:
         check_read_only(sql)
         assert re.search(r"\bFROM\s+mysql\.slow_log\b", sql, re.I)
         assert "%s" in sql and "ORDER BY start_time DESC" in sql
+
+
+def test_static_audit_covers_binlog_events_statement() -> None:
+    hits = [sql for name, sql in _sql_literals() if "SHOW BINLOG EVENTS" in sql]
+    assert hits, "the SHOW BINLOG EVENTS statement must be inside the audited literals"
+    for sql in hits:
+        check_read_only(sql)
+        assert sql.startswith("SHOW BINLOG EVENTS IN '"), sql
+    check_read_only("SHOW BINLOG EVENTS IN 'binlog.000002' FROM 4 LIMIT 50")
+    for hostile in ("SHOW BINLOG EVENTS IN 'a'; DROP TABLE t -- ' FROM 4 LIMIT 5",):
+        with pytest.raises(ReadOnlyViolation):
+            check_read_only(hostile)

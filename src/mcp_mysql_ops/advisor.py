@@ -158,6 +158,7 @@ from .rules.queries import (
     split_conjuncts,
     stale_histograms,
     suggest_for_table,
+    workload_mix,
 )
 from .rules.replication import (
     _ERRANT_WHY,
@@ -494,6 +495,7 @@ __all__ = [
     "resolve_tables",
     "review_config",
     "review_digests",
+    "workload_mix",
     "slow_log_findings",
     "review_partitions",
     "review_schema",

@@ -10,7 +10,8 @@ import pymysql
 
 from ..compat import ServerInfo, normalize_replication_key
 from ..db import ConfigError, Session, validate_heartbeat_table
-from ._common import _ACCESS_DENIED, _num, _record, _unavailable, fmt_bytes
+from ..rules._core import make_finding
+from ._common import _ACCESS_DENIED, _num, _rd, _record, _unavailable, clamp, fmt_bytes
 
 # ---------------------------------------------------------------------------
 # Replication
@@ -710,3 +711,231 @@ def cluster_status(s: Session) -> dict[str, Any]:
     if errors:
         none["errors"] = errors
     return none
+
+
+# ---------------------------------------------------------------------------
+# Binlog event inspection (SHOW BINLOG EVENTS), bounded and read-only
+
+BINLOG_EVENTS_MAX = 200
+BINLOG_FIRST_POSITION = 4  # the first event of every binary log (after the 4-byte magic number)
+BINLOG_BIG_QUERY_BYTES = 256 * 1024  # one Query/Annotate_rows event this large is a big statement
+BINLOG_BIG_TXN_ROW_EVENTS = 100  # row events (each holds many rows) inside one transaction
+BINLOG_BIG_TXN_BYTES = 8 * 1024 * 1024  # bytes between a transaction's first and last event
+BINLOG_INFO_MAX = 300
+_BINLOG_NAME = re.compile(r"[A-Za-z0-9_.-]{1,255}")
+_ROW_EVENT = re.compile(r"(?:Write|Update|Delete)_rows", re.I)
+_GTID_EVENTS = frozenset({"gtid", "anonymous_gtid", "gtid_log_event"})
+_STMT_EVENTS = frozenset({"query", "annotate_rows"})
+_MYSQL_GTID = re.compile(r"'([0-9a-fA-F-]{36}:\d+)'")
+_MARIA_GTID = re.compile(r"GTID (\d+-\d+-\d+)")
+_TABLE_MAP = re.compile(r"\((.{1,200})\)\s*$")
+# ER_ERROR_WHEN_EXECUTING_COMMAND (bad position), ER_UNKNOWN_TARGET_BINLOG
+_BINLOG_REFUSED = {1220: "position", 1373: "file"}
+
+BINLOG_PRIVILEGE_NOTE = (
+    "Listing binary logs needs REPLICATION CLIENT and reading events needs REPLICATION SLAVE "
+    "(MariaDB 10.5.2+: BINLOG MONITOR for both); the connected account lacks one of them, "
+    "so no events are read"
+)
+
+
+def _binlog_file_rows(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        low = {str(k).lower(): v for k, v in r.items()}
+        out.append({"name": str(low.get("log_name")), "bytes": int(_num(low.get("file_size")))})
+    return out
+
+
+def _gtid_of(info: str) -> str | None:
+    m = _MYSQL_GTID.search(info) or _MARIA_GTID.search(info)
+    return m.group(1) if m else None
+
+
+def summarize_binlog_events(
+    s: Session, rows: Sequence[dict[str, Any]], truncated: bool
+) -> dict[str, Any]:
+    """Events, counts by type and large-transaction candidates from SHOW BINLOG EVENTS rows.
+
+    Query and Annotate_rows text is redacted like every other statement text (MYSQL_REDACT_SQL).
+    A transaction runs from a GTID event (MySQL Gtid or Anonymous_Gtid, MariaDB Gtid) or a
+    ``BEGIN`` Query to the next one. Rows are not visible per event, so "many rows" means many
+    row events (each carries up to binlog_row_event_max_size bytes) or many bytes. Pure apart
+    from the session redaction flag.
+    """
+    events: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    txns: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    big_queries: list[dict[str, Any]] = []
+    for r in rows:
+        low = {str(k).lower(): v for k, v in r.items()}
+        etype = str(low.get("event_type") or "")
+        kind = etype.lower()
+        pos = int(_num(low.get("pos")))
+        end = int(_num(low.get("end_log_pos")))
+        size = max(end - pos, 0)
+        raw_info = str(low.get("info") or "")
+        info: Any = raw_info[:4096]
+        if kind in _STMT_EVENTS:
+            info = _rd(s, info)
+        events.append(
+            {
+                "event_type": etype,
+                "position": pos,
+                "server_id": low.get("server_id"),
+                "end_log_pos": end,
+                "size_bytes": size,
+                "info": str(info)[:BINLOG_INFO_MAX],
+            }
+        )
+        counts[etype] = counts.get(etype, 0) + 1
+        starts = kind in _GTID_EVENTS or (
+            kind == "query"
+            and raw_info.strip().upper() == "BEGIN"
+            and (cur is None or cur["closed"])
+        )
+        if starts:
+            cur = {
+                "gtid": _gtid_of(raw_info),
+                "start_position": pos,
+                "end_log_pos": end,
+                "row_events": 0,
+                "tables": [],
+                "closed": False,
+            }
+            txns.append(cur)
+        if kind in _STMT_EVENTS and size >= BINLOG_BIG_QUERY_BYTES:
+            big_queries.append({"event_type": etype, "position": pos, "size_bytes": size})
+        if cur is None or kind in {"rotate", "stop", "format_desc"}:
+            continue
+        cur["end_log_pos"] = max(cur["end_log_pos"], end)
+        if _ROW_EVENT.match(etype):
+            cur["row_events"] += 1
+        elif kind == "table_map":
+            m = _TABLE_MAP.search(raw_info)
+            if m and m.group(1) not in cur["tables"] and len(cur["tables"]) < 5:
+                cur["tables"].append(m.group(1))
+        if kind == "xid" or (
+            kind == "query" and raw_info.strip().upper() in ("COMMIT", "ROLLBACK")
+        ):
+            cur["closed"] = True
+    large: list[dict[str, Any]] = []
+    for t in txns:
+        span = t["end_log_pos"] - t["start_position"]
+        reasons = []
+        if t["row_events"] >= BINLOG_BIG_TXN_ROW_EVENTS:
+            reasons.append(f"{t['row_events']} row events")
+        if span >= BINLOG_BIG_TXN_BYTES:
+            reasons.append(f"{fmt_bytes(span)} of binary log")
+        if reasons:
+            large.append(
+                {
+                    "gtid": t["gtid"],
+                    "start_position": t["start_position"],
+                    "end_log_pos": t["end_log_pos"],
+                    "bytes": span,
+                    "row_events": t["row_events"],
+                    "tables": t["tables"],
+                    "complete": t["closed"],
+                    "reasons": reasons,
+                }
+            )
+    findings = []
+    if large or big_queries:
+        findings.append(
+            make_finding(
+                "binlog_large_transaction",
+                "info",
+                "replication",
+                "Large transaction or statement in the binary log",
+                f"{len(large)} transaction(s) with at least {BINLOG_BIG_TXN_ROW_EVENTS} row events "
+                f"or {fmt_bytes(BINLOG_BIG_TXN_BYTES)}, and {len(big_queries)} statement event(s) "
+                f"of {fmt_bytes(BINLOG_BIG_QUERY_BYTES)} or more, in this window of events.",
+                "Large transactions delay replicas and group commit; find the writer and batch "
+                "the change into smaller transactions.",
+            )
+        )
+    return {
+        "events": events,
+        "count_by_type": dict(sorted(counts.items(), key=lambda kv: -kv[1])),
+        "transactions_seen": len(txns),
+        "large_transactions": large[:20],
+        "big_statement_events": big_queries[:20],
+        "findings": findings,
+        "window_truncated": truncated,
+    }
+
+
+def binlog_events(
+    s: Session, log_file: str | None = None, position: int = 4, limit: int = 50
+) -> dict[str, Any]:
+    """Bounded SHOW BINLOG EVENTS for one binary log file of this server.
+
+    ``log_file`` must be one of the names SHOW BINARY LOGS returns (default: the current, last
+    file) and match a plain file-name pattern; free text never reaches the statement.
+    ``position`` is clamped to 4 or more and must be an event boundary (the first event is at 4,
+    ``next_position`` of a previous call is one). ``limit`` is 1-200. The fixed statement is
+    ``SHOW BINLOG EVENTS IN '<file>' FROM <int> LIMIT <int>`` on MySQL and MariaDB alike; only
+    the event names differ (MySQL Gtid/Anonymous_Gtid, MariaDB Gtid and Annotate_rows).
+    """
+    limit = clamp(limit, 1, BINLOG_EVENTS_MAX)
+    position = max(BINLOG_FIRST_POSITION, int(position))
+    try:
+        files = _binlog_file_rows(s.all("SHOW BINARY LOGS"))
+    except pymysql.err.MySQLError as exc:
+        code = exc.args[0] if exc.args else 0
+        msg = str(exc.args[-1]) if exc.args else str(exc)
+        if code == _NO_BINLOG:
+            return _unavailable("binary logging is off on this server (log_bin = OFF)")
+        if code in _ACCESS_DENIED:
+            return {**_unavailable(msg), "note": BINLOG_PRIVILEGE_NOTE}
+        raise
+    if not files:
+        return _unavailable("SHOW BINARY LOGS returned no files")
+    names = [f["name"] for f in files]
+    chosen = names[-1] if log_file is None else log_file
+    if chosen not in names:
+        raise ValueError(
+            "log_file must be one of the files SHOW BINARY LOGS lists "
+            f"(the latest are {', '.join(names[-5:])}); leave it empty for the current file"
+        )
+    if not _BINLOG_NAME.fullmatch(chosen):
+        raise ValueError("log_file has characters outside letters, digits, dot, dash, underscore")
+    statement = f"SHOW BINLOG EVENTS IN '{chosen}' FROM {position} LIMIT {limit}"
+    try:
+        rows = s.all(statement)
+    except pymysql.err.MySQLError as exc:
+        code = exc.args[0] if exc.args else 0
+        msg = str(exc.args[-1]) if exc.args else str(exc)
+        if code in _ACCESS_DENIED:
+            return {**_unavailable(msg), "note": BINLOG_PRIVILEGE_NOTE}
+        if code in _BINLOG_REFUSED:
+            return {
+                **_unavailable(msg),
+                "note": (
+                    f"position {position} is not the start of an event in {chosen}; use 4 or a "
+                    "next_position from a previous call"
+                    if _BINLOG_REFUSED[code] == "position"
+                    else f"{chosen} is no longer available (purged or rotated away)"
+                ),
+            }
+        raise
+    more = len(rows) >= limit  # a full window: the file may hold more events
+    body = summarize_binlog_events(s, rows[:limit], more)
+    last = body["events"][-1]["end_log_pos"] if body["events"] else position
+    out: dict[str, Any] = {
+        "available": True,
+        "statement": statement,
+        "log_file": chosen,
+        "log_file_is_current": chosen == names[-1],
+        "log_file_bytes": next(f["bytes"] for f in files if f["name"] == chosen),
+        "file_count": len(files),
+        "from_position": position,
+        "limit": limit,
+        **body,
+    }
+    if more:
+        out["next_position"] = last
+        out["note"] = f"window full, more events may follow; call again with position={last}"
+    return out

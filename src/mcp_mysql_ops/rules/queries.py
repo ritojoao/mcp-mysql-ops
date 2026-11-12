@@ -19,6 +19,8 @@ ROWS_PER_SENT_MIN_EXEC = 50
 TMP_DISK_RATIO = 0.5
 RATIO_MIN_EXEC = 10  # tmp-disk and error ratios need a few executions to mean anything
 SORT_MERGE_MIN_EXEC = 100  # "hot digest"
+FULL_JOIN_MIN_EXEC = 50
+FULL_JOIN_RATIO = 0.5
 ERROR_RATIO = 0.01
 DOMINANT_SHARE = 0.4
 QUERY_REVIEW_SKIP_SCHEMAS = frozenset({"performance_schema", "mysql", "sys", "information_schema"})
@@ -64,6 +66,7 @@ def review_digests(rows: Sequence[dict[str, Any]], limit: int = 20) -> list[dict
         sent = _to_float(r.get("rows_sent")) or 0.0
         tmp_disk = _to_float(r.get("tmp_disk_tables")) or 0.0
         merge = _to_float(r.get("sort_merge_passes")) or 0.0
+        full_joins = _to_float(r.get("full_joins")) or 0.0
         errors = _to_float(r.get("errors")) or 0.0
         hits: list[dict[str, Any]] = []
         if n >= NO_INDEX_MIN_EXEC and no_index / n > NO_INDEX_RATIO:
@@ -104,7 +107,20 @@ def review_digests(rows: Sequence[dict[str, Any]], limit: int = 20) -> list[dict
                     "sort_merge_passes",
                     "info",
                     "Statement sorts need merge passes",
-                    f"{int(merge)} sort merge passes over {int(n)} executions.",
+                    f"{int(merge)} sort merge passes over {int(n)} executions "
+                    f"({merge / n:.2f} per execution); the sort buffer was too small for the "
+                    "result, so compare sort_buffer_size in config_review.",
+                )
+            )
+        if n >= FULL_JOIN_MIN_EXEC and full_joins / n > FULL_JOIN_RATIO:
+            hits.append(
+                _digest_finding(
+                    r,
+                    "full_joins",
+                    "warning",
+                    "Statement joins without an index on the joined table",
+                    f"{full_joins / n:.1f} full joins per execution ({int(n)} executions): a "
+                    "joined table is scanned in full for every row of the previous one.",
                 )
             )
         if n >= RATIO_MIN_EXEC and errors / n > ERROR_RATIO:
@@ -133,9 +149,51 @@ def review_digests(rows: Sequence[dict[str, Any]], limit: int = 20) -> list[dict
     return [f for _, f in found[: max(0, int(limit))]]
 
 
+_MIX_KINDS = ("select", "insert", "update", "delete", "replace")
+
+
+def workload_mix(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Executions and latency by statement type, with a read/write ratio. Pure.
+
+    The type is the first keyword of the digest text (a leading ``WITH`` counts as select).
+    Anything else (SET, SHOW, CALL, COMMIT ...) is ``other`` and stays out of the ratio.
+    System-schema digests are ignored, like review_digests.
+    """
+    by: dict[str, dict[str, float]] = {}
+    for r in rows:
+        if str(r.get("db") or "").lower() in QUERY_REVIEW_SKIP_SCHEMAS:
+            continue
+        m = re.match(r"[\s(]*([A-Za-z]+)", str(r.get("query") or ""))
+        word = m.group(1).lower() if m else ""
+        kind = "select" if word == "with" else word if word in _MIX_KINDS else "other"
+        slot = by.setdefault(kind, {"executions": 0.0, "latency_s": 0.0})
+        slot["executions"] += _to_float(r.get("exec_count")) or 0.0
+        slot["latency_s"] += _to_float(r.get("total_latency_s")) or 0.0
+    total = sum(v["executions"] for v in by.values())
+    mix = {
+        k: {
+            "executions": int(v["executions"]),
+            "share": round(v["executions"] / total, 4) if total else 0.0,
+            "latency_s": round(v["latency_s"], 3),
+        }
+        for k, v in sorted(by.items(), key=lambda kv: -kv[1]["executions"])
+    }
+    reads = by.get("select", {}).get("executions", 0.0)
+    writes = sum(
+        by.get(k, {}).get("executions", 0.0) for k in ("insert", "update", "delete", "replace")
+    )
+    return {
+        "by_statement_type": mix,
+        "read_write_ratio": round(reads / writes, 2) if writes else None,
+        "reads": int(reads),
+        "writes": int(writes),
+    }
+
+
 _STATUS_DUPLICATES = {
     "tmp_disk_tables": "status_tmp_disk_tables",
     "no_index_used": "status_select_full_join",
+    "full_joins": "status_select_full_join",
 }
 
 
@@ -174,6 +232,7 @@ def query_review_thresholds() -> dict[str, Any]:
         "rows_examined_per_sent": f">{ROWS_PER_SENT_LIMIT}, exec_count >= {ROWS_PER_SENT_MIN_EXEC}",
         "tmp_disk_tables": f">{TMP_DISK_RATIO} per execution, exec_count >= {RATIO_MIN_EXEC}",
         "sort_merge_passes": f">0, exec_count >= {SORT_MERGE_MIN_EXEC}",
+        "full_joins": f">{FULL_JOIN_RATIO} per execution, exec_count >= {FULL_JOIN_MIN_EXEC}",
         "errors": f">{ERROR_RATIO:.0%} of executions, exec_count >= {RATIO_MIN_EXEC}",
         "dominant_statement": f">{DOMINANT_SHARE:.0%} of total latency",
     }

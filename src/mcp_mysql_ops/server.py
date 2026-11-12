@@ -186,7 +186,10 @@ def list_targets() -> dict[str, Any]:
 
 @_tool
 def health_check(
-    min_severity: str = "info", sections: list[str] | None = None, target: str | None = None
+    min_severity: str = "info",
+    sections: list[str] | None = None,
+    target: str | None = None,
+    since_last: bool = False,
 ) -> dict[str, Any]:
     """Start here. One ranked findings report (overall ok/warning/critical) across status,
     configuration, replication, long transactions, lock waits and risky accounts.
@@ -196,8 +199,19 @@ def health_check(
     named timings keys (status, variables, replication, backup, innodb, long_transactions,
     lock_waits, ddl_progress, deadlock, cluster, users, access, user_data_size, error_log,
     query_review, schema_columns, clients, slow_log); the rest are skipped as 'not requested'.
-    slow_log is optional: it runs only when named (it reads mysql.slow_log)."""
-    return run(tools.health_check, target=target, min_severity=min_severity, sections=sections)
+    slow_log is optional: it runs only when named (it reads mysql.slow_log).
+    since_last=true adds a changes block against the previous health_check of the same target in
+    this server process: new, resolved and worsened (severity up) findings (matched by code and
+    subject) and previous_run_at. A first run returns it empty with a note. The previous finding
+    sets are kept in memory only (a few targets, nothing on disk, lost on restart)."""
+    return run(
+        tools.health_check,
+        target=target,
+        min_severity=min_severity,
+        sections=sections,
+        since_last=since_last,
+        store_key=target or "default",
+    )
 
 
 @_tool
@@ -513,6 +527,30 @@ def backup_readiness(target: str | None = None) -> dict[str, Any]:
     backup_lock_unavailable and the durability codes. Unreadable parts go to skipped_checks.
     Nothing is locked, flushed or purged."""
     return run(tools.backup_readiness, target=target)
+
+
+@_tool
+def binlog_events(
+    log_file: str | None = None,
+    position: int = 4,
+    limit: int = 50,
+    target: str | None = None,
+) -> dict[str, Any]:
+    """Triage errant transactions and replication breaks: a bounded window of SHOW BINLOG EVENTS
+    for one binary log file. log_file must be a name SHOW BINARY LOGS lists (default: the
+    current file; anything else is refused, never put into the statement). position is the
+    byte position to start from (default 4, the first event; it must be an event boundary, so use
+    next_position from a previous call to page). limit is 1-200 events. Returns per event the
+    type, position, server_id, end_log_pos, size and info (Query and Annotate_rows text has its
+    literals redacted unless MYSQL_REDACT_SQL=false), counts by event type, GTIDs per transaction,
+    and large transactions (100 or more row events, 8 MiB or more of log, or a statement event of
+    256 KiB or more) with the finding binlog_large_transaction. Works the same on MariaDB; only
+    the event names differ (Gtid, Annotate_rows). Needs REPLICATION CLIENT plus REPLICATION SLAVE
+    (MariaDB 10.5.2+: BINLOG MONITOR); without them, or with log_bin off, the answer is
+    available=false with a note. Nothing is flushed, purged or replayed."""
+    return run(
+        tools.binlog_events, log_file=log_file, position=position, limit=limit, target=target
+    )
 
 
 @_tool
@@ -934,6 +972,7 @@ TOOL_BLURBS: dict[str, str] = {
     "innodb_status": "InnoDB engine status sections",
     "replication_status": "lag, GTIDs, errant transactions, binary log use",
     "backup_readiness": "point-in-time recovery, binlog retention, durability, backup source",
+    "binlog_events": "bounded SHOW BINLOG EVENTS window, large transactions",
     "cluster_status": "Group Replication and Galera",
     "users": "accounts and risky grants",
     "access_check": "the monitoring account's own grants and session safety",
@@ -996,7 +1035,10 @@ INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "innodb_status",
         ),
     ),
-    ("Replication/HA", ("replication_status", "backup_readiness", "cluster_status")),
+    (
+        "Replication/HA",
+        ("replication_status", "backup_readiness", "binlog_events", "cluster_status"),
+    ),
     ("Security", ("users", "access_check")),
     ("Reference", ("explain_finding",)),
 )

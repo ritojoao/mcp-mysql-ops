@@ -38,6 +38,7 @@ CAPS: dict[str, tuple[str, int, int]] = {
     "query_review": ("limit", 20, 200),
     "index_advice": ("limit", 10, 25),
     "error_log": ("limit", 50, 500),
+    "binlog_events": ("limit", 50, 200),
     "workload_sample": ("limit", 20, 200),
     "memory_usage": ("limit", 20, 200),
     "io_hotspots": ("limit", 20, 200),

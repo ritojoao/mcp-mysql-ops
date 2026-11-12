@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-12
+
 ### Added
 
 - `mcp-mysql-ops --doctor`: pre-flight check of every target (connect, version, grants, TLS) that
@@ -24,6 +26,11 @@ All notable changes to this project are documented here. The format follows
 - Tool schemas now describe `limit`, `schema`, `target` and other shared parameters.
 - `scripts/test-docker.sh` always cleans up on exit (trap), prunes untagged images and skips fstrim
   when the binary is missing in the WSL distro.
+
+### Verified
+
+- Unit suite (`pytest -q`): 1327 passed, 82 skipped (integration tests need Docker).
+- Integration matrix (mysql 5.7/8.0/8.4, mariadb 10.6/11.4) runs in CI on push.
 
 ## [0.6.0] - 2026-11-12
 
@@ -343,7 +350,8 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.3.0...v0.4.0
