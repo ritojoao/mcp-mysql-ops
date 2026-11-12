@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from mcp_mysql_ops.compat import ServerInfo
-from mcp_mysql_ops.db import Session
+from mcp_mysql_ops.db import Session, check_read_only
 
 MYSQL84 = ServerInfo("mysql", (8, 4, 0), "8.4.0")
 MYSQL57 = ServerInfo("mysql", (5, 7, 44), "5.7.44")
@@ -35,6 +35,7 @@ class FakeSession(Session):
         self.selected_db = name
 
     def _answer(self, sql: str, args: Any) -> list[dict[str, Any]]:
+        check_read_only(sql)  # same guard as the real Session
         self.queries.append((sql, args))
         for pattern, answer in self.responses:
             if pattern.search(sql):

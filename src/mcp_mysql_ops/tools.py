@@ -7,6 +7,7 @@ them easy to test against a real server.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -540,6 +541,261 @@ def lock_waits(s: Session, limit: int = 50) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# DDL progress
+
+DDL_LONG_SECONDS = 3600
+DDL_BLOCKED_CRITICAL = 5
+_DDL_START = re.compile(
+    r"(?:ALTER\s+(?:ONLINE\s+|IGNORE\s+)*TABLE|CREATE\s+(?:UNIQUE\s+|FULLTEXT\s+|SPATIAL\s+)?INDEX"
+    r"|DROP\s+INDEX|OPTIMIZE\s+(?:NO_WRITE_TO_BINLOG\s+|LOCAL\s+)?TABLE)\b",
+    re.I,
+)
+_DDL_LEADING = re.compile(r"(?:\s+|/\*(?!!|M!).*?\*/|--[ \t][^\n]*|#[^\n]*)*", re.S)
+_IDENT = r"(?:`[^`]+`|[\w$]+)"
+_DDL_TABLE = re.compile(
+    rf"(?:ALTER\s+(?:ONLINE\s+|IGNORE\s+)*TABLE|OPTIMIZE\s+(?:NO_WRITE_TO_BINLOG\s+|LOCAL\s+)?TABLE"
+    rf"|\bON)\s+({_IDENT}(?:\s*\.\s*{_IDENT})?)",
+    re.I,
+)
+_MDL_STATE = "waiting for table metadata lock"
+
+
+def _ddl_unquote(part: str) -> str:
+    part = part.strip()
+    return part[1:-1] if part.startswith("`") and part.endswith("`") else part
+
+
+def is_ddl_statement(sql: str | None) -> bool:
+    """True for ALTER TABLE, CREATE/DROP INDEX and OPTIMIZE TABLE text. Pure."""
+    if not sql:
+        return False
+    return _DDL_START.match(_DDL_LEADING.sub("", sql, count=1)) is not None
+
+
+def ddl_target(sql: str | None) -> tuple[str | None, str | None]:
+    """(schema, table) a DDL statement names, either may be None. Pure."""
+    if not sql:
+        return None, None
+    m = _DDL_TABLE.search(_DDL_LEADING.sub("", sql, count=1))
+    if m is None:
+        return None, None
+    parts = re.findall(_IDENT, m.group(1))
+    if len(parts) == 2:
+        return _ddl_unquote(parts[0]), _ddl_unquote(parts[1])
+    return None, _ddl_unquote(parts[0])
+
+
+def ddl_progress_fields(
+    completed: Any, estimated: Any, elapsed: Any
+) -> tuple[float | None, int | None]:
+    """(percent done, naive ETA seconds) from stage work units and elapsed time. Pure.
+
+    The ETA assumes the rest runs at the average speed so far; stages that restart their
+    counters make it unreliable, hence "naive".
+    """
+    done, total, secs = _num(completed), _num(estimated), _num(elapsed)
+    if total <= 0 or done < 0:
+        return None, None
+    pct = round(min(100.0, 100.0 * done / total), 1)
+    if done <= 0 or secs <= 0:
+        return pct, None
+    return pct, int(secs * (total - done) / done)
+
+
+def _ddl_mdl_pending(s: Session) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Pending metadata lock requests (the lock_waits query); (None, reason) when unreadable."""
+    try:
+        if not _perf_schema_on(s):
+            return None, "performance_schema is OFF"
+        return s.all(_MDL_WAITS, [1000]), None
+    except pymysql.err.MySQLError as exc:
+        return None, f"metadata_locks not readable: {exc.args[-1] if exc.args else exc}"
+
+
+def _ddl_stage_rows(s: Session, skipped: list[dict[str, str]]) -> dict[int, dict[str, Any]]:
+    """stage/innodb/alter% progress by pid (MySQL; instruments must be enabled)."""
+    try:
+        rows = s.all(
+            f"""SELECT t.PROCESSLIST_ID AS pid, sg.EVENT_NAME AS stage,
+                       sg.WORK_COMPLETED AS work_completed, sg.WORK_ESTIMATED AS work_estimated,
+                       t.PROCESSLIST_TIME AS elapsed_seconds,
+                       LEFT(st.SQL_TEXT, {QUERY_TEXT_MAX}) AS statement
+                FROM performance_schema.events_stages_current sg
+                JOIN performance_schema.threads t ON t.THREAD_ID = sg.THREAD_ID
+                LEFT JOIN performance_schema.events_statements_current st
+                  ON st.THREAD_ID = sg.THREAD_ID AND st.EVENT_ID = sg.NESTING_EVENT_ID
+                WHERE sg.EVENT_NAME LIKE 'stage/innodb/alter%'
+                ORDER BY t.PROCESSLIST_TIME DESC LIMIT 50"""
+        )
+    except pymysql.err.MySQLError as exc:
+        skipped.append(
+            {
+                "check": "ddl_progress.stages",
+                "reason": "events_stages_current not readable: "
+                f"{exc.args[-1] if exc.args else exc}",
+            }
+        )
+        return {}
+    return {int(r["pid"]): r for r in rows if r.get("pid") is not None}
+
+
+def _ddl_disabled_instruments(s: Session) -> str | None:
+    """Reason text when the stage instruments or consumer are off (read only, never changed)."""
+    off: list[str] = []
+    try:
+        ins = s.all(
+            "SELECT NAME, ENABLED FROM performance_schema.setup_instruments "
+            "WHERE NAME LIKE 'stage/innodb/alter%'"
+        )
+        if not ins:
+            off.append("no stage/innodb/alter% instruments exist on this server")
+        elif any(str(r.get("ENABLED")).upper() != "YES" for r in ins):
+            n = sum(str(r.get("ENABLED")).upper() != "YES" for r in ins)
+            off.append(f"{n} of {len(ins)} stage/innodb/alter% instruments are disabled")
+        con = s.all(
+            "SELECT NAME, ENABLED FROM performance_schema.setup_consumers "
+            "WHERE NAME = 'events_stages_current'"
+        )
+        if any(str(r.get("ENABLED")).upper() != "YES" for r in con):
+            off.append("consumer events_stages_current is disabled")
+    except pymysql.err.MySQLError as exc:
+        return f"setup tables not readable: {exc.args[-1] if exc.args else exc}"
+    if not off:
+        return None
+    return (
+        "; ".join(off) + ". Progress percent is unavailable; enable them with UPDATE on "
+        "performance_schema.setup_instruments / setup_consumers if you want it "
+        "(this tool does not change settings)"
+    )
+
+
+def ddl_progress(s: Session) -> dict[str, Any]:
+    """Running ALTER/CREATE INDEX/OPTIMIZE: stage progress, elapsed, naive ETA and the sessions
+    queued behind the DDL's metadata lock. Read only; advice is text, nothing is killed."""
+    skipped: list[dict[str, str]] = []
+    mariadb = s.info.is_mariadb
+    extra = ", STAGE AS stage_no, MAX_STAGE AS max_stage, PROGRESS AS progress" if mariadb else ""
+    table = "information_schema.PROCESSLIST" if mariadb else _processlist_table(s)
+    rows = s.all(
+        f"""SELECT ID AS pid, USER AS user, TIME AS time, STATE AS state,
+                   LEFT(INFO, {QUERY_TEXT_MAX}) AS info{extra}
+            FROM {table} WHERE COMMAND <> 'Sleep' AND INFO IS NOT NULL
+            ORDER BY TIME DESC LIMIT 2000"""
+    )
+    running = [r for r in rows if is_ddl_statement(r.get("info"))]
+    stages: dict[int, dict[str, Any]] = {}
+    source = "processlist"
+    if mariadb:
+        source = "information_schema.PROCESSLIST (STAGE, MAX_STAGE, PROGRESS)"
+    elif running:
+        if _perf_schema_on(s):
+            stages = _ddl_stage_rows(s, skipped)
+            source = "performance_schema.events_stages_current"
+            if any(int(r["pid"]) not in stages for r in running):
+                why = _ddl_disabled_instruments(s)
+                if why:
+                    skipped.append({"check": "ddl_progress.instruments", "reason": why})
+        else:
+            skipped.append(
+                {
+                    "check": "ddl_progress.stages",
+                    "reason": "performance_schema is OFF; showing processlist state only",
+                }
+            )
+    pending: list[dict[str, Any]] | None = None
+    mdl_reason: str | None = None
+    if running:
+        pending, mdl_reason = _ddl_mdl_pending(s)
+        if pending is not None:
+            pending = [m for m in pending if m.get("lock_status") == "PENDING"]
+        else:
+            skipped.append({"check": "ddl_progress.metadata_locks", "reason": str(mdl_reason)})
+    ddl: list[dict[str, Any]] = []
+    for r in running:
+        pid = int(r["pid"])
+        elapsed = int(_num(r.get("time")))
+        stage_row = stages.get(pid)
+        stage: str | None = None
+        pct: float | None = None
+        eta: int | None = None
+        if mariadb:
+            if _num(r.get("max_stage")) > 0:
+                stage = f"{int(_num(r.get('stage_no')))}/{int(_num(r.get('max_stage')))}"
+                pct = round(_num(r.get("progress")), 1)
+                if pct > 0:
+                    eta = int(elapsed * (100 - pct) / pct)
+            else:
+                stage = r.get("state") or None
+        elif stage_row is not None:
+            stage = stage_row.get("stage")
+            pct, eta = ddl_progress_fields(
+                stage_row.get("work_completed"), stage_row.get("work_estimated"), elapsed
+            )
+        else:
+            stage = r.get("state") or None
+        schema, tbl = ddl_target(r.get("info"))
+        blocked: list[int] = []
+        if pending is not None:
+            for m in pending:
+                if int(m["pid"]) == pid:
+                    continue
+                if tbl is not None and m.get("object_name") == tbl:
+                    if schema is None or m.get("object_schema") == schema:
+                        blocked.append(int(m["pid"]))
+            if tbl is None:
+                mine = {
+                    (m.get("object_schema"), m.get("object_name"))
+                    for m in pending
+                    if int(m["pid"]) == pid
+                }
+                blocked = [
+                    int(m["pid"])
+                    for m in pending
+                    if (m.get("object_schema"), m.get("object_name")) in mine
+                    and int(m["pid"]) != pid
+                ]
+        else:  # no metadata_locks: count sessions in the MDL wait state that name the table
+            for o in rows:
+                if int(o["pid"]) == pid or str(o.get("state") or "").lower() != _MDL_STATE:
+                    continue
+                if tbl is not None and re.search(
+                    rf"(?<![\w$]){re.escape(tbl)}(?![\w$])", str(o.get("info") or ""), re.I
+                ):
+                    blocked.append(int(o["pid"]))
+        blocked = sorted(set(blocked))
+        entry: dict[str, Any] = {
+            "pid": pid,
+            "user": r.get("user"),
+            "statement": _rd(s, r.get("info")),
+            "schema": schema,
+            "table": tbl,
+            "stage": stage,
+            "percent_done": pct,
+            "elapsed_seconds": elapsed,
+            "eta_seconds": eta,
+            "eta_note": "naive: assumes the remaining work runs at the average speed so far",
+            "blocked_sessions": len(blocked),
+            "blocked_pids": blocked[:50],
+        }
+        if blocked:
+            entry["advice"] = (
+                f"{len(blocked)} session(s) wait for the metadata lock on "
+                f"{tbl or 'the table'} behind this DDL. If the DDL itself waits for a lock, find "
+                "the older open transaction that holds it in lock_waits and ask its owner to "
+                "commit or roll back; otherwise let the DDL finish or schedule the change in a "
+                "quieter window. Nothing is killed by this tool."
+            )
+        ddl.append(entry)
+    return {
+        "available": True,
+        "source": source,
+        "running_ddl": len(ddl),
+        "ddl": ddl,
+        "skipped_checks": skipped,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Queries
 
 TOP_QUERY_ORDER = {
@@ -570,6 +826,7 @@ def top_queries(
         where.append("SCHEMA_NAME = %s")
         args.append(schema)
     args.append(clamp(limit, 1, 200))
+    has_q = _has_digest_quantiles(s)
     rows = s.all(
         f"""SELECT SCHEMA_NAME AS db, DIGEST AS digest,
                    LEFT(DIGEST_TEXT, {QUERY_TEXT_MAX}) AS query,
@@ -582,7 +839,8 @@ def top_queries(
                    SUM_ROWS_AFFECTED AS rows_affected, SUM_NO_INDEX_USED AS no_index_used,
                    SUM_CREATED_TMP_DISK_TABLES AS tmp_disk_tables,
                    SUM_SORT_MERGE_PASSES AS sort_merge_passes, SUM_ERRORS AS errors,
-                   FIRST_SEEN AS first_seen, LAST_SEEN AS last_seen
+                   FIRST_SEEN AS first_seen,
+                   LAST_SEEN AS last_seen{_QUANTILE_SELECT if has_q else ""}
             FROM performance_schema.events_statements_summary_by_digest
             WHERE {" AND ".join(where)}
             ORDER BY {TOP_QUERY_ORDER[order_by]} DESC
@@ -592,7 +850,159 @@ def top_queries(
     for r in rows:
         ex, sent = _num(r.get("rows_examined")), _num(r.get("rows_sent"))
         r["rows_examined_per_sent"] = round(ex / sent, 1) if sent else None
-    return {"available": True, "order_by": order_by, "queries": rows}
+    result: dict[str, Any] = {"available": True, "order_by": order_by, "queries": rows}
+    if not has_q:
+        result["quantiles_note"] = QUANTILES_NOTE
+    return result
+
+
+QUANTILES_NOTE = (
+    "p95_ms / p99_ms are absent: QUANTILE_95 / QUANTILE_99 exist only on MySQL 8.0+ "
+    "(not MariaDB or 5.7)."
+)
+_QUANTILE_SELECT = """,
+                   ROUND(QUANTILE_95 / 1e9, 3) AS p95_ms, ROUND(QUANTILE_99 / 1e9, 3) AS p99_ms"""
+
+
+def _has_digest_quantiles(s: Session) -> bool:
+    """QUANTILE_95/99 columns of the digest summary exist on MySQL 8.0+ only."""
+    return not s.info.is_mariadb and s.info.at_least(8, 0, 0)
+
+
+_DIGEST_COUNTERS = ("calls", "timer_ps", "rows_examined", "rows_sent", "no_index_used", "tmp_disk")
+
+
+def _digest_key(row: dict[str, Any]) -> tuple[Any, Any]:
+    return (row.get("schema"), row.get("digest"))
+
+
+def compute_digest_deltas(
+    first: Sequence[dict[str, Any]], second: Sequence[dict[str, Any]], elapsed: float
+) -> dict[str, Any]:
+    """Per-digest activity between two snapshots of the digest summary. Pure.
+
+    Rows carry ``schema``, ``digest``, ``query``, ``calls``, ``timer_ps`` (SUM_TIMER_WAIT),
+    ``rows_examined``, ``rows_sent``, ``no_index_used``, ``tmp_disk`` and optionally ``p95_ps`` /
+    ``p99_ps``. A digest only in ``second`` counts from zero; a digest whose counters went down
+    (the table was truncated in between) is listed in ``reset_digests`` and dropped; a digest with
+    no new calls is left out. Rates are ``None`` when ``elapsed`` is not positive. Result is
+    sorted by the delta of ``timer_ps``, highest first.
+    """
+    before = {_digest_key(r): r for r in first}
+    digests: list[dict[str, Any]] = []
+    resets: list[dict[str, Any]] = []
+    new = 0
+
+    def rate(v: float) -> float | None:
+        return round(v / elapsed, 3) if elapsed > 0 else None
+
+    for row in second:
+        key = _digest_key(row)
+        prev = before.get(key)
+        if prev is None:
+            new += 1
+            base = {c: 0.0 for c in _DIGEST_COUNTERS}
+        else:
+            base = {c: _num(prev.get(c)) for c in _DIGEST_COUNTERS}
+        cur = {c: _num(row.get(c)) for c in _DIGEST_COUNTERS}
+        if any(cur[c] < base[c] for c in _DIGEST_COUNTERS):
+            resets.append(
+                {
+                    "digest": row.get("digest"),
+                    "schema": row.get("schema"),
+                    "reason": "counters decreased between snapshots (digest table truncated)",
+                }
+            )
+            continue
+        d = {c: cur[c] - base[c] for c in _DIGEST_COUNTERS}
+        if d["calls"] <= 0:
+            continue
+        out: dict[str, Any] = {
+            "schema": row.get("schema"),
+            "digest": row.get("digest"),
+            "query": row.get("query"),
+            "calls": int(d["calls"]),
+            "calls_per_s": rate(d["calls"]),
+            "avg_latency_ms": round(d["timer_ps"] / d["calls"] / 1e9, 3),
+            "total_latency_ms": round(d["timer_ps"] / 1e9, 3),
+            "rows_examined_per_s": rate(d["rows_examined"]),
+            "rows_sent_per_s": rate(d["rows_sent"]),
+            "no_index_used_delta": int(d["no_index_used"]),
+            "tmp_disk_tables_delta": int(d["tmp_disk"]),
+            "_timer": d["timer_ps"],
+        }
+        if row.get("p95_ps") is not None:
+            out["p95_ms"] = round(_num(row["p95_ps"]) / 1e9, 3)
+            out["p99_ms"] = round(_num(row.get("p99_ps")) / 1e9, 3)
+        digests.append(out)
+    digests.sort(key=lambda r: r["_timer"], reverse=True)
+    for r in digests:
+        del r["_timer"]
+    return {"digests": digests, "reset_digests": resets, "new_digests": new}
+
+
+def workload_sample(
+    s: Session,
+    interval_seconds: int = 10,
+    limit: int = 20,
+    schema: str | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Digest activity during a short window (two snapshots), ranked by latency added.
+
+    sleep and clock are injectable so tests run instantly.
+    """
+    interval = clamp(interval_seconds, 1, 60)
+    limit = clamp(limit, 1, 200)
+    if not _perf_schema_on(s):
+        return _unavailable(
+            "performance_schema is OFF (MariaDB default). Enable with performance_schema=ON "
+            "in the server config and restart."
+        )
+    has_q = _has_digest_quantiles(s)
+    where = "DIGEST_TEXT IS NOT NULL"
+    args: list[Any] = []
+    if schema:
+        where += " AND SCHEMA_NAME = %s"
+        args.append(schema)
+    quant = ", QUANTILE_95 AS p95_ps, QUANTILE_99 AS p99_ps" if has_q else ""
+    sql = f"""SELECT SCHEMA_NAME AS `schema`, DIGEST AS digest,
+                     LEFT(DIGEST_TEXT, {QUERY_TEXT_MAX}) AS query,
+                     COUNT_STAR AS calls, SUM_TIMER_WAIT AS timer_ps,
+                     SUM_ROWS_EXAMINED AS rows_examined, SUM_ROWS_SENT AS rows_sent,
+                     SUM_NO_INDEX_USED AS no_index_used,
+                     SUM_CREATED_TMP_DISK_TABLES AS tmp_disk{quant}
+              FROM performance_schema.events_statements_summary_by_digest
+              WHERE {where} LIMIT 20000"""
+    first = s.all(sql, args)
+    started = clock()
+    sleep(interval)
+    second = s.all(sql, args)
+    elapsed = clock() - started
+    if elapsed <= 0:
+        elapsed = float(interval)
+    result = compute_digest_deltas(first, second, elapsed)
+    ranked = result["digests"]
+    for r in ranked:
+        r["query"] = _rd(s, r["query"])
+    out: dict[str, Any] = {
+        "available": True,
+        "interval_seconds": interval,
+        "elapsed_seconds": round(elapsed, 2),
+        "digests_active": len(ranked),
+        "new_digests": result["new_digests"],
+        "reset_digests": result["reset_digests"],
+        "digests": ranked[:limit],
+    }
+    if has_q:
+        out["quantiles_note"] = (
+            "p95_ms / p99_ms are cumulative since the digest was created or truncated, "
+            "not limited to this window."
+        )
+    else:
+        out["quantiles_note"] = QUANTILES_NOTE
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2975,14 +3385,44 @@ def _upgrade_partitions(s: Session, findings: list[dict[str, Any]]) -> None:
         )
 
 
-def health_check(s: Session) -> dict[str, Any]:
+DEFAULT_HEALTH_BUDGET_SECONDS = 20.0
+BUDGET_SKIP_REASON = "time budget exhausted"
+
+
+def health_budget_seconds() -> float:
+    """MYSQL_HEALTH_BUDGET_SECONDS (default 20; 0 or negative disables the budget)."""
+    raw = os.environ.get("MYSQL_HEALTH_BUDGET_SECONDS", "").strip()
+    try:
+        return float(raw) if raw else DEFAULT_HEALTH_BUDGET_SECONDS
+    except ValueError:
+        return DEFAULT_HEALTH_BUDGET_SECONDS
+
+
+def health_check(
+    s: Session,
+    budget_seconds: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
     """One ranked report across status, configuration, replication, transactions, locks, accounts.
 
-    Each sub-check is isolated: a missing privilege or view lands in ``skipped_checks``.
+    Each sub-check is isolated: a missing privilege or view lands in ``skipped_checks``. Sections
+    run cheapest and most valuable first; once ``budget_seconds`` (MYSQL_HEALTH_BUDGET_SECONDS)
+    is spent no further section starts, each is listed in ``skipped_checks`` and
+    ``budget_exhausted`` is true. ``timings`` maps each section to its ``elapsed_ms``.
     """
     skipped: list[dict[str, str]] = []
+    timings: dict[str, dict[str, int]] = {}
+    budget = health_budget_seconds() if budget_seconds is None else budget_seconds
+    started = clock()
+    exhausted = False
 
     def gather(name: str, fn: Any, as_input: bool = True) -> Any:
+        nonlocal exhausted
+        t0 = clock()
+        if budget > 0 and t0 - started >= budget:
+            exhausted = True
+            skipped.append({"check": name, "reason": BUDGET_SKIP_REASON})
+            return None
         try:
             return fn()
         except pymysql.err.MySQLError as exc:
@@ -2991,6 +3431,8 @@ def health_check(s: Session) -> dict[str, Any]:
                 return _unavailable(msg)  # evaluate_health files it under skipped_checks
             skipped.append({"check": name, "reason": msg})
             return None
+        finally:
+            timings[name] = {"elapsed_ms": int(round((clock() - t0) * 1000))}
 
     status = gather("status", s.status, as_input=False)
     variables = gather(
@@ -3011,27 +3453,35 @@ def health_check(s: Session) -> dict[str, Any]:
         },
         "status": status,
         "variables": variables,
-        "user_data_bytes": gather("user_data_size", lambda: _user_data_bytes(s), as_input=False),
-        "replication": gather("replication", lambda: replication_status(s)),
-        "innodb": gather(
-            "innodb",
-            lambda: innodb_metrics(s, status, variables) if status and variables else None,
-            as_input=False,
-        ),
-        "long_transactions": gather("long_transactions", lambda: long_transactions(s, 300, 20)),
-        "lock_waits": gather("lock_waits", lambda: lock_waits(s, 20)),
-        "deadlock": gather("deadlock", lambda: deadlock_analysis(s)),
-        "users": gather("users", lambda: users(s)),
-        "cluster": gather("cluster", lambda: cluster_status(s)),
-        "access": gather("access", lambda: access_check(s)),
-        "error_log": gather(
-            "error_log",
-            lambda: error_log(s, advisor.ERROR_LOG_WINDOW_MINUTES, "Error", limit=200),
-        ),
-        "query_review": gather("query_review", lambda: query_review(s, limit=5)),
-        "skipped_checks": skipped,
     }
-    return advisor.evaluate_health(inputs)
+    # cheapest and most valuable first; scans of big catalogs and digest tables last
+    inputs["replication"] = gather("replication", lambda: replication_status(s))
+    inputs["innodb"] = gather(
+        "innodb",
+        lambda: innodb_metrics(s, status, variables) if status and variables else None,
+        as_input=False,
+    )
+    inputs["long_transactions"] = gather("long_transactions", lambda: long_transactions(s, 300, 20))
+    inputs["lock_waits"] = gather("lock_waits", lambda: lock_waits(s, 20))
+    inputs["ddl"] = gather("ddl_progress", lambda: ddl_progress(s))
+    inputs["deadlock"] = gather("deadlock", lambda: deadlock_analysis(s))
+    inputs["cluster"] = gather("cluster", lambda: cluster_status(s))
+    inputs["users"] = gather("users", lambda: users(s))
+    inputs["access"] = gather("access", lambda: access_check(s))
+    inputs["user_data_bytes"] = gather(
+        "user_data_size", lambda: _user_data_bytes(s), as_input=False
+    )
+    inputs["error_log"] = gather(
+        "error_log",
+        lambda: error_log(s, advisor.ERROR_LOG_WINDOW_MINUTES, "Error", limit=200),
+    )
+    inputs["query_review"] = gather("query_review", lambda: query_review(s, limit=5))
+    inputs["skipped_checks"] = skipped
+    report = advisor.evaluate_health(inputs)
+    report["timings"] = timings
+    report["budget_exhausted"] = exhausted
+    report["budget_seconds"] = budget if budget > 0 else None
+    return report
 
 
 def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> dict[str, Any]:

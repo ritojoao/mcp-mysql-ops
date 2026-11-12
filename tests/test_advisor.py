@@ -426,3 +426,69 @@ def test_is_explainable_rejects_truncated_text():
     assert is_explainable(sql, len(sql) + 100)[0] is True
     ok, reason = is_explainable(sql, len(sql))
     assert ok is False and "trunc" in reason.lower()
+
+
+# --- health_check time budget ---------------------------------------------------------------
+
+
+class _JumpClock:
+    """Each call moves time forward by ``step`` seconds."""
+
+    def __init__(self, step: float):
+        self.now = 0.0
+        self.step = step
+
+    def __call__(self) -> float:
+        self.now += self.step
+        return self.now
+
+
+def _budget_session():
+    import pymysql
+
+    from tests.fakes import MYSQL84, FakeSession
+
+    return FakeSession(
+        MYSQL84,
+        [
+            ("SHOW GLOBAL STATUS", [{"Variable_name": "Uptime", "Value": "100"}]),
+            ("SHOW GLOBAL VARIABLES", [{"Variable_name": "log_bin", "Value": "OFF"}]),
+            (".", pymysql.err.OperationalError(1227, "denied")),
+        ],
+    )
+
+
+def test_health_budget_skips_later_sections_and_keeps_earlier_findings():
+    from mcp_mysql_ops import tools
+
+    # clock ticks 1s per call: status and variables fit, the budget (5s) is spent before replication
+    report = tools.health_check(_budget_session(), budget_seconds=5, clock=_JumpClock(1))
+    assert report["budget_exhausted"] is True
+    skipped = {c["check"]: c["reason"] for c in report["skipped_checks"]}
+    assert skipped["query_review"] == "time budget exhausted"
+    assert skipped["error_log"] == "time budget exhausted"
+    assert "status" in report["timings"] and "variables" in report["timings"]
+    assert "query_review" not in report["timings"]
+    assert report["findings"], "findings from completed sections are kept"
+    assert any(f["id"] == "no_binlog" or "binlog" in f["id"] for f in report["findings"])
+
+
+def test_health_budget_not_hit_keeps_default_path():
+    from mcp_mysql_ops import tools
+
+    report = tools.health_check(_budget_session(), budget_seconds=20, clock=_JumpClock(0.001))
+    assert report["budget_exhausted"] is False
+    assert not any(c["reason"] == "time budget exhausted" for c in report["skipped_checks"])
+    assert {"status", "variables", "replication", "query_review"} <= set(report["timings"])
+    assert all(isinstance(t["elapsed_ms"], int) for t in report["timings"].values())
+
+
+def test_health_budget_env_default(monkeypatch):
+    from mcp_mysql_ops import tools
+
+    monkeypatch.delenv("MYSQL_HEALTH_BUDGET_SECONDS", raising=False)
+    assert tools.health_budget_seconds() == 20
+    monkeypatch.setenv("MYSQL_HEALTH_BUDGET_SECONDS", "7.5")
+    assert tools.health_budget_seconds() == 7.5
+    monkeypatch.setenv("MYSQL_HEALTH_BUDGET_SECONDS", "junk")
+    assert tools.health_budget_seconds() == 20

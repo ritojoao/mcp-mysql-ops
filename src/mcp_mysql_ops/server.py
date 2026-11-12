@@ -236,6 +236,29 @@ def status_sample(interval_seconds: int = 10) -> dict[str, Any]:
 
 
 @_tool
+def workload_sample(
+    interval_seconds: int = 10, limit: int = 20, schema: str | None = None
+) -> dict[str, Any]:
+    """What is hurting right now: two snapshots of the statement digest summary
+    interval_seconds apart (clamped to 1-60; the call blocks that long), ranked by the latency
+    added in the window. Per digest: calls/s, average latency, rows examined/s, rows sent/s and
+    the no_index_used / tmp_disk_tables deltas, with p95_ms / p99_ms on MySQL 8.0+ (absent, with
+    a note, on MariaDB and 5.7). Digests whose counters went down (table truncated) are listed
+    in reset_digests and dropped. Needs performance_schema."""
+    return run(tools.workload_sample, interval_seconds=interval_seconds, limit=limit, schema=schema)
+
+
+@_tool
+def ddl_progress() -> dict[str, Any]:
+    """Running ALTER TABLE / CREATE INDEX / OPTIMIZE: pid, statement (redacted), stage, percent
+    done, elapsed seconds and a naive ETA, plus how many sessions wait for the table's metadata
+    lock behind it. MySQL uses the stage/innodb/alter% instruments (disabled instruments are
+    listed in skipped_checks, never changed), MariaDB the processlist STAGE/MAX_STAGE/PROGRESS
+    columns, 5.7 falls back to processlist state. Advice is text only; nothing is killed."""
+    return run(tools.ddl_progress)
+
+
+@_tool
 def cluster_status() -> dict[str, Any]:
     """Group Replication / InnoDB Cluster members and queues, or Galera cluster state.
     Returns type group_replication, galera or none; a server that is not clustered is a
@@ -454,6 +477,9 @@ def lock_contention() -> str:
     """Find who blocks whom and whether deadlocks are recurring."""
     return (
         "Investigate lock contention.\n"
+        "0. If a running schema change (DDL) is involved, call ddl_progress: it shows whether it "
+        "is progressing (percent, naive ETA) and how many sessions queue behind its metadata "
+        "lock.\n"
         "1. Call lock_waits to see waiting and blocking sessions (its blocking tree lists the root "
         "blockers and flags those idle in transaction), then session_detail with the root pid, "
         "plus processlist and long_transactions, to identify the blocker: its statement, how "

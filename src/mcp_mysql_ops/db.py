@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import decimal
 import os
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -81,6 +82,7 @@ class Settings:
     connect_timeout: int = 10
     query_timeout: int = 30
     redact_sql: bool = True  # MYSQL_REDACT_SQL: replace literals in raw statement text
+    lock_wait_timeout: int = 5  # MYSQL_LOCK_WAIT_TIMEOUT: seconds to wait on metadata locks
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -116,6 +118,7 @@ class Settings:
             connect_timeout=_env_int(e, "MYSQL_CONNECT_TIMEOUT", 10),
             query_timeout=_env_int(e, "MYSQL_QUERY_TIMEOUT", 30),
             redact_sql=_env_bool(e, "MYSQL_REDACT_SQL") is not False,
+            lock_wait_timeout=_env_int(e, "MYSQL_LOCK_WAIT_TIMEOUT", 5),
         )
 
     def ssl_kwargs(self) -> dict[str, Any]:
@@ -168,6 +171,72 @@ def _clean_row(row: dict[str, Any]) -> dict[str, Any]:
     return {k: to_jsonable(v) for k, v in row.items()}
 
 
+class ReadOnlyViolation(Exception):
+    """A statement outside the read-only allow-list was refused before reaching the server."""
+
+
+_FORBIDDEN = re.compile(
+    r"\b(?:INTO\s+(?:OUTFILE|DUMPFILE)|FOR\s+UPDATE|LOCK\s+IN\s+SHARE\s+MODE|GET_LOCK)\b",
+    re.I,
+)
+_ALLOWED_START = re.compile(r"(?:SELECT|SHOW|WITH)\b|EXPLAIN\s+FORMAT\s*=\s*JSON\b", re.I)
+_LEADING_NOISE = re.compile(r"(?:\s+|/\*(?!!|M!).*?\*/|--[ \t][^\n]*|--(?=\n)|#[^\n]*)*", re.S)
+
+
+def _mask_literals(sql: str) -> str:
+    """Blank quoted strings, identifiers and comments; executable comments become ';'."""
+    out: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        c = sql[i]
+        if c in "'\"`":
+            j = i + 1
+            while j < n:
+                if sql[j] == "\\" and c != "`":
+                    j += 2
+                    continue
+                if sql[j] == c:
+                    if j + 1 < n and sql[j + 1] == c:
+                        j += 2
+                        continue
+                    break
+                j += 1
+            out.append(" ")
+            i = j + 1
+        elif sql.startswith("/*", i):
+            if sql.startswith(("/*!", "/*M!"), i):
+                out.append(";")  # executable comment: version-conditional code, refuse
+                i += 3
+                continue
+            j = sql.find("*/", i + 2)
+            out.append(" ")
+            i = n if j < 0 else j + 2
+        elif c == "#" or (sql.startswith("--", i) and (i + 2 >= n or sql[i + 2] in " \t\r\n")):
+            j = sql.find("\n", i)
+            out.append(" ")
+            i = n if j < 0 else j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def check_read_only(sql: str) -> None:
+    """Raise ReadOnlyViolation unless ``sql`` is a single SELECT/SHOW/EXPLAIN FORMAT=JSON/WITH."""
+    body = _LEADING_NOISE.sub("", sql, count=1).lstrip("( \t\r\n")
+    if not _ALLOWED_START.match(body):
+        raise ReadOnlyViolation(f"statement not allowed in read-only mode: {body[:40]!r}")
+    masked = _mask_literals(sql)
+    if ";" in masked:
+        raise ReadOnlyViolation("multiple statements or executable comments are not allowed")
+    m = _FORBIDDEN.search(masked)
+    if m:
+        raise ReadOnlyViolation(f"clause not allowed in read-only mode: {m.group(0).upper()}")
+
+
+_SET_SESSION = re.compile(r"\s*SET\s+SESSION\s+[^;'\"`#/-]+$", re.I)
+
+
 class Session:
     """One connection, read-only transaction mode, statement timeout applied."""
 
@@ -179,6 +248,7 @@ class Session:
         self.redact_sql = redact_sql
 
     def all(self, sql: str, args: Sequence[Any] | None = None) -> list[dict[str, Any]]:
+        check_read_only(sql)
         with self.conn.cursor(pymysql.cursors.DictCursor) as cur:
             cur.execute(sql, args)
             return [_clean_row(r) for r in cur.fetchall()]
@@ -188,6 +258,7 @@ class Session:
         return rows[0] if rows else None
 
     def scalar(self, sql: str, args: Sequence[Any] | None = None) -> Any:
+        check_read_only(sql)
         with self.conn.cursor() as cur:
             cur.execute(sql, args)
             row = cur.fetchone()
@@ -210,6 +281,8 @@ class Session:
     def try_set(self, sql: str | None) -> bool:
         if not sql:
             return False
+        if not _SET_SESSION.match(sql):
+            raise ReadOnlyViolation(f"only SET SESSION is allowed here: {sql[:40]!r}")
         try:
             with self.conn.cursor() as cur:
                 cur.execute(sql)
@@ -265,6 +338,8 @@ def open_session(settings: Settings) -> Iterator[Session]:
         # Defence in depth: tools only issue SELECT/SHOW, but make any write fail.
         session.try_set("SET SESSION TRANSACTION READ ONLY")
         session.try_set(info.statement_timeout_sql(settings.query_timeout))
+        if settings.lock_wait_timeout > 0:
+            session.try_set(f"SET SESSION lock_wait_timeout = {int(settings.lock_wait_timeout)}")
         yield session
     finally:
         conn.close()

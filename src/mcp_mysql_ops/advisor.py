@@ -1782,6 +1782,54 @@ def _lock_findings(locks: dict[str, Any], skipped: list[dict[str, str]]) -> list
     return out
 
 
+DDL_LONG_SECONDS = 3600
+DDL_BLOCKED_CRITICAL = 5
+
+
+def _ddl_findings(ddl: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """Warning for DDL running over an hour, critical when 5+ sessions queue behind its lock."""
+    reason = _unavailable_reason(ddl)
+    if reason:
+        skipped.append(_skipped("ddl_progress", reason))
+        return []
+    skipped.extend(ddl.get("skipped_checks") or [])
+    out: list[Finding] = []
+    for d in ddl.get("ddl") or []:
+        pid = d.get("pid")
+        where = f"{d.get('schema') + '.' if d.get('schema') else ''}{d.get('table') or '?'}"
+        blocked = int(_to_float(d.get("blocked_sessions")) or 0)
+        elapsed = int(_to_float(d.get("elapsed_seconds")) or 0)
+        pct = d.get("percent_done")
+        progress = f", {pct}% done" if pct is not None else ""
+        if blocked >= DDL_BLOCKED_CRITICAL:
+            out.append(
+                make_finding(
+                    "ddl_blocking_sessions",
+                    "critical",
+                    "locks",
+                    f"{blocked} session(s) queued behind DDL on {where}",
+                    f"Thread {pid} has run DDL on {where} for {elapsed}s{progress}; {blocked} "
+                    "sessions wait for its metadata lock and new queries on the table queue too.",
+                    "Run ddl_progress and lock_waits: if the DDL waits on an older open "
+                    "transaction, ask its owner to commit or roll back; otherwise let it finish. "
+                    "Nothing is killed automatically.",
+                )
+            )
+        if elapsed > DDL_LONG_SECONDS:
+            out.append(
+                make_finding(
+                    "ddl_long_running",
+                    "warning",
+                    "locks",
+                    f"DDL on {where} has run for over an hour",
+                    f"Thread {pid} has run for {elapsed}s{progress}.",
+                    "Check ddl_progress for the stage and a rough ETA; plan for the table to stay "
+                    "locked for writes at the start and end of an online ALTER.",
+                )
+            )
+    return out
+
+
 DEADLOCK_RECENT_SECONDS = 3600  # a deadlock younger than this is a health warning
 
 
@@ -2717,7 +2765,7 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
     Every key is optional; a missing key means that check was not run. A value shaped
     ``{"available": False, "reason": ...}`` moves the check to ``skipped_checks``.
     Keys: server, info, variables, status, user_data_bytes, replication, innodb, long_transactions,
-    lock_waits, deadlock, users, cluster, access, error_log, query_review, skipped_checks.
+    lock_waits, ddl, deadlock, users, cluster, access, error_log, query_review, skipped_checks.
     """
     skipped: list[dict[str, str]] = list(inputs.get("skipped_checks") or [])
     findings: list[Finding] = []
@@ -2752,6 +2800,8 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         findings += _transaction_findings(inputs["long_transactions"], skipped)
     if inputs.get("lock_waits") is not None:
         findings += _lock_findings(inputs["lock_waits"], skipped)
+    if inputs.get("ddl") is not None:
+        findings += _ddl_findings(inputs["ddl"], skipped)
     if inputs.get("deadlock") is not None:
         findings += _deadlock_findings(inputs["deadlock"], skipped)
     if inputs.get("users") is not None:
