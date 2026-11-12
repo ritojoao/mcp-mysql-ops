@@ -21,6 +21,10 @@ from ._common import (
     _unavailable,
     clamp,
     fmt_bytes,
+    is_timeout,
+    scan_cap,
+    timeout_reason,
+    truncation_note,
 )
 from .histograms import histograms_by_column, parse_timestamp, read_histograms
 from .innodb import _server_now
@@ -36,8 +40,19 @@ def table_sizes(
     if schema:
         where.append("TABLE_SCHEMA = %s")
         args.append(schema)
-    args.append(clamp(limit, 1, 1000))
-    rows = s.all(
+    limit = clamp(limit, 1, 1000)
+    args.append(limit)
+    try:
+        rows = _table_sizes_rows(s, where, args)
+    except pymysql.err.MySQLError as exc:
+        if not is_timeout(exc):
+            raise
+        return _unavailable(timeout_reason(exc))
+    return _table_sizes_result(s, rows, schema, limit, fresh_stats)
+
+
+def _table_sizes_rows(s: Session, where: list[str], args: list[Any]) -> list[dict[str, Any]]:
+    return s.all(
         f"""SELECT TABLE_SCHEMA AS table_schema, TABLE_NAME AS table_name, ENGINE AS engine,
                    ROW_FORMAT AS row_format, TABLE_ROWS AS rows_estimate,
                    DATA_LENGTH AS data_bytes, INDEX_LENGTH AS index_bytes,
@@ -49,6 +64,11 @@ def table_sizes(
             LIMIT %s""",
         args,
     )
+
+
+def _table_sizes_result(
+    s: Session, rows: list[dict[str, Any]], schema: str | None, limit: int, fresh_stats: bool
+) -> dict[str, Any]:
     for r in rows:
         r["total_size"] = fmt_bytes(r["total_bytes"])
         total = _num(r["total_bytes"]) + _num(r["free_bytes"])
@@ -59,7 +79,12 @@ def table_sizes(
             "MySQL 8 caches these statistics (information_schema_stats_expiry); "
             "pass fresh_stats=true for current values."
         )
-    return {"tables": rows, "note": note}
+    out: dict[str, Any] = {"tables": rows, "note": note}
+    trunc = truncation_note(s, "table_sizes", limit, len(rows), schema)
+    if trunc:
+        out["truncated"] = True
+        out["truncation"] = trunc
+    return out
 
 
 def index_sizes(s: Session, schema: str | None = None, limit: int = 30) -> dict[str, Any]:
@@ -68,7 +93,8 @@ def index_sizes(s: Session, schema: str | None = None, limit: int = 30) -> dict[
     if schema:
         where.append("s.database_name = %s")
         args.append(schema)
-    args.append(clamp(limit, 1, 1000))
+    limit = clamp(limit, 1, 1000)
+    args.append(limit)
     try:
         rows = s.all(
             f"""SELECT s.database_name AS table_schema, s.table_name, s.index_name,
@@ -80,10 +106,21 @@ def index_sizes(s: Session, schema: str | None = None, limit: int = 30) -> dict[
             args,
         )
     except pymysql.err.MySQLError as exc:
+        if is_timeout(exc):
+            return _unavailable(timeout_reason(exc))
         return _unavailable(f"mysql.innodb_index_stats not readable: {exc.args[-1]}")
     for r in rows:
         r["size"] = fmt_bytes(r["size_bytes"])
-    return {"available": True, "indexes": rows, "note": "Sizes come from persistent InnoDB stats."}
+    out: dict[str, Any] = {
+        "available": True,
+        "indexes": rows,
+        "note": "Sizes come from persistent InnoDB stats.",
+    }
+    trunc = truncation_note(s, "index_sizes", limit, len(rows), schema)
+    if trunc:
+        out["truncated"] = True
+        out["truncation"] = trunc
+    return out
 
 
 def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> dict[str, Any]:
@@ -144,17 +181,38 @@ def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> di
     if schema:
         flt_t, flt_c = " AND t.TABLE_SCHEMA = %s", " AND c.TABLE_SCHEMA = %s"
         sch_args.append(schema)
-    tables = s.all(
+    notes: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    tcap, scap = scan_cap(s, "tables"), scan_cap(s, "statistics")
+
+    def scan(name: str, cap: int, sql: str) -> list[dict[str, Any]]:
+        try:
+            rows = s.all(sql, sch_args)
+        except pymysql.err.MySQLError as exc:
+            if not is_timeout(exc):
+                raise
+            skipped.append({"check": f"schema_review.{name}", "reason": timeout_reason(exc)})
+            notes.append({"collector": name, "truncated": True, "cap": cap, "timed_out": True})
+            return []
+        note = truncation_note(s, name, cap, len(rows), schema)
+        if note:
+            notes.append(note)
+        return rows
+
+    tables = scan(
+        "tables",
+        tcap,
         f"""SELECT t.TABLE_SCHEMA AS TABLE_SCHEMA, t.TABLE_NAME AS TABLE_NAME,
                    t.ENGINE AS ENGINE, t.TABLE_COLLATION AS TABLE_COLLATION,
                    t.TABLE_ROWS AS TABLE_ROWS, t.DATA_LENGTH AS DATA_LENGTH,
                    t.INDEX_LENGTH AS INDEX_LENGTH, t.DATA_FREE AS DATA_FREE
             FROM information_schema.TABLES t
             WHERE t.TABLE_TYPE = 'BASE TABLE' AND t.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt_t}
-            ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME LIMIT 20000""",
-        sch_args,
+            ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME LIMIT {tcap}""",
     )
-    pk_less = s.all(
+    pk_less = scan(
+        "pk_less_tables",
+        tcap,
         f"""SELECT t.TABLE_SCHEMA AS TABLE_SCHEMA, t.TABLE_NAME AS TABLE_NAME, t.ENGINE AS ENGINE
             FROM information_schema.TABLES t
             WHERE t.TABLE_TYPE = 'BASE TABLE' AND t.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt_t}
@@ -162,20 +220,22 @@ def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> di
                   SELECT 1 FROM information_schema.TABLE_CONSTRAINTS k
                   WHERE k.TABLE_SCHEMA = t.TABLE_SCHEMA AND k.TABLE_NAME = t.TABLE_NAME
                     AND k.CONSTRAINT_TYPE = 'PRIMARY KEY')
-            ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME LIMIT 20000""",
-        sch_args,
+            ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME LIMIT {tcap}""",
     )
-    stats = s.all(
+    stats = scan(
+        "statistics",
+        scap,
         f"""SELECT t.TABLE_SCHEMA AS TABLE_SCHEMA, t.TABLE_NAME AS TABLE_NAME,
                    t.INDEX_NAME AS INDEX_NAME, t.NON_UNIQUE AS NON_UNIQUE,
                    t.SEQ_IN_INDEX AS SEQ_IN_INDEX, t.COLUMN_NAME AS COLUMN_NAME,
                    t.SUB_PART AS SUB_PART, t.INDEX_TYPE AS INDEX_TYPE, t.NULLABLE AS NULLABLE
             FROM information_schema.STATISTICS t
             WHERE t.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt_t}
-            ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME, t.INDEX_NAME, t.SEQ_IN_INDEX LIMIT 100000""",
-        sch_args,
+            ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME, t.INDEX_NAME, t.SEQ_IN_INDEX LIMIT {scap}""",
     )
-    autoinc = s.all(
+    autoinc = scan(
+        "auto_increment",
+        tcap,
         f"""SELECT c.TABLE_SCHEMA AS TABLE_SCHEMA, c.TABLE_NAME AS TABLE_NAME,
                    c.COLUMN_NAME AS COLUMN_NAME, c.COLUMN_TYPE AS COLUMN_TYPE,
                    t.AUTO_INCREMENT AS AUTO_INCREMENT
@@ -184,18 +244,26 @@ def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> di
               ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
             WHERE c.EXTRA LIKE '%%auto_increment%%' AND t.AUTO_INCREMENT IS NOT NULL
               AND c.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt_c}
-            LIMIT 20000""",
-        sch_args,
+            LIMIT {tcap}""",
     )
     report = advisor.review_schema(tables, pk_less, stats, autoinc, limit, s.info)
     report.update(_storage_report(s, tables, schema, limit))
-    report["partitions"] = _partition_report(s, flt_t, sch_args, limit)
-    skipped: list[dict[str, str]] = []
+    report["partitions"] = _partition_report(s, flt_t, sch_args, limit, notes, schema)
     report["fk_type_mismatch"] = fk_type_mismatch_report(s, schema, limit, skipped)
     report.update(column_collation_report(s, schema, limit, skipped))
     report["stale_histograms"] = _stale_histogram_report(s, schema, limit, skipped)
     report["stored_objects"] = stored_objects_report(s, schema, limit, skipped)
-    return {"schema": schema, "tables_checked": len(tables), "skipped_checks": skipped, **report}
+    for section in ("fk_type_mismatch", "column_collation_drift"):
+        if report[section].get("scan_note"):
+            notes.append(report[section]["scan_note"])
+    return {
+        "schema": schema,
+        "tables_checked": len(tables),
+        "truncated": bool(notes),
+        "truncation": notes,
+        "skipped_checks": skipped,
+        **report,
+    }
 
 
 def _missing_section(name: str, reason: str, skipped: list[dict[str, str]]) -> dict[str, Any]:
@@ -216,6 +284,7 @@ def fk_type_mismatch_report(
     if schema:
         flt = " AND k.TABLE_SCHEMA = %s"
         args.append(schema)
+    cap = scan_cap(s, "columns")
     try:
         rows = s.all(
             f"""SELECT k.TABLE_SCHEMA AS child_schema, k.TABLE_NAME AS child_table,
@@ -240,16 +309,22 @@ def fk_type_mismatch_report(
                 WHERE k.REFERENCED_TABLE_NAME IS NOT NULL
                   AND k.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt}
                 ORDER BY k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION
-                LIMIT 50000""",
+                LIMIT {cap}""",
             args,
         )
     except pymysql.err.MySQLError as exc:
         return _missing_section(
             "fk_type_mismatch",
-            f"information_schema.KEY_COLUMN_USAGE: {exc.args[-1] if exc.args else exc}",
+            timeout_reason(exc)
+            if is_timeout(exc)
+            else f"information_schema.KEY_COLUMN_USAGE: {exc.args[-1] if exc.args else exc}",
             skipped,
         )
-    return advisor.fk_type_mismatch_section(rows, limit)
+    section = advisor.fk_type_mismatch_section(rows, limit)
+    note = truncation_note(s, "fk_type_mismatch", cap, len(rows), schema)
+    if note:
+        section["scan_note"] = note
+    return section
 
 
 def column_collation_report(
@@ -261,6 +336,7 @@ def column_collation_report(
     if schema:
         flt = " AND c.TABLE_SCHEMA = %s"
         args.append(schema)
+    cap = scan_cap(s, "columns")
     try:
         rows = s.all(
             f"""SELECT c.TABLE_SCHEMA AS TABLE_SCHEMA, c.TABLE_NAME AS TABLE_NAME,
@@ -275,16 +351,24 @@ def column_collation_report(
                        OR c.CHARACTER_SET_NAME IN ('utf8', 'utf8mb3'))
                   AND c.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt}
                 ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION
-                LIMIT 50000""",
+                LIMIT {cap}""",
             args,
         )
     except pymysql.err.MySQLError as exc:
-        reason = f"information_schema.COLUMNS: {exc.args[-1] if exc.args else exc}"
+        reason = (
+            timeout_reason(exc)
+            if is_timeout(exc)
+            else f"information_schema.COLUMNS: {exc.args[-1] if exc.args else exc}"
+        )
         return {
             "column_collation_drift": _missing_section("column_collation_drift", reason, skipped),
             "utf8mb3_columns": _missing_section("utf8mb3_columns", reason, skipped),
         }
-    return advisor.column_collation_sections(rows, limit)
+    sections = advisor.column_collation_sections(rows, limit)
+    note = truncation_note(s, "column_collation_drift", cap, len(rows), schema)
+    if note:
+        sections["column_collation_drift"]["scan_note"] = note
+    return sections
 
 
 def _stale_histogram_report(
@@ -308,7 +392,15 @@ def _stale_histogram_report(
     }
 
 
-def _partition_report(s: Session, flt_t: str, sch_args: list[Any], limit: int) -> dict[str, Any]:
+def _partition_report(
+    s: Session,
+    flt_t: str,
+    sch_args: list[Any],
+    limit: int,
+    notes: list[dict[str, Any]],
+    schema: str | None = None,
+) -> dict[str, Any]:
+    cap = scan_cap(s, "columns")
     try:
         rows = s.all(
             f"""SELECT t.TABLE_SCHEMA AS TABLE_SCHEMA, t.TABLE_NAME AS TABLE_NAME,
@@ -320,11 +412,16 @@ def _partition_report(s: Session, flt_t: str, sch_args: list[Any], limit: int) -
                 WHERE t.PARTITION_NAME IS NOT NULL
                   AND t.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt_t}
                 ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME, t.PARTITION_ORDINAL_POSITION
-                LIMIT 50000""",
+                LIMIT {cap}""",
             sch_args,
         )
     except pymysql.err.MySQLError as exc:
+        if is_timeout(exc):
+            return {"available": False, "reason": timeout_reason(exc)}
         return {"available": False, "reason": f"information_schema.PARTITIONS: {exc.args[-1]}"}
+    note = truncation_note(s, "partitions", cap, len(rows), schema)
+    if note:
+        notes.append(note)
     return advisor.review_partitions(rows, limit)
 
 
@@ -358,10 +455,11 @@ def _storage_report(
     if schema:
         where += " AND database_name = %s"
         args.append(schema)
+    cap = scan_cap(s, "columns")
     try:
         stats = s.all(
             f"""SELECT database_name, table_name, last_update, n_rows
-                FROM mysql.innodb_table_stats WHERE {where} LIMIT 50000""",
+                FROM mysql.innodb_table_stats WHERE {where} LIMIT {cap}""",
             args,
         )
     except pymysql.err.MySQLError as exc:
@@ -839,3 +937,93 @@ def stored_objects_report(
     except pymysql.err.MySQLError:
         pass
     return advisor.review_stored_objects(objects, accounts, scheduler, limit)
+
+
+# ---------------------------------------------------------------------------
+# schema_diff: one snapshot of table, column and index definitions per target
+
+
+def read_schema_snapshot(s: Session, schema: str | None = None) -> dict[str, Any]:
+    """Tables, columns and indexes from information_schema (read-only, capped).
+
+    Three bounded queries (caps from MYSQL_SCHEMA_SCAN_LIMIT, statement timeout applies). A scan
+    that hits its cap is listed in ``truncation``; a statement timeout raises, so the caller can
+    report the target as failed.
+    """
+    flt = ""
+    args: list[Any] = list(SYSTEM_SCHEMAS)
+    if schema:
+        flt = " AND t.TABLE_SCHEMA = %s"
+        args.append(schema)
+    tcap, ccap, scap = scan_cap(s, "tables"), scan_cap(s, "columns"), scan_cap(s, "statistics")
+    base = f"t.TABLE_TYPE = 'BASE TABLE' AND t.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt}"
+    tables = s.all(
+        f"""SELECT t.TABLE_SCHEMA AS s, t.TABLE_NAME AS n, t.ENGINE AS engine,
+                   t.TABLE_COLLATION AS collation
+            FROM information_schema.TABLES t WHERE {base}
+            ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME LIMIT {tcap}""",
+        args,
+    )
+    columns = s.all(
+        f"""SELECT c.TABLE_SCHEMA AS s, c.TABLE_NAME AS n, c.COLUMN_NAME AS col,
+                   c.COLUMN_TYPE AS type, c.IS_NULLABLE AS nullable, c.COLUMN_DEFAULT AS dflt,
+                   c.CHARACTER_SET_NAME AS charset, c.COLLATION_NAME AS collation
+            FROM information_schema.COLUMNS c
+            JOIN information_schema.TABLES t
+              ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+            WHERE {base}
+            ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION LIMIT {ccap}""",
+        args,
+    )
+    stats = s.all(
+        f"""SELECT x.TABLE_SCHEMA AS s, x.TABLE_NAME AS n, x.INDEX_NAME AS idx,
+                   x.NON_UNIQUE AS non_unique, x.SEQ_IN_INDEX AS seq, x.COLUMN_NAME AS col,
+                   x.SUB_PART AS sub_part, x.INDEX_TYPE AS type
+            FROM information_schema.STATISTICS x
+            JOIN information_schema.TABLES t
+              ON t.TABLE_SCHEMA = x.TABLE_SCHEMA AND t.TABLE_NAME = x.TABLE_NAME
+            WHERE {base}
+            ORDER BY x.TABLE_SCHEMA, x.TABLE_NAME, x.INDEX_NAME, x.SEQ_IN_INDEX LIMIT {scap}""",
+        args,
+    )
+    truncation = [
+        n
+        for n in (
+            truncation_note(s, "tables", tcap, len(tables), schema),
+            truncation_note(s, "columns", ccap, len(columns), schema),
+            truncation_note(s, "statistics", scap, len(stats), schema),
+        )
+        if n
+    ]
+    index_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in stats:
+        key = (f"{r['s']}.{r['n']}", str(r["idx"]))
+        entry = index_map.setdefault(
+            key,
+            {
+                "table": key[0],
+                "index": key[1],
+                "unique": not int(_num(r["non_unique"], 1)),
+                "type": r.get("type"),
+                "columns": [],
+            },
+        )
+        col = str(r["col"]) if r["col"] is not None else "<expression>"
+        entry["columns"].append(f"{col}({r['sub_part']})" if r.get("sub_part") else col)
+    return {
+        "tables": [{"table": f"{r['s']}.{r['n']}", "engine": r["engine"]} for r in tables],
+        "columns": [
+            {
+                "table": f"{r['s']}.{r['n']}",
+                "column": r["col"],
+                "type": r["type"],
+                "nullable": r["nullable"],
+                "default": r["dflt"],
+                "charset": r["charset"],
+                "collation": r["collation"],
+            }
+            for r in columns
+        ],
+        "indexes": list(index_map.values()),
+        "truncation": truncation,
+    }

@@ -1,0 +1,82 @@
+"""Plugin and component inventory for config_review. Read-only; every query fails soft."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pymysql
+
+from ..db import Session
+from ._common import _num
+
+PLUGIN_LIMIT = 500
+COMPONENT_LIMIT = 200
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def _error(exc: BaseException) -> str:
+    return str(exc.args[-1]) if exc.args else str(exc)
+
+
+def plugin_review(s: Session) -> dict[str, Any]:
+    """Loaded plugins, MySQL 8.0+ components and the remote superuser count.
+
+    ``plugins`` come from information_schema.PLUGINS (MySQL and MariaDB); ``components`` from
+    mysql.component on MySQL 8.0+ (``None`` when not applicable or not readable);
+    ``remote_superusers`` counts mysql.user accounts with SUPER outside localhost (``None`` when
+    unreadable). Nothing is installed or changed. Unreadable parts are listed in ``errors``.
+    """
+    errors: dict[str, str] = {}
+    plugins: list[dict[str, Any]] | None = None
+    try:
+        rows = s.all(
+            "SELECT PLUGIN_NAME AS name, PLUGIN_STATUS AS status, PLUGIN_TYPE AS type, "
+            "PLUGIN_LIBRARY AS library FROM information_schema.PLUGINS "
+            f"ORDER BY PLUGIN_NAME LIMIT {PLUGIN_LIMIT}"
+        )
+        plugins = [
+            {
+                "name": str(r["name"]),
+                "status": str(r["status"]).upper(),
+                "type": r.get("type"),
+                "library": r.get("library"),
+            }
+            for r in rows
+        ]
+    except pymysql.err.MySQLError as exc:
+        errors["plugins"] = _error(exc)
+
+    components: list[str] | None = None
+    if not s.info.is_mariadb and s.info.at_least(8, 0):
+        try:
+            rows = s.all(
+                f"SELECT component_urn AS urn FROM mysql.component LIMIT {COMPONENT_LIMIT}"
+            )
+            components = [str(r["urn"]) for r in rows]
+        except pymysql.err.MySQLError as exc:
+            errors["components"] = _error(exc)
+
+    remote_superusers: int | None = None
+    try:
+        marks = ",".join(["%s"] * len(_LOCAL_HOSTS))
+        row = s.one(
+            "SELECT COUNT(*) AS n FROM mysql.user "
+            f"WHERE Super_priv = 'Y' AND Host NOT IN ({marks})",
+            list(_LOCAL_HOSTS),
+        )
+        if row is not None:
+            remote_superusers = int(_num(row.get("n")))
+    except pymysql.err.MySQLError as exc:
+        errors["remote_superusers"] = _error(exc)
+
+    out: dict[str, Any] = {
+        "available": bool(plugins),
+        "flavor": s.info.flavor,
+        "plugins": plugins or [],
+        "plugins_active": sum(1 for p in plugins or [] if p["status"] == "ACTIVE"),
+        "components": components,
+        "remote_superusers": remote_superusers,
+    }
+    if errors:
+        out["errors"] = errors
+    return out

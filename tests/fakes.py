@@ -19,6 +19,14 @@ MARIADB118 = ServerInfo("mariadb", (11, 8, 2), "11.8.2-MariaDB")
 
 _SEMI_SYNC_PROBE = re.compile(r"^\s*SHOW\s+GLOBAL\s+STATUS\s+LIKE\s+'Rpl_semi_sync%'\s*$", re.I)
 
+# transaction_health reads these on every innodb_metrics call; empty unless a test scripts them
+_TX_PROBE = re.compile(r"performance_schema\.events_transactions_(summary|current)", re.I)
+
+# plugin_review runs inside config_review; empty (inventory unavailable) unless a test scripts it
+_PLUGIN_PROBE = re.compile(
+    r"information_schema\.PLUGINS|mysql\.component|FROM mysql\.user WHERE Super_priv", re.I
+)
+
 
 class FakeSession(Session):
     """``responses`` is an ordered list of ``(regex, answer)``; the first regex that matches wins.
@@ -52,6 +60,10 @@ class FakeSession(Session):
                 return [dict(r) for r in answer]
         if _SEMI_SYNC_PROBE.search(sql):
             return []  # plugin not loaded unless a test scripts the counters
+        if _TX_PROBE.search(sql):
+            return []  # transaction instrumentation off unless a test scripts it
+        if _PLUGIN_PROBE.search(sql):
+            return []  # plugin inventory unavailable unless a test scripts it
         raise AssertionError(f"FakeSession: unexpected SQL: {sql!r}")
 
     def all(self, sql: str, args: Sequence[Any] | None = None) -> list[dict[str, Any]]:

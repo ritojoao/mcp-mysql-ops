@@ -1032,6 +1032,147 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "Run upgrade_check.",
         "Convert the tables to InnoDB or remove partitioning before upgrading.",
     ),
+    "schema_scan_truncated": (
+        "info",
+        "schema",
+        "A schema scan stopped at its row cap, so the review is incomplete",
+        "A catalog scan (information_schema TABLES, COLUMNS, STATISTICS or PARTITIONS) returned "
+        "as many rows as its cap, so tables beyond the cap were not reviewed.",
+        "Run schema_review and read truncation: each entry has the cap and the real table count "
+        "(SELECT COUNT(*) FROM information_schema.TABLES).",
+        "Pass schema to scan one schema at a time, or raise MYSQL_SCHEMA_SCAN_LIMIT (1000 to "
+        "1000000) in the server environment.",
+    ),
+    "optimizer_flag_disabled": (
+        "warning",
+        "performance",
+        "Optimizer strategies that are on by default are switched off",
+        "optimizer_switch has index_merge, mrr or hash_join (MariaDB: index_merge, "
+        "index_condition_pushdown or rowid_filter) set to off although they default to on, so "
+        "queries lose access paths.",
+        "SELECT @@GLOBAL.optimizer_switch.",
+        "Restore the default in the configuration file; use SET_VAR or a session setting for "
+        "the one query the workaround was for.",
+    ),
+    "mariadb_optimizer_non_default": (
+        "info",
+        "configuration",
+        "MariaDB optimizer_switch flags differ from the default",
+        "Some MariaDB optimizer_switch flags were changed from their default; old tuning "
+        "often hurts after an upgrade.",
+        "SELECT @@GLOBAL.optimizer_switch.",
+        "Confirm each flag is deliberate and remove the ones that are not.",
+    ),
+    "use_invisible_indexes_global": (
+        "warning",
+        "configuration",
+        "use_invisible_indexes is ON for every session",
+        "Invisible indexes are used by every session, so making an index invisible to test a "
+        "drop shows nothing.",
+        "SELECT @@GLOBAL.optimizer_switch.",
+        "Remove use_invisible_indexes=on from the global value; enable it per session or with "
+        "SET_VAR when testing.",
+    ),
+    "derived_merge_off": (
+        "warning",
+        "performance",
+        "derived_merge is switched off",
+        "Views and derived tables are always materialised, so filters are not pushed in and "
+        "large temporary tables are written.",
+        "SELECT @@GLOBAL.optimizer_switch.",
+        "Restore derived_merge=on in the configuration file; use a NO_MERGE hint per query "
+        "where needed.",
+    ),
+    "thread_pool_size_tiny": (
+        "warning",
+        "performance",
+        "The MariaDB thread pool has only a few groups",
+        "With thread_handling = pool-of-threads each group runs one statement at a time, so a "
+        "tiny thread_pool_size caps parallelism below the CPU count.",
+        "SELECT @@thread_handling, @@thread_pool_size; compare with nproc on the host.",
+        "Set thread_pool_size to the core count (the default) unless the limit is deliberate.",
+    ),
+    "thread_pool_size_suspect": (
+        "info",
+        "performance",
+        "thread_pool_size looks unrelated to the CPU count",
+        "Percona Server or MySQL Enterprise thread_pool_size is 1 or above 64; the CPU count "
+        "is not visible from SQL, so this is a plausibility check.",
+        "SELECT @@thread_pool_size; compare with nproc on the host.",
+        "Aim for about one group per core.",
+    ),
+    "max_connections_over_pool_threads": (
+        "info",
+        "performance",
+        "max_connections is far above thread_pool_max_threads",
+        "Once the pool reaches thread_pool_max_threads, statements queue while connections "
+        "are still accepted, which looks like a hang.",
+        "SELECT @@max_connections, @@thread_pool_max_threads.",
+        "Make the two limits agree: lower max_connections or raise thread_pool_max_threads.",
+    ),
+    "transaction_rollback_ratio_high": (
+        "warning",
+        "transactions",
+        "A high share of transactions end in ROLLBACK",
+        "At least 20% of the transactions since startup (minimum 1000) ended in ROLLBACK: "
+        "deadlock retries, lock wait timeouts or application errors.",
+        "SHOW GLOBAL STATUS WHERE Variable_name IN ('Com_commit', 'Com_rollback', "
+        "'Innodb_deadlocks', 'Innodb_row_lock_waits').",
+        "Find what aborts the work (deadlock analysis, error log, application retries) and fix "
+        "the cause; rolled back work still costs undo and lock time.",
+    ),
+    "xa_prepared_long": (
+        "warning",
+        "transactions",
+        "XA transactions have been PREPARED for a long time",
+        "A PREPARED XA branch keeps its locks and blocks purge until the transaction manager "
+        "resolves it, and it survives a restart.",
+        "SELECT THREAD_ID, XA_STATE, TIMER_WAIT FROM performance_schema."
+        "events_transactions_current WHERE XA_STATE = 'PREPARED'; or XA RECOVER.",
+        "Find the owning transaction manager; once the global transaction is known to be "
+        "finished, the operator resolves the branch with XA COMMIT or XA ROLLBACK.",
+    ),
+    "audit_plugin_missing": (
+        "info",
+        "security",
+        "No audit plugin while remote superuser accounts exist",
+        "Accounts with SUPER can connect from outside localhost and no audit plugin or "
+        "component is active (info for 1 to 2 accounts, warning from 3).",
+        "SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME "
+        "LIKE '%audit%'.",
+        "Install the audit plugin for your flavor following its manual, or restrict the "
+        "superuser accounts to localhost.",
+    ),
+    "password_validation_missing": (
+        "info",
+        "security",
+        "No password validation is active",
+        "No validate_password component or plugin (MariaDB: simple_password_check or "
+        "cracklib_password_check) is active, so password strength is not checked.",
+        "SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.PLUGINS.",
+        "Enable the validation component or plugin for your version following the manual.",
+    ),
+    "plugin_deprecated": (
+        "info",
+        "configuration",
+        "Deprecated plugin still active",
+        "mysql_native_password is still active on 8.4 (removed in 9.0), or MariaDB still "
+        "loads mysql_old_password or the query cache plugin.",
+        "SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.PLUGINS.",
+        "Move accounts to caching_sha2_password (MySQL) or ed25519/unix_socket (MariaDB) and "
+        "stop loading the plugin once nothing depends on it.",
+    ),
+    "plugin_not_active": (
+        "warning",
+        "configuration",
+        "Loaded plugins are not ACTIVE",
+        "A plugin loaded from a library has a status other than ACTIVE (DISABLED, DELETED, "
+        "INACTIVE), so it does not do its job.",
+        "SELECT PLUGIN_NAME, PLUGIN_STATUS, LOAD_OPTION FROM information_schema.PLUGINS WHERE "
+        "PLUGIN_LIBRARY IS NOT NULL AND PLUGIN_STATUS <> 'ACTIVE'.",
+        "Read the startup error log for the initialisation failure, or remove the plugin from "
+        "the configuration if it is not needed.",
+    ),
 }
 
 CATALOG: dict[str, dict[str, str]] = {}

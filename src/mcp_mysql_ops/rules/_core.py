@@ -69,7 +69,9 @@ class _Ctx:
         role: dict[str, Any] | None = None,
         status: dict[str, Any] | None = None,
         platform: dict[str, Any] | None = None,
+        plugins: dict[str, Any] | None = None,
     ) -> None:
+        self.plugins = plugins  # plugin_review result; None = not collected
         self.v = variables
         self.info = info
         self.data = user_data_bytes

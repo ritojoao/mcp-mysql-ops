@@ -29,6 +29,7 @@ For installation and client configuration see the [README](../README.md); for th
 | `MCP_AUTH_TOKEN` | none | Bearer token for the HTTP transport |
 | `MCP_LOG_LEVEL` | `WARNING` | Python log level |
 | `MYSQL_REDACT_SQL` | `true` | Replace literals in returned SQL text with `?` and drop comments |
+| `MYSQL_SCHEMA_SCAN_LIMIT` | `20000` | Row cap for information_schema scans (1000 to 1000000). Scaled per scan: tables x1, columns and partitions x2.5, statistics x5. A capped result is flagged with the real count (queried only when a cap is hit); target files inherit it from the shared environment |
 | `MCP_ENABLED_TOOLS` | none | Comma list: expose only these tools (flag `--enable-tools`) |
 | `MCP_DISABLED_TOOLS` | none | Comma list: hide these tools (flag `--disable-tools`) |
 | `MYSQL_TARGETS_FILE` | none | JSON file of named instances (see [Multiple instances](#multiple-instances)). A bad file stops startup with exit code 2 |

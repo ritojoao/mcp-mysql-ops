@@ -105,6 +105,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `health_check` | Start here: ranked findings across config, workload, replication and storage, with `skipped_checks`. |
 | `fleet_overview` | `health_check` summary for every configured target, worst first. |
 | `config_drift` | Global variables whose values differ between targets. |
+| `schema_diff` | Table, column and index differences between two named targets. |
 | `upgrade_check` | Read-only upgrade readiness for 5.7 to 8.0, 8.0 to 8.4 and 8.4 to 9.0. |
 | `config_review` | Rule-based review of global variables (durability, binlog, logging, security, memory). |
 | `server_info` | Version, flavor, uptime, role flags, data size, managed platform. |

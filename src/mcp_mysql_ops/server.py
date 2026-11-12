@@ -221,6 +221,23 @@ def config_drift(targets: list[str] | None = None, pattern: str | None = None) -
 
 
 @_tool
+def schema_diff(target_a: str, target_b: str, schema: str | None = None) -> dict[str, Any]:
+    """Compare table, column and index definitions between two named targets (see list_targets),
+    for example a source against a replica or staging against production. schema limits the
+    comparison to one schema (default: all non-system schemas). Reports tables present on one
+    side only, columns whose type, nullability, default or collation differ, and indexes that
+    differ or exist on one side only. Reads information_schema with capped queries; literal
+    column defaults are redacted when MYSQL_REDACT_SQL is on. A target that cannot be read gives
+    partial output with an entry in errors; a scan above MYSQL_SCHEMA_SCAN_LIMIT sets truncated."""
+    settings = get_settings()
+    try:
+        out = fleet.schema_diff(settings, target_a, target_b, schema, mapper=map_error)
+        return trim_to_budget(out, response_budget_kb())
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@_tool
 def upgrade_check(target_version: str | None = None, target: str | None = None) -> dict[str, Any]:
     """Read-only upgrade readiness for MySQL 5.7 to 8.0, 8.0 to 8.4 and 8.4 to 9.0.
     target_version is 8.0, 8.4 or 9.0 (default: the next version after the server's). Reports
@@ -759,6 +776,7 @@ TOOL_BLURBS: dict[str, str] = {
     "health_check": "ranked findings (critical/warning/info) over every area; start here",
     "fleet_overview": "health summary of every configured target, worst first",
     "config_drift": "global variables that differ between targets",
+    "schema_diff": "table, column and index differences between two targets",
     "server_info": "version, flavor, uptime, key settings",
     "server_status": "global status counters",
     "variables": "configuration variables",
@@ -804,6 +822,7 @@ INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "health_check",
             "fleet_overview",
             "config_drift",
+            "schema_diff",
             "server_info",
             "server_status",
             "variables",

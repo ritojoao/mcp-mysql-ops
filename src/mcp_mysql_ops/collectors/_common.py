@@ -234,3 +234,71 @@ def _rd_rows(s: Session, rows: Any, *keys: str) -> Any:
 
 def _ms(value: Any) -> float:
     return round(_num(value) / _PS_TO_MS, 3)
+
+
+# ---------------------------------------------------------------------------
+# Scale guards: caps on catalog scans, truncation notes, statement-timeout degrade
+
+TIMEOUT_ERRORS = (3024, 1969)  # MySQL max_execution_time, MariaDB max_statement_time
+# Row cap of each kind of scan, as a multiple of MYSQL_SCHEMA_SCAN_LIMIT (default 20000 tables).
+SCAN_FACTORS = {"tables": 1.0, "columns": 2.5, "statistics": 5.0}
+
+
+def is_timeout(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, pymysql.err.MySQLError) and bool(exc.args) and exc.args[0] in TIMEOUT_ERRORS
+    )
+
+
+def timeout_reason(exc: BaseException) -> str:
+    return (
+        f"MySQL error {exc.args[0]}: statement timeout (max_execution_time on MySQL, "
+        "max_statement_time on MariaDB). Raise MYSQL_QUERY_TIMEOUT or narrow the call with schema."
+    )
+
+
+def scan_cap(s: Session, kind: str = "tables") -> int:
+    """Row cap of a catalog scan: MYSQL_SCHEMA_SCAN_LIMIT times the factor of ``kind``."""
+    base = int(getattr(s, "schema_scan_limit", 20000) or 20000)
+    return max(1, int(base * SCAN_FACTORS[kind]))
+
+
+def catalog_table_count(s: Session, schema: str | None = None) -> int | None:
+    """Real number of user tables (COUNT over information_schema.TABLES), cached for the session.
+
+    Only asked when a scan hit its cap, so a normal run pays nothing. None when unreadable.
+    """
+    cache = getattr(s, "scan_cache", None)
+    key = f"tables:{schema or '*'}"
+    if cache is not None and key in cache:
+        return cache[key]
+    where = f"TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS})"
+    args: list[Any] = list(SYSTEM_SCHEMAS)
+    if schema:
+        where += " AND TABLE_SCHEMA = %s"
+        args.append(schema)
+    try:
+        value = s.scalar(f"SELECT COUNT(*) FROM information_schema.TABLES WHERE {where}", args)
+        count = int(_num(value)) if value is not None else None
+    except pymysql.err.MySQLError:
+        count = None
+    if cache is not None:
+        cache[key] = count
+    return count
+
+
+def truncation_note(
+    s: Session, collector: str, cap: int, returned: int, schema: str | None = None
+) -> dict[str, Any] | None:
+    """``{"truncated": True, ...}`` when ``returned`` rows hit ``cap``, else None."""
+    if returned < cap:
+        return None
+    return {
+        "collector": collector,
+        "truncated": True,
+        "cap": cap,
+        "rows_returned": returned,
+        "tables_in_catalog": catalog_table_count(s, schema),
+        "advice": "The scan stopped at its cap, so the review is incomplete. Raise "
+        "MYSQL_SCHEMA_SCAN_LIMIT or pass schema to narrow it.",
+    }

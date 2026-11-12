@@ -666,6 +666,12 @@ _INNODB_STATUS_NAMES = (
     "Innodb_data_pending_reads",
     "Innodb_data_pending_writes",
     "Innodb_data_pending_fsyncs",
+    "Com_commit",
+    "Com_rollback",
+    "Com_xa_start",
+    "Com_xa_prepare",
+    "Com_xa_commit",
+    "Com_xa_rollback",
 )
 _INNODB_VARIABLE_NAMES = (
     "innodb_buffer_pool_size",
@@ -750,6 +756,134 @@ def summarize_innodb(
     return result
 
 
+# ---------------------------------------------------------------------------
+# Transaction health: commit/rollback totals, read-write mix and prepared XA branches
+
+TX_INSTRUMENTATION_HINT = (
+    "enable the transaction instrument and consumers in performance_schema: "
+    "UPDATE performance_schema.setup_instruments SET ENABLED = 'YES', TIMED = 'YES' "
+    "WHERE NAME = 'transaction'; UPDATE performance_schema.setup_consumers SET ENABLED = 'YES' "
+    "WHERE NAME IN ('global_instrumentation', 'transaction_instrumentation', "
+    "'events_transactions_current'); (run by the operator, never by this server)"
+)
+_XA_PREPARED_ENGINE = re.compile(
+    r"---TRANSACTION\s+\S+,\s+(?:ACTIVE\s+)?\(?PREPARED\)?(?:\s+(\d+)\s+sec)?", re.I
+)
+
+
+def _tx_counters(status: dict[str, Any]) -> dict[str, Any]:
+    commits, rollbacks = int(_num(status.get("Com_commit"))), int(_num(status.get("Com_rollback")))
+    total = commits + rollbacks
+    return {
+        "commits": commits,
+        "rollbacks": rollbacks,
+        "total": total,
+        "rollback_pct": round(rollbacks / total * 100, 2) if total else 0.0,
+        "xa": {
+            "start": int(_num(status.get("Com_xa_start"))),
+            "prepare": int(_num(status.get("Com_xa_prepare"))),
+            "commit": int(_num(status.get("Com_xa_commit"))),
+            "rollback": int(_num(status.get("Com_xa_rollback"))),
+        },
+    }
+
+
+def _tx_prepared_from_engine(engine: Any) -> dict[str, Any] | None:
+    if not isinstance(engine, str) or not engine:
+        return None
+    ages = [int(m.group(1)) for m in _XA_PREPARED_ENGINE.finditer(engine) if m.group(1)]
+    count = len(_XA_PREPARED_ENGINE.findall(engine))
+    return {
+        "available": True,
+        "source": "SHOW ENGINE INNODB STATUS",
+        "count": count,
+        "oldest_seconds": max(ages) if ages else None,
+    }
+
+
+def transaction_health(
+    s: Session, status: dict[str, Any] | None, engine: Any = None
+) -> dict[str, Any]:
+    """Commit and rollback totals, read-write against read-only transactions, prepared XA.
+
+    Totals come from the Com_commit / Com_rollback / Com_xa_* status counters (all flavors; they
+    count since startup). MySQL 5.7+ adds the read-write and read-only split from
+    performance_schema.events_transactions_summary_global_by_event_name and prepared XA branches
+    from events_transactions_current (fallback: the TRANSACTIONS section of ``engine``, the
+    SHOW ENGINE INNODB STATUS text). Fails soft: when the instrumentation is off the result says
+    which setting is needed.
+    """
+    out: dict[str, Any] = {"source": "status_counters", **_tx_counters(status or {})}
+    prepared_fallback = _tx_prepared_from_engine(engine)
+    if s.info.is_mariadb or not s.info.at_least(5, 7):
+        out["instrumentation"] = {
+            "available": False,
+            "reason": "performance_schema transaction events need MySQL 5.7 or later",
+        }
+        out["xa_prepared"] = prepared_fallback or {
+            "available": False,
+            "reason": "prepared XA branches are not visible on this server",
+        }
+        return out
+    try:
+        rows = s.all(
+            "SELECT COUNT_STAR AS total, COUNT_READ_WRITE AS read_write, "
+            "COUNT_READ_ONLY AS read_only "
+            "FROM performance_schema.events_transactions_summary_global_by_event_name "
+            "WHERE EVENT_NAME = 'transaction'"
+        )
+    except pymysql.err.MySQLError as exc:
+        out["instrumentation"] = {
+            "available": False,
+            "reason": f"events_transactions_summary_global_by_event_name: {exc.args[-1]}",
+        }
+        out["xa_prepared"] = prepared_fallback or {
+            "available": False,
+            "reason": "performance_schema is not readable",
+        }
+        return out
+    row = rows[0] if rows else {}
+    seen = int(_num(row.get("total")))
+    if seen == 0:
+        out["instrumentation"] = {
+            "available": False,
+            "reason": "no transactions were counted; the transaction instrument looks disabled",
+            "setting_needed": TX_INSTRUMENTATION_HINT,
+        }
+    else:
+        out["instrumentation"] = {"available": True}
+        out["read_write"] = int(_num(row.get("read_write")))
+        out["read_only"] = int(_num(row.get("read_only")))
+        out["source"] = "performance_schema"
+    if seen == 0:
+        # the current-transaction consumer is off too, so an empty result would mean nothing
+        out["xa_prepared"] = prepared_fallback or {
+            "available": False,
+            "reason": "transaction instrumentation is off",
+        }
+        return out
+    try:
+        cur = s.all(
+            "SELECT THREAD_ID AS thread_id, XID_FORMAT_ID AS format_id, "
+            "ROUND(TIMER_WAIT / 1000000000000) AS age_seconds "
+            "FROM performance_schema.events_transactions_current "
+            "WHERE XA_STATE = 'PREPARED' ORDER BY TIMER_WAIT DESC LIMIT 20"
+        )
+        ages = [int(_num(r.get("age_seconds"))) for r in cur]
+        out["xa_prepared"] = {
+            "available": True,
+            "source": "performance_schema.events_transactions_current",
+            "count": len(cur),
+            "oldest_seconds": max(ages) if ages else None,
+        }
+    except pymysql.err.MySQLError as exc:
+        out["xa_prepared"] = prepared_fallback or {
+            "available": False,
+            "reason": f"events_transactions_current: {exc.args[-1]}",
+        }
+    return out
+
+
 def innodb_metrics(
     s: Session,
     status: dict[str, Any] | None = None,
@@ -791,6 +925,10 @@ def innodb_metrics(
 
     result = summarize_innodb(status, variables, engine, metrics)
     result["flavor"] = s.info.flavor
+    try:
+        result["transactions"] = transaction_health(s, status, engine)
+    except pymysql.err.MySQLError as exc:
+        errors["transactions"] = str(exc.args[-1]) if exc.args else str(exc)
     if errors:
         result["errors"] = errors
     return result

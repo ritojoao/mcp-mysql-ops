@@ -122,6 +122,7 @@ from .collectors.innodb import (
     redact_deadlock as redact_deadlock,
     summarize_innodb as summarize_innodb,
 )
+from .collectors.plugins import plugin_review as plugin_review
 from .collectors.queries import (
     _BLOCKED_WORDS as _BLOCKED_WORDS,
     _DIGEST_COUNTERS as _DIGEST_COUNTERS,
@@ -930,8 +931,9 @@ def config_review(s: Session) -> dict[str, Any]:
     role, skipped = detect_role(s, variables)
     platform = detect_platform(variables)
     rule_skips: list[dict[str, str]] = []
+    plugins = plugin_review(s)
     findings, checked = advisor.run_config_rules(
-        variables, status, s.info, _user_data_bytes(s), role, platform, rule_skips
+        variables, status, s.info, _user_data_bytes(s), role, platform, rule_skips, plugins
     )
     skipped = skipped + rule_skips
     return {
@@ -943,6 +945,7 @@ def config_review(s: Session) -> dict[str, Any]:
         "findings": advisor.sort_findings(findings),
         "counts_by_severity": advisor.counts_by_severity(findings),
         "platform": platform,
+        "plugins": plugins,
         "checked_rules": checked,
         "skipped_checks": skipped,
     }

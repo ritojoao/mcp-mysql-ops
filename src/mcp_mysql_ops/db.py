@@ -37,6 +37,27 @@ HEARTBEAT_TABLE_RE = re.compile(r"^[A-Za-z0-9_$]{1,64}\.[A-Za-z0-9_$]{1,64}$")
 DEFAULT_HEARTBEAT_WARN_SECONDS = 30.0
 
 
+DEFAULT_SCHEMA_SCAN_LIMIT = 20000
+MIN_SCHEMA_SCAN_LIMIT = 1000
+MAX_SCHEMA_SCAN_LIMIT = 1_000_000
+
+
+def _schema_scan_limit(e: Mapping[str, str]) -> int:
+    raw = (e.get("MYSQL_SCHEMA_SCAN_LIMIT") or "").strip()
+    if not raw:
+        return DEFAULT_SCHEMA_SCAN_LIMIT
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"MYSQL_SCHEMA_SCAN_LIMIT must be an integer (got {raw!r})") from None
+    if not MIN_SCHEMA_SCAN_LIMIT <= value <= MAX_SCHEMA_SCAN_LIMIT:
+        raise ConfigError(
+            f"MYSQL_SCHEMA_SCAN_LIMIT must be between {MIN_SCHEMA_SCAN_LIMIT} and "
+            f"{MAX_SCHEMA_SCAN_LIMIT} (got {value})"
+        )
+    return value
+
+
 class ConfigError(ValueError):
     """Invalid connection settings; the message names the variable, never a secret."""
 
@@ -70,6 +91,7 @@ _SHARED_ENV = (
     "MYSQL_LOCK_WAIT_TIMEOUT",
     "MYSQL_HEARTBEAT_WARN_SECONDS",
     "MYSQL_CONNECT_RETRIES",
+    "MYSQL_SCHEMA_SCAN_LIMIT",
 )
 
 
@@ -150,6 +172,7 @@ class Settings:
     heartbeat_table: str | None = None  # MYSQL_HEARTBEAT_TABLE: pt-heartbeat table, schema.table
     heartbeat_warn_seconds: float = DEFAULT_HEARTBEAT_WARN_SECONDS  # MYSQL_HEARTBEAT_WARN_SECONDS
     connect_retries: int = DEFAULT_CONNECT_RETRIES  # MYSQL_CONNECT_RETRIES: extra attempts
+    schema_scan_limit: int = DEFAULT_SCHEMA_SCAN_LIMIT  # MYSQL_SCHEMA_SCAN_LIMIT: table row cap
     # MYSQL_TARGETS_FILE: named instances next to the implicit "default" (this object)
     targets: Mapping[str, Settings] = field(default_factory=dict, repr=False, compare=False)
 
@@ -203,6 +226,7 @@ class Settings:
             heartbeat_table=heartbeat_table,
             heartbeat_warn_seconds=heartbeat_warn,
             connect_retries=_connect_retries(e),
+            schema_scan_limit=_schema_scan_limit(e),
             targets=targets,
         )
 
@@ -429,6 +453,8 @@ class Session:
         self.redact_sql = redact_sql
         self.heartbeat_table: str | None = None
         self.heartbeat_warn_seconds: float = DEFAULT_HEARTBEAT_WARN_SECONDS
+        self.schema_scan_limit: int = DEFAULT_SCHEMA_SCAN_LIMIT
+        self.scan_cache: dict[str, Any] = {}  # per-session memo of catalog counts
 
     def all(self, sql: str, args: Sequence[Any] | None = None) -> list[dict[str, Any]]:
         check_read_only(sql)
@@ -557,6 +583,7 @@ def open_session(
         session = Session(conn, info, settings.redact_sql)
         session.heartbeat_table = validate_heartbeat_table(settings.heartbeat_table)
         session.heartbeat_warn_seconds = settings.heartbeat_warn_seconds
+        session.schema_scan_limit = settings.schema_scan_limit
         # Defence in depth: tools only issue SELECT/SHOW, but make any write fail.
         session.try_set("SET SESSION TRANSACTION READ ONLY")
         session.try_set(info.statement_timeout_sql(settings.query_timeout))

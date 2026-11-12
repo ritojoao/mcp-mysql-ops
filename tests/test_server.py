@@ -47,6 +47,7 @@ EXPECTED = {
     "list_targets",
     "fleet_overview",
     "config_drift",
+    "schema_diff",
     "upgrade_check",
     "client_activity",
     "slow_log",
@@ -58,7 +59,7 @@ async def test_tools_registered_read_only():
         listed = await client.list_tools()
     names = {t.name for t in listed}
     assert names == EXPECTED
-    assert len(listed) == len(EXPECTED) == 39
+    assert len(listed) == len(EXPECTED) == 40
     for t in listed:
         assert (
             t.annotations is not None and getattr(t.annotations, "read_only_hint", None) is True
@@ -287,7 +288,13 @@ def test_enable_list_instructions_only_name_kept_tools(restore_tools):
 
 
 # span targets themselves, or never touch a database
-MULTI_TARGET_TOOLS = {"list_targets", "fleet_overview", "config_drift", "explain_finding"}
+MULTI_TARGET_TOOLS = {
+    "list_targets",
+    "fleet_overview",
+    "config_drift",
+    "schema_diff",
+    "explain_finding",
+}
 
 
 async def test_every_tool_but_multi_target_ones_takes_target():

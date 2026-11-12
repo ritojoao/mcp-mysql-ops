@@ -407,19 +407,39 @@ def column_collation_sections(rows: Sequence[dict[str, Any]], limit: int) -> dic
     }
 
 
+def scan_truncated_finding(note: dict[str, Any]) -> Finding:
+    """Info finding for a catalog scan that stopped at its row cap. Pure."""
+    real = note.get("tables_in_catalog")
+    held = real if real is not None else "an unknown number of"
+    return make_finding(
+        "schema_scan_truncated",
+        "info",
+        "schema",
+        "A schema scan stopped at its row cap, so the review is incomplete",
+        f"{note.get('collector')} returned {note.get('rows_returned')} rows and hit its cap of "
+        f"{note.get('cap')} (the catalog holds {held} tables).",
+        "Pass schema to scan one schema at a time, or raise MYSQL_SCHEMA_SCAN_LIMIT (the server "
+        "setting, 1000 to 1000000) if the instance can afford the larger scan.",
+    )
+
+
 def fk_mismatch_findings(section: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
     """health_check finding from the fk_type_mismatch section. Pure."""
     reason = _unavailable_reason(section)
     if reason:
         skipped.append(_skipped("schema_columns", reason))
         return []
+    out: list[Finding] = []
+    note = section.get("scan_note")
+    if note:
+        out.append(scan_truncated_finding(note))
     items = section.get("items") or []
     if not items:
-        return []
+        return out
     shown = ", ".join(
         f"{i['child']} -> {i['parent']} ({'/'.join(i['differences'])})" for i in items[:5]
     )
-    return [
+    return out + [
         make_finding(
             "fk_type_mismatch",
             "warning",
@@ -901,4 +921,132 @@ def stored_object_findings(section: dict[str, Any], skipped: list[dict[str, str]
                 "config, or disable the events deliberately.",
             )
         )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# schema_diff: table, column and index definitions compared between two targets
+
+SCHEMA_DIFF_MAX_ITEMS = 200  # entries per list in the output; the rest is counted
+REDACTED_DEFAULT = "<redacted>"
+
+
+def _norm_default(value: Any) -> Any:
+    """MariaDB reports a missing default as the string 'NULL'; MySQL as SQL NULL."""
+    if value is None or str(value).upper() == "NULL":
+        return None
+    return str(value)
+
+
+def _show_default(value: Any, redact: bool) -> Any:
+    return REDACTED_DEFAULT if redact and value is not None else value
+
+
+def _capped(items: list[Any]) -> tuple[list[Any], int]:
+    return items[:SCHEMA_DIFF_MAX_ITEMS], max(0, len(items) - SCHEMA_DIFF_MAX_ITEMS)
+
+
+def diff_schema_snapshots(
+    a: dict[str, Any], b: dict[str, Any], redact_defaults: bool = True
+) -> dict[str, Any]:
+    """Compare two schema snapshots (pure).
+
+    A snapshot has ``tables`` (list of ``{"table": "schema.name"}``), ``columns`` (``table``,
+    ``column``, ``type``, ``nullable``, ``default``, ``charset``, ``collation``) and ``indexes``
+    (``table``, ``index``, ``unique``, ``columns`` as a list of ``col`` or ``col(sub_part)``,
+    ``type``). Only tables present on both sides are compared column by column. Literal column
+    defaults are shown as ``<redacted>`` when ``redact_defaults`` is set; they are still compared.
+    """
+    ta = {t["table"] for t in a.get("tables", [])}
+    tb = {t["table"] for t in b.get("tables", [])}
+    common = ta & tb
+
+    def by(rows: list[dict[str, Any]], key: str) -> dict[tuple[str, str], dict[str, Any]]:
+        return {(r["table"], r[key]): r for r in rows if r["table"] in common}
+
+    ca, cb = by(a.get("columns", []), "column"), by(b.get("columns", []), "column")
+    columns: list[dict[str, Any]] = []
+    for key in sorted(set(ca) | set(cb)):
+        table, name = key
+        left, right = ca.get(key), cb.get(key)
+        if left is None or right is None:
+            columns.append(
+                {
+                    "table": table,
+                    "column": name,
+                    "kind": "only_in_b" if left is None else "only_in_a",
+                    "type": (right or left)["type"],
+                }
+            )
+            continue
+        diffs: dict[str, list[Any]] = {}
+        if str(left["type"]).lower() != str(right["type"]).lower():
+            diffs["type"] = [left["type"], right["type"]]
+        if str(left["nullable"]).upper() != str(right["nullable"]).upper():
+            diffs["nullable"] = [left["nullable"], right["nullable"]]
+        da, db = _norm_default(left.get("default")), _norm_default(right.get("default"))
+        if da != db:
+            diffs["default"] = [
+                _show_default(da, redact_defaults),
+                _show_default(db, redact_defaults),
+            ]
+        if (left.get("collation") or None) != (right.get("collation") or None):
+            diffs["collation"] = [left.get("collation"), right.get("collation")]
+        if diffs:
+            columns.append(
+                {"table": table, "column": name, "kind": "different", "differences": diffs}
+            )
+
+    ia, ib = by(a.get("indexes", []), "index"), by(b.get("indexes", []), "index")
+    indexes: list[dict[str, Any]] = []
+    for key in sorted(set(ia) | set(ib)):
+        table, name = key
+        left, right = ia.get(key), ib.get(key)
+        if left is None or right is None:
+            only = right if left is None else left
+            indexes.append(
+                {
+                    "table": table,
+                    "index": name,
+                    "kind": "only_in_b" if left is None else "only_in_a",
+                    "columns": only["columns"],
+                    "unique": only["unique"],
+                }
+            )
+        elif (left["columns"], bool(left["unique"]), left.get("type")) != (
+            right["columns"],
+            bool(right["unique"]),
+            right.get("type"),
+        ):
+            indexes.append(
+                {
+                    "table": table,
+                    "index": name,
+                    "kind": "different",
+                    "a": {"columns": left["columns"], "unique": left["unique"]},
+                    "b": {"columns": right["columns"], "unique": right["unique"]},
+                }
+            )
+
+    only_a, only_b = sorted(ta - tb), sorted(tb - ta)
+    out: dict[str, Any] = {
+        "identical": not (only_a or only_b or columns or indexes),
+        "tables_compared": len(common),
+        "counts": {
+            "tables_only_in_a": len(only_a),
+            "tables_only_in_b": len(only_b),
+            "column_differences": len(columns),
+            "index_differences": len(indexes),
+        },
+    }
+    for name, items in (
+        ("tables_only_in_a", only_a),
+        ("tables_only_in_b", only_b),
+        ("column_differences", columns),
+        ("index_differences", indexes),
+    ):
+        shown, hidden = _capped(items)
+        out[name] = shown
+        if hidden:
+            out[f"{name}_not_shown"] = hidden
     return out

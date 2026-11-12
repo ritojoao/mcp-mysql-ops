@@ -262,6 +262,8 @@ async def test_all_tools_through_mcp(monitor_settings):
                     args = {"schema": "opsdb", "table": "orders"}
                 if "interval_seconds" in props:
                     args = {"interval_seconds": 1}
+                if "target_a" in props:
+                    args = {"target_a": "default", "target_b": "default", "schema": "opsdb"}
                 if "code" in props:
                     args = {"code": "config_sync_binlog"}
                 res = await client.call_tool(t.name, args, raise_on_error=False)

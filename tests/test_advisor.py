@@ -12,6 +12,10 @@ MYSQL57 = ServerInfo("mysql", (5, 7, 44), "5.7.44")
 MARIA = ServerInfo("mariadb", (11, 8, 2), "11.8.2-MariaDB")
 
 GOOD = {
+    "optimizer_switch": (
+        "index_merge=on,mrr=on,mrr_cost_based=on,hash_join=on,derived_merge=on,"
+        "use_invisible_indexes=off,skip_scan=on"
+    ),
     "log_bin": "ON",
     "sync_binlog": "1",
     "innodb_flush_log_at_trx_commit": "1",
@@ -67,9 +71,17 @@ def test_good_config_has_no_findings():
     assert ids(GOOD) == set()
     findings, evaluated = advisor.run_config_rules(GOOD, GOOD_STATUS, MYSQL84, DATA)
     assert findings == []
-    # query_cache_enabled has no variables on MySQL 8.4 and is skipped
-    assert len(evaluated) == len(advisor.CONFIG_RULES) - 1
-    assert "query_cache_enabled" not in evaluated
+    # these rules have no variables (or another flavor) on MySQL 8.4 and are skipped
+    not_applicable = {
+        "query_cache_enabled",
+        "mariadb_optimizer_non_default",
+        "thread_pool_size_tiny",
+        "thread_pool_size_suspect",
+        "max_connections_over_pool_threads",
+    }
+    assert len(evaluated) == len(advisor.CONFIG_RULES) - len(not_applicable)
+    assert not_applicable.isdisjoint(evaluated)
+    assert {"optimizer_flag_disabled", "derived_merge_off"} <= set(evaluated)
 
 
 # (rule id, variable overrides that fire it, overrides that keep it quiet)

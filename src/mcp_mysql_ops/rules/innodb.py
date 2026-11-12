@@ -8,6 +8,61 @@ from typing import Any
 
 from ._core import Finding, _mib, _skipped, _to_float, _unavailable_reason, make_finding
 
+ROLLBACK_MIN_SAMPLE = 1000  # commits + rollbacks since startup before the ratio means anything
+ROLLBACK_WARN_PCT = 20.0
+XA_PREPARED_WARN_SECONDS = 300
+XA_PREPARED_CRITICAL_SECONDS = 3600
+
+
+def transaction_health_findings(tx: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """Findings from ``transaction_health``: a high rollback ratio (with a minimum sample) and
+    long-lived PREPARED XA branches. Instrumentation that is off goes to ``skipped``."""
+    out: list[Finding] = []
+    inst = tx.get("instrumentation") or {}
+    if inst.get("available") is False and inst.get("setting_needed"):
+        skipped.append(
+            _skipped(
+                "innodb.transactions",
+                f"{inst.get('reason')}; {inst['setting_needed']}",
+            )
+        )
+    total = int(_to_float(tx.get("total")) or 0)
+    pct = _to_float(tx.get("rollback_pct"))
+    if pct is not None and total >= ROLLBACK_MIN_SAMPLE and pct >= ROLLBACK_WARN_PCT:
+        out.append(
+            make_finding(
+                "transaction_rollback_ratio_high",
+                "warning",
+                "transactions",
+                "A high share of transactions end in ROLLBACK",
+                f"{int(_to_float(tx.get('rollbacks')) or 0)} of {total} transactions "
+                f"({pct:.1f}%) ended in ROLLBACK since startup (threshold {ROLLBACK_WARN_PCT:.0f}% "
+                f"over at least {ROLLBACK_MIN_SAMPLE}).",
+                "Look for deadlock retries, lock wait timeouts and application errors that "
+                "abort work after it started; the error log and the deadlock analysis name the "
+                "usual causes. Rolled back work still costs undo and lock time.",
+            )
+        )
+    prepared = tx.get("xa_prepared") or {}
+    count = int(_to_float(prepared.get("count")) or 0)
+    oldest = _to_float(prepared.get("oldest_seconds"))
+    if prepared.get("available") and count and (oldest or 0) >= XA_PREPARED_WARN_SECONDS:
+        out.append(
+            make_finding(
+                "xa_prepared_long",
+                "critical" if (oldest or 0) >= XA_PREPARED_CRITICAL_SECONDS else "warning",
+                "transactions",
+                "XA transactions have been PREPARED for a long time",
+                f"{count} XA branch(es) in PREPARED state, the oldest for {int(oldest or 0)}s. "
+                "A prepared branch keeps its locks and blocks purge until the transaction "
+                "manager commits or rolls it back, and it survives a restart.",
+                "Find the owner (the transaction manager or application). After confirming the "
+                "global transaction is finished, the operator can resolve it with XA RECOVER and "
+                "XA COMMIT or XA ROLLBACK with the listed xid.",
+            )
+        )
+    return out
+
 
 def innodb_findings(innodb: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
     """Findings from the innodb_metrics summary: checkpoint age and dirty page share."""
@@ -51,6 +106,8 @@ def innodb_findings(innodb: dict[str, Any], skipped: list[dict[str, str]]) -> li
                 "innodb_page_cleaners and storage latency.",
             )
         )
+    if innodb.get("transactions"):
+        out += transaction_health_findings(innodb["transactions"], skipped)
     return out
 
 

@@ -288,3 +288,80 @@ def config_drift(
         "counts_by_severity": advisor.counts_by_severity(findings),
         "skipped_checks": skipped,
     }
+
+
+def schema_diff(
+    settings: Settings,
+    target_a: str,
+    target_b: str,
+    schema: str | None = None,
+    *,
+    opener: Opener = open_session,
+    mapper: ErrorMapper = _default_mapper,
+    budget_seconds: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Tables, columns and indexes that differ between two named targets (read-only).
+
+    Reads information_schema TABLES, COLUMNS and STATISTICS from each target (capped, statement
+    timeout applies). A target that fails is reported in ``errors`` and ``skipped_checks`` and the
+    output is partial (nothing to compare). Literal column defaults are redacted when
+    ``MYSQL_REDACT_SQL`` is on.
+    """
+    from ..rules.schema import diff_schema_snapshots
+    from .schema import read_schema_snapshot
+
+    for n in (target_a, target_b):
+        settings.for_target(n)  # unknown names raise, listing the valid ones
+    budget = _budget(budget_seconds)
+    names = list(dict.fromkeys([target_a, target_b]))
+
+    def work(name: str, st: Settings, s: Session) -> dict[str, Any]:
+        return {"snapshot": read_schema_snapshot(s, schema), "redact": s.redact_sql}
+
+    entries = {
+        name: e
+        for name, e in _run_all(
+            names,
+            settings,
+            work,
+            opener,
+            mapper,
+            _deadline(budget, len(names), settings, clock),
+            clock,
+        )
+    }
+    errors: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
+    targets: dict[str, dict[str, Any]] = {}
+    truncation: list[dict[str, Any]] = []
+    for label, name in (("a", target_a), ("b", target_b)):
+        e = entries[name]
+        targets[label] = {k: e[k] for k in ("name", "endpoint", "status", "elapsed_ms") if k in e}
+        if e["status"] == "ok":
+            truncation.extend({**t, "target": name} for t in e["snapshot"]["truncation"])
+        else:
+            errors.append({"target": name, "error": e["hint"]})
+            skipped.append({"check": f"schema_diff.{name}", "reason": f"unreachable: {e['hint']}"})
+    out: dict[str, Any] = {
+        "schema": schema,
+        "target_a": target_a,
+        "target_b": target_b,
+        "targets": targets,
+        "errors": errors,
+        "truncated": bool(truncation),
+        "truncation": truncation,
+    }
+    if errors:
+        skipped.append({"check": "schema_diff", "reason": "needs both targets to compare"})
+        out["identical"] = None
+        out["skipped_checks"] = skipped
+        return out
+    redact = settings.redact_sql or any(e["redact"] for e in entries.values())
+    out.update(
+        diff_schema_snapshots(
+            entries[target_a]["snapshot"], entries[target_b]["snapshot"], redact_defaults=redact
+        )
+    )
+    out["skipped_checks"] = skipped
+    return out
