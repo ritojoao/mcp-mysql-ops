@@ -1,0 +1,44 @@
+{
+  "sql": "SELECT t.id, u.note FROM opsdb.ia_t t JOIN opsdb.ia_u u ON u.t_id = t.id WHERE t.b = 3",
+  "plan": {
+    "query_block": {
+      "select_id": 1,
+      "cost": 1.6053492,
+      "nested_loop": [
+        {
+          "table": {
+            "table_name": "u",
+            "access_type": "ALL",
+            "loops": 1,
+            "rows": 1500,
+            "cost": 0.258774,
+            "filtered": 100,
+            "attached_condition": "opsdb.u.t_id is not null"
+          }
+        },
+        {
+          "table": {
+            "table_name": "t",
+            "access_type": "eq_ref",
+            "possible_keys": [
+              "PRIMARY"
+            ],
+            "key": "PRIMARY",
+            "key_length": "4",
+            "used_key_parts": [
+              "id"
+            ],
+            "ref": [
+              "opsdb.u.t_id"
+            ],
+            "loops": 1500,
+            "rows": 1,
+            "cost": 1.3465752,
+            "filtered": 100,
+            "attached_condition": "opsdb.t.b = 3"
+          }
+        }
+      ]
+    }
+  }
+}

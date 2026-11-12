@@ -1,3 +1,6 @@
+import re
+from pathlib import Path
+
 from fastmcp import Client
 
 from mcp_mysql_ops.server import mcp
@@ -26,6 +29,13 @@ EXPECTED = {
     "error_log",
     "memory_usage",
     "query_review",
+    "status_sample",
+    "cluster_status",
+    "access_check",
+    "deadlock_analysis",
+    "index_advice",
+    "session_detail",
+    "table_detail",
 }
 
 
@@ -34,12 +44,43 @@ async def test_tools_registered_read_only():
         listed = await client.list_tools()
     names = {t.name for t in listed}
     assert names == EXPECTED
-    assert len(listed) == len(EXPECTED) == 23
+    assert len(listed) == len(EXPECTED) == 30
     for t in listed:
         assert (
             t.annotations is not None and getattr(t.annotations, "read_only_hint", None) is True
         ), t.name
         assert t.description
+
+
+README = Path(__file__).resolve().parent.parent / "README.md"
+
+
+def _readme_tool_names() -> set[str]:
+    text = README.read_text(encoding="utf-8")
+    section = text.split("## Tools", 1)[1].split("\n## ", 1)[0].split("\n### ", 1)[0]
+    names = re.findall(r"^\|\s*`([a-z_]+)`\s*\|", section, flags=re.M)
+    assert len(names) == len(set(names)), "duplicate tool rows in README"
+    return set(names)
+
+
+async def test_readme_tools_table_matches_registered_tools():
+    async with Client(mcp) as client:
+        listed = await client.list_tools()
+    registered = {t.name for t in listed}
+    documented = _readme_tool_names()
+    assert registered - documented == set(), "tools missing from README"
+    assert documented - registered == set(), "README lists tools that do not exist"
+
+
+async def test_every_tool_is_read_only_and_described():
+    async with Client(mcp) as client:
+        listed = await client.list_tools()
+    for t in listed:
+        ann = t.annotations
+        assert ann is not None, t.name
+        assert ann.read_only_hint is True, t.name
+        assert ann.destructive_hint is False, t.name
+        assert t.description and t.description.strip(), t.name
 
 
 async def test_top_queries_rejects_unknown_order():

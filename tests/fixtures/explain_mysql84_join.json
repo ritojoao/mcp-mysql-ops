@@ -1,0 +1,64 @@
+{
+  "sql": "SELECT t.id, u.note FROM opsdb.ia_t t JOIN opsdb.ia_u u ON u.t_id = t.id WHERE t.b = 3",
+  "plan": {
+    "query_block": {
+      "select_id": 1,
+      "cost_info": {
+        "query_cost": "676.25"
+      },
+      "nested_loop": [
+        {
+          "table": {
+            "table_name": "u",
+            "access_type": "ALL",
+            "rows_examined_per_scan": 1500,
+            "rows_produced_per_join": 1500,
+            "filtered": "100.00",
+            "cost_info": {
+              "read_cost": "1.25",
+              "eval_cost": "150.00",
+              "prefix_cost": "151.25",
+              "data_read_per_join": "140K"
+            },
+            "used_columns": [
+              "t_id",
+              "note"
+            ],
+            "attached_condition": "(`opsdb`.`u`.`t_id` is not null)"
+          }
+        },
+        {
+          "table": {
+            "table_name": "t",
+            "access_type": "eq_ref",
+            "possible_keys": [
+              "PRIMARY"
+            ],
+            "key": "PRIMARY",
+            "used_key_parts": [
+              "id"
+            ],
+            "key_length": "4",
+            "ref": [
+              "opsdb.u.t_id"
+            ],
+            "rows_examined_per_scan": 1,
+            "rows_produced_per_join": 150,
+            "filtered": "10.00",
+            "cost_info": {
+              "read_cost": "375.00",
+              "eval_cost": "15.00",
+              "prefix_cost": "676.25",
+              "data_read_per_join": "14K"
+            },
+            "used_columns": [
+              "id",
+              "b"
+            ],
+            "attached_condition": "(`opsdb`.`t`.`b` = 3)"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -29,13 +29,18 @@ mcp = FastMCP(
         "Start with health_check: one ranked report (critical/warning/info) across status, "
         "configuration, replication, transactions, locks and accounts; checks the account "
         "cannot run are listed in skipped_checks. Then drill down: server_info, server_status, "
-        "config_review; processlist, lock_waits and long_transactions for incidents; "
-        "top_queries, query_review (ranked digest-level findings) and explain_digest for slow "
-        "workload; error_log for recent server errors (MySQL 8.0.22+); memory_usage for "
+        "config_review; processlist, lock_waits, session_detail (one thread) and "
+        "long_transactions for incidents; "
+        "top_queries, query_review (ranked digest-level findings), explain_digest and "
+        "index_advice (candidate indexes) for slow workload; deadlock_analysis for the latest "
+        "deadlock; error_log for recent server errors (MySQL 8.0.22+); memory_usage for "
         "allocated memory and a worst-case estimate; "
         "innodb_metrics for buffer pool, redo and purge; "
         "io_hotspots for table and file I/O; table_sizes, index_sizes, "
-        "unused_indexes and schema_review for storage and design; replication_status for replicas."
+        "unused_indexes and schema_review for storage and design; replication_status for replicas "
+        "and binary log disk use; cluster_status for Group Replication and Galera; status_sample "
+        "for per-second rates over a short interval; access_check for the account's grants and "
+        "session safety."
     ),
 )
 
@@ -145,6 +150,16 @@ def lock_waits(limit: int = 50) -> dict[str, Any]:
 
 
 @_tool
+def session_detail(pid: int) -> dict[str, Any]:
+    """Drill-down on one thread (pid from processlist or lock_waits): processlist row, current
+    statement and the last 10 (rows examined, no index, tmp tables), current wait, open InnoDB
+    transaction, locks held, metadata locks, memory by event and client program. Sections the
+    server cannot provide come back as {available: false, reason}; an unknown pid gives
+    {found: false}. Read-only: it never kills the session."""
+    return run(tools.session_detail, pid=pid)
+
+
+@_tool
 def top_queries(
     order_by: Literal[
         "total_latency",
@@ -173,6 +188,15 @@ def query_review(schema: str | None = None, limit: int = 20) -> dict[str, Any]:
 
 
 @_tool
+def index_advice(limit: int = 10, schema: str | None = None) -> dict[str, Any]:
+    """Candidate indexes for full-scan statement digests (top N, default 10, max 25). Derived
+    from the EXPLAIN JSON of captured samples through the explain_digest safety gate: columns
+    ordered equality, then range, then ORDER BY; skips tables that already have an index with
+    that prefix. Advisory only: verify with EXPLAIN after creating; nothing is executed."""
+    return run(tools.index_advice, limit=limit, schema=schema)
+
+
+@_tool
 def error_log(
     since_minutes: int = 60,
     min_priority: Literal["System", "Error", "Warning", "Note"] = "Warning",
@@ -189,6 +213,35 @@ def error_log(
         subsystem=subsystem,
         limit=limit,
     )
+
+
+@_tool
+def status_sample(interval_seconds: int = 10) -> dict[str, Any]:
+    """Per-second rates between two SHOW GLOBAL STATUS snapshots taken interval_seconds apart
+    (clamped to 1-30; the call blocks for that long): queries, commands, tmp tables, handler
+    reads, InnoDB I/O and more, plus the buffer pool miss ratio of the interval and the
+    Threads_running / Threads_connected gauges. A counter that went backwards (restart or
+    FLUSH STATUS) is listed in counter_resets with a null rate, never a negative one."""
+    return run(tools.status_sample, interval_seconds=interval_seconds)
+
+
+@_tool
+def cluster_status() -> dict[str, Any]:
+    """Group Replication / InnoDB Cluster members and queues, or Galera cluster state.
+    Returns type group_replication, galera or none; a server that is not clustered is a
+    normal answer (type none), not an error. Findings flag members that are not ONLINE, a
+    non-Primary Galera node, flow control, queues and groups under 3 members."""
+    return run(tools.cluster_status)
+
+
+@_tool
+def access_check() -> dict[str, Any]:
+    """What the connected account can do: parsed SHOW GRANTS, privileges beyond monitoring
+    (high severity), recommended grants it lacks mapped to the tools that degrade,
+    performance_schema consumers and instruments readiness, and the session safety state
+    (read-only transaction, statement timeout). Privileges granted through roles are listed
+    but not expanded."""
+    return run(tools.access_check)
 
 
 @_tool
@@ -212,6 +265,16 @@ def innodb_status(sections: list[str] | None = None) -> dict[str, Any]:
     """SHOW ENGINE INNODB STATUS split into sections (e.g. 'LATEST DETECTED DEADLOCK',
     'TRANSACTIONS', 'BUFFER POOL AND MEMORY'). Pass sections to return only those."""
     return run(tools.innodb_status, sections=sections)
+
+
+@_tool
+def deadlock_analysis() -> dict[str, Any]:
+    """Structured LATEST DETECTED DEADLOCK: timestamp, both transactions (trx id, thread,
+    user@host, statement), the lock each holds and waits for (table, index, mode such as X/S,
+    gap, next-key, insert-intention, record), the victim, the deadlock counter and
+    innodb_print_all_deadlocks. Unrecognised text returns parse_error plus the raw text.
+    Needs PROCESS."""
+    return run(tools.deadlock_analysis)
 
 
 @_tool
@@ -257,8 +320,20 @@ def unused_indexes(schema: str | None = None, limit: int = 50) -> dict[str, Any]
 def schema_review(schema: str | None = None, limit: int = 200) -> dict[str, Any]:
     """Design review from information_schema: tables without a primary key, non-InnoDB tables,
     duplicate/redundant indexes, non-utf8mb4 tables, AUTO_INCREMENT columns over 75% of
-    their type."""
+    their type, tablespace fragmentation (file-per-table, DATA_FREE of at least 1 GiB and 25%)
+    and stale InnoDB statistics (older than 30 days and row count off by 50% or more)."""
     return run(tools.schema_review, schema=schema, limit=limit)
+
+
+@_tool
+def table_detail(schema: str, table: str) -> dict[str, Any]:
+    """One table in depth: engine, row format, collation, size and fragmentation, columns
+    (AUTO_INCREMENT usage), indexes (cardinality, selectivity, size, reads/writes, unused
+    candidates; UNIQUE and PRIMARY never flagged), foreign keys both ways, triggers,
+    partitions, InnoDB statistics age, table I/O and lock waits, the top 5 digests that
+    mention the table, and table-scoped schema findings. Names are bind parameters checked
+    against information_schema.TABLES; an unknown table returns {found: false}."""
+    return run(tools.table_detail, schema=schema, table=table)
 
 
 @_tool
@@ -281,6 +356,94 @@ def users() -> dict[str, Any]:
     """Accounts from mysql.user with auth plugin, lock/expiry state and risk flags
     (anonymous, empty password, any host, SUPER). Password hashes are never returned."""
     return run(tools.users)
+
+
+# ---------------------------------------------------------------------------
+# Prompts: reusable investigation workflows. Text only: no SQL, they name existing tools.
+
+READ_ONLY_NOTE = (
+    "This server is read-only. It never runs KILL, DDL or SET GLOBAL. Where a fix needs one of "
+    "those, describe it for the human operator to decide and run; do not attempt it."
+)
+
+
+@mcp.prompt
+def triage_overview() -> str:
+    """First look at a MySQL/MariaDB server: ranked findings, then the area that needs attention."""
+    return (
+        "Triage this MySQL/MariaDB server.\n"
+        "1. Call health_check and read the findings from critical down, plus skipped_checks "
+        "(a skipped check is not a clean bill of health).\n"
+        "2. For each critical or warning finding, call the tool that drills into its area: "
+        "processlist or lock_waits (sessions and locks), long_transactions, "
+        "replication_status, innodb_metrics, config_review, query_review, "
+        "deadlock_analysis, access_check.\n"
+        "3. Report: what is wrong, the evidence from the tool output, how sure you are, and "
+        "what to check next.\n"
+        f"{READ_ONLY_NOTE}"
+    )
+
+
+@mcp.prompt
+def slow_query_investigation(schema: str | None = None) -> str:
+    """Find the statements that cost the most and say what would make them cheaper."""
+    scope = f" Restrict to schema '{schema}' by passing schema={schema!r}." if schema else ""
+    return (
+        "Investigate slow queries on this MySQL/MariaDB server.\n"
+        f"1. Call query_review (and top_queries for the raw ranking).{scope}\n"
+        "2. For the worst digests, call explain_digest with the digest value; it explains only "
+        "the sample the server captured, never SQL you write.\n"
+        "3. Call index_advice for candidate indexes on full-scan digests. Treat each suggestion "
+        "as a hypothesis: say what to verify with EXPLAIN after the operator creates the index "
+        "and what the write cost is.\n"
+        "4. Check schema_review and unused_indexes before suggesting a new index, in case an "
+        "existing one is redundant or unused.\n"
+        "5. Report per digest: symptom, plan evidence, proposed change, risk.\n"
+        f"{READ_ONLY_NOTE}"
+    )
+
+
+@mcp.prompt
+def replication_lag(channel: str | None = None) -> str:
+    """Work out why a replica is behind and whether the cause is on the source or the replica."""
+    scope = (
+        f" Focus on replication channel '{channel}' (look for that channel in the output)."
+        if channel
+        else ""
+    )
+    return (
+        "Diagnose replication lag.\n"
+        f"1. Call replication_status.{scope} Note the IO and SQL thread state, seconds behind "
+        "source, last errors, and the GTID or position gap.\n"
+        "2. Call status_sample for a short interval to see whether the replica is applying "
+        "events or stalled, and innodb_metrics for purge and history list length.\n"
+        "3. Call long_transactions and lock_waits on the replica: a long transaction or lock "
+        "wait blocks the applier. Call processlist to see what the applier threads are doing.\n"
+        "4. Call error_log for recent replication errors.\n"
+        "5. Conclude whether the cause is source write volume, a single large or slow "
+        "transaction, replica I/O or CPU, or a blocked applier, with the evidence.\n"
+        f"{READ_ONLY_NOTE}"
+    )
+
+
+@mcp.prompt
+def lock_contention() -> str:
+    """Find who blocks whom and whether deadlocks are recurring."""
+    return (
+        "Investigate lock contention.\n"
+        "1. Call lock_waits to see waiting and blocking sessions (its blocking tree lists the root "
+        "blockers and flags those idle in transaction), then session_detail with the root pid, "
+        "plus processlist and long_transactions, to identify the blocker: its statement, how "
+        "long its transaction has been open, and whether it is idle in transaction.\n"
+        "2. Call deadlock_analysis for the latest deadlock: the two statements, the index and "
+        "lock modes, and which transaction was the victim. Check the deadlock counter and "
+        "innodb_print_all_deadlocks.\n"
+        "3. Call innodb_metrics for row lock waits and time.\n"
+        "4. Report the blocker, the victim, the tables and index involved, and a remedy such as "
+        "consistent row ordering, shorter transactions or a missing index, for the "
+        "application owner to apply.\n"
+        f"{READ_ONLY_NOTE}"
+    )
 
 
 def is_loopback(host: str) -> bool:

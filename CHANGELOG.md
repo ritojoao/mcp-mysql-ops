@@ -1,0 +1,75 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- `lock_waits`: `blocking_tree` with root blockers, direct and transitive waiter counts, longest
+  wait and idle-in-transaction detection (`build_blocking_tree`, pure). `health_check` raises a
+  critical `idle_transaction_blocking` finding and a warning when one root blocks 5 or more
+  sessions. Suggested actions are text only.
+- `session_detail(pid)`: one-thread drill-down (processlist, current and recent statements,
+  wait, InnoDB transaction, locks held, metadata locks, memory, client program). Fixed SELECTs
+  with `pid` as a bind parameter; unknown pid returns `found: false`. Mentioned in the
+  `lock_contention` prompt.
+- `table_detail(schema, table)`: one-table drill-down (size, columns, indexes with usage,
+  foreign keys, triggers, partitions, statistics age, I/O, top digests, table-scoped findings).
+  Names are bind parameters checked against `information_schema.TABLES`; unknown table returns
+  `found: false`.
+- `config_review`: replication/HA rules that depend on the server role (replica, source,
+  standalone; detected with SHOW REPLICA STATUS and SHOW REPLICAS, MariaDB variants included):
+  replica not read-only, `relay_log_recovery` OFF, `binlog_format` not ROW, `gtid_mode` not ON,
+  `log_replica_updates` OFF on a replica, parallel workers without `replica_preserve_commit_order`
+  (MySQL), `binlog_row_image=FULL` on a write-heavy source. Output gains `role` and
+  `skipped_checks`; nothing fires on a standalone server. `health_check` reuses its replication
+  section for the role.
+- `schema_review`: `partitions` section (RANGE / RANGE COLUMNS without a `MAXVALUE` last bound,
+  LIST without catch-all, more than 1024 partitions, skewed partitions). Thresholds in
+  `storage_thresholds()`.
+
+## [0.2.0] - 2026-11-12
+
+Rounds 1 to 5 of the improvement work, grouped by tool. The server stays read-only: no tool
+accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
+
+### Added
+
+- `health_check`: one ranked report (critical, warning, info) across status, configuration,
+  replication, transactions, locks and accounts; checks the account cannot run are listed in
+  `skipped_checks`. Warns about a deadlock newer than one hour and names its tables and index.
+- `config_review`: rule-based review of server variables, aware of MySQL versus MariaDB.
+- `query_review`: ranked workload findings per statement digest.
+- `explain_digest`: `EXPLAIN FORMAT=JSON` of a captured digest sample (never caller SQL, never
+  `EXPLAIN ANALYZE`; only one complete `SELECT`).
+- `index_advice`: candidate indexes for full-scan digests from `EXPLAIN` JSON, through the
+  `explain_digest` safety gate. Advisory only.
+- `deadlock_analysis`: parsed `LATEST DETECTED DEADLOCK` (MySQL 5.7/8.x and MariaDB) with the
+  deadlock counter and `innodb_print_all_deadlocks`.
+- `schema_review`: tables without a primary key, non-InnoDB tables, redundant indexes,
+  non-utf8mb4 tables, AUTO_INCREMENT near its limit, tablespace fragmentation and stale InnoDB
+  statistics (named thresholds documented in the README).
+- `innodb_metrics`, `io_hotspots`, `error_log`, `memory_usage`, `status_sample`,
+  `cluster_status` (Group Replication and Galera) and `access_check`.
+- Four MCP prompts: `triage_overview`, `slow_query_investigation`, `replication_lag` and
+  `lock_contention`. They contain no SQL and only reference existing tools.
+- Bearer-token authentication for the HTTP transport (`MCP_AUTH_TOKEN`).
+- Release workflow: tag `v*`, build, wheel smoke install, version-versus-tag check, publish to
+  PyPI with OIDC trusted publishing.
+
+### Changed
+
+- Version is single-sourced from `src/mcp_mysql_ops/__init__.py` (hatch dynamic version);
+  `--version` prints it.
+
+## [0.1.0]
+
+- First release: `server_info`, `server_status`, `processlist`, `connection_summary`,
+  `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
+  `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
+
+[0.2.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Riquinho/mcp-mysql-ops/releases/tag/v0.1.0

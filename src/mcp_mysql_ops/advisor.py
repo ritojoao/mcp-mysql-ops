@@ -186,6 +186,18 @@ CONFIG_VARIABLES = (
     "read_rnd_buffer_size",
     "thread_stack",
     "binlog_cache_size",
+    "read_only",
+    "super_read_only",
+    "relay_log_recovery",
+    "binlog_format",
+    "binlog_row_image",
+    "gtid_mode",
+    "log_replica_updates",
+    "log_slave_updates",
+    "replica_parallel_workers",
+    "slave_parallel_workers",
+    "replica_preserve_commit_order",
+    "slave_preserve_commit_order",
 )
 
 _SKIP = object()  # rule cannot be evaluated on this server (variable does not exist)
@@ -193,11 +205,18 @@ _SKIP = object()  # rule cannot be evaluated on this server (variable does not e
 
 class _Ctx:
     def __init__(
-        self, variables: dict[str, Any], info: ServerInfo, user_data_bytes: int | None
+        self,
+        variables: dict[str, Any],
+        info: ServerInfo,
+        user_data_bytes: int | None,
+        role: dict[str, Any] | None = None,
+        status: dict[str, Any] | None = None,
     ) -> None:
         self.v = variables
         self.info = info
         self.data = user_data_bytes
+        self.role = role  # {"replica": bool|None, "source": bool|None}; None = not detected
+        self.status = status or {}
 
     def has(self, *names: str) -> bool:
         return all(self.v.get(n) not in (None, "") for n in names)
@@ -513,20 +532,226 @@ CONFIG_RULES: tuple[tuple[str, Rule], ...] = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Replication and HA topology rules. Pure functions over (variables, role, ServerInfo): they run
+# only when the caller knows the role ({"replica": bool|None, "source": bool|None}).
+
+WRITE_HEAVY_PER_S = 100.0  # Com_insert+update+delete+replace per second of uptime
+_WRITE_COUNTERS = ("Com_insert", "Com_update", "Com_delete", "Com_replace")
+
+
+def role_from_replication(rep: Any, variables: dict[str, Any]) -> dict[str, Any]:
+    """Derive the role from a replication_status result. ``None`` means "could not be read"."""
+    role: dict[str, Any] = {"replica": None, "source": None}
+    if not isinstance(rep, dict):
+        return role
+    replica = rep.get("replica")
+    if isinstance(replica, dict) and "is_replica" in replica:
+        role["replica"] = bool(replica["is_replica"])
+    log_bin = variables.get("log_bin")
+    if log_bin is not None and not _is_on(log_bin):
+        role["source"] = False
+    else:
+        hosts = rep.get("connected_replicas")
+        if isinstance(hosts, dict) and "replicas" in hosts and log_bin is not None:
+            role["source"] = bool(hosts["replicas"])
+    return role
+
+
+def _first_var(c: _Ctx, *names: str) -> tuple[str, Any] | None:
+    for n in names:
+        if c.has(n):
+            return n, c.v[n]
+    return None
+
+
+def _role_is(c: _Ctx, which: str) -> bool | None:
+    """True/False when the role is known, None when it was not detected."""
+    return None if c.role is None else c.role.get(which)
+
+
+def _replica_read_only(c: _Ctx) -> Any:
+    known = _role_is(c, "replica")
+    if known is None or not c.has("read_only"):
+        return _SKIP
+    if not known:
+        return None
+    mariadb = c.info.flavor == "mariadb"
+    if not c.on("read_only"):
+        off = "read_only"
+    elif not mariadb and c.has("super_read_only") and not c.on("super_read_only"):
+        off = "super_read_only"
+    else:
+        return None
+    detail = (
+        f"This server is a replica and {off} is OFF: an application or an administrator "
+        "can write to it and make it diverge from the source, which breaks replication or "
+        "silently corrupts failover."
+    )
+    if off == "read_only" and not mariadb:
+        detail += " Both read_only and super_read_only should be ON on a MySQL replica."
+    return make_finding(
+        "replica_not_read_only",
+        "warning",
+        "replication",
+        f"Replica has {off} OFF",
+        detail,
+        "Set read_only = ON"
+        + ("" if mariadb else " and super_read_only = ON")
+        + " on replicas (SET PERSIST or the config file); promote by turning them OFF.",
+    )
+
+
+def _replica_relay_log_recovery(c: _Ctx) -> Any:
+    known = _role_is(c, "replica")
+    if known is None or not c.has("relay_log_recovery"):
+        return _SKIP
+    if not known or c.on("relay_log_recovery"):
+        return None
+    return make_finding(
+        "replica_relay_log_recovery_off",
+        "warning",
+        "replication",
+        "Replica is not crash-safe (relay_log_recovery is OFF)",
+        "After a crash the replica reuses relay logs that may be incomplete or corrupt, which can "
+        "duplicate or skip transactions unless GTID auto-positioning is in use.",
+        "Set relay_log_recovery = ON (needs a restart on most versions) on every replica.",
+    )
+
+
+def _binlog_format_row(c: _Ctx) -> Any:
+    replica, source = _role_is(c, "replica"), _role_is(c, "source")
+    if (replica is None and source is None) or not c.has("log_bin", "binlog_format"):
+        return _SKIP
+    if not (replica or source) or not c.on("log_bin"):
+        return None
+    fmt = str(c.v["binlog_format"]).upper()
+    if fmt == "ROW":
+        return None
+    return make_finding(
+        "binlog_format_not_row",
+        "warning",
+        "replication",
+        f"binlog_format is {fmt} on a replicating server",
+        f"binlog_format = {fmt}: non-deterministic statements (UUID(), LIMIT without ORDER BY, "
+        "triggers, user variables) can make replicas diverge, and statement-based events need "
+        "stronger locking on the source.",
+        "Use binlog_format = ROW (the MySQL 8 default; MariaDB defaults to MIXED).",
+    )
+
+
+def _gtid_mode(c: _Ctx) -> Any:
+    replica, source = _role_is(c, "replica"), _role_is(c, "source")
+    if (replica is None and source is None) or c.info.flavor == "mariadb":
+        return _SKIP  # MariaDB GTIDs are always available (see gtid_strict_mode)
+    if not c.has("gtid_mode"):
+        return _SKIP
+    if not (replica or source) or str(c.v["gtid_mode"]).upper() == "ON":
+        return None
+    return make_finding(
+        "gtid_mode_not_on",
+        "info",
+        "replication",
+        f"gtid_mode is {c.v['gtid_mode']} while replicating",
+        "Without GTIDs, failover and re-pointing a replica depend on file/position coordinates, "
+        "which are easy to get wrong and are not portable between servers.",
+        "Plan a move to gtid_mode = ON with enforce_gtid_consistency = ON (online procedure, "
+        "one step at a time).",
+    )
+
+
+def _log_replica_updates(c: _Ctx) -> Any:
+    known = _role_is(c, "replica")
+    var = _first_var(c, "log_replica_updates", "log_slave_updates")
+    if known is None or var is None or not c.has("log_bin"):
+        return _SKIP
+    if not known or not c.on("log_bin") or _is_on(var[1]):
+        return None
+    return make_finding(
+        "replica_log_updates_off",
+        "info",
+        "replication",
+        f"Replica does not log replicated changes ({var[0]} is OFF)",
+        "Replicated transactions are not written to this replica's own binary log, so it cannot "
+        "feed chained replicas, be promoted without a rebuild of its replicas, or be backed up "
+        "for point-in-time recovery of replicated data.",
+        f"Set {var[0]} = ON if this replica has replicas or may be promoted.",
+    )
+
+
+def _replica_preserve_commit_order(c: _Ctx) -> Any:
+    known = _role_is(c, "replica")
+    workers = _first_var(c, "replica_parallel_workers", "slave_parallel_workers")
+    order = _first_var(c, "replica_preserve_commit_order", "slave_preserve_commit_order")
+    if known is None or c.info.flavor == "mariadb" or workers is None or order is None:
+        return _SKIP
+    if not known or (_to_float(workers[1]) or 0) <= 1 or _is_on(order[1]):
+        return None
+    return make_finding(
+        "replica_parallel_without_commit_order",
+        "warning",
+        "replication",
+        f"{workers[0]} > 1 with {order[0]} OFF",
+        f"{workers[0]} = {workers[1]} but transactions may commit out of order on the replica: "
+        "readers can see states the source never had, and a crash can leave gaps "
+        "(especially without GTID auto-positioning).",
+        f"Set {order[0]} = ON (requires log_bin and log_replica_updates / log_slave_updates ON), "
+        "or accept the gap risk knowingly.",
+    )
+
+
+def _binlog_row_image(c: _Ctx) -> Any:
+    known = _role_is(c, "source")
+    if known is None or not c.has("binlog_row_image", "log_bin"):
+        return _SKIP
+    counters = [c.status.get(k) for k in _WRITE_COUNTERS]
+    uptime = _to_float(c.status.get("Uptime"))
+    if not uptime or all(v is None for v in counters):
+        return _SKIP
+    if not known or not c.on("log_bin") or str(c.v["binlog_row_image"]).upper() != "FULL":
+        return None
+    per_s = sum(_to_float(v) or 0.0 for v in counters) / uptime
+    if per_s < WRITE_HEAVY_PER_S:
+        return None
+    return make_finding(
+        "binlog_row_image_full",
+        "info",
+        "replication",
+        "binlog_row_image is FULL on a write-heavy source",
+        f"About {per_s:.0f} write statements per second with full before/after row images: "
+        "binary log volume and replica I/O are larger than needed.",
+        "Consider binlog_row_image = MINIMAL (or NOBLOB) if every replicated table has a primary "
+        "key and no tool reads full images from the binlog.",
+    )
+
+
+REPLICATION_RULES: tuple[tuple[str, Rule], ...] = (
+    ("replica_not_read_only", _replica_read_only),
+    ("replica_relay_log_recovery_off", _replica_relay_log_recovery),
+    ("binlog_format_not_row", _binlog_format_row),
+    ("gtid_mode_not_on", _gtid_mode),
+    ("replica_log_updates_off", _log_replica_updates),
+    ("replica_parallel_without_commit_order", _replica_preserve_commit_order),
+    ("binlog_row_image_full", _binlog_row_image),
+)
+
+
 def run_config_rules(
     variables: dict[str, Any],
     status: dict[str, Any],
     info: ServerInfo,
     user_data_bytes: int | None = None,
+    role: dict[str, Any] | None = None,
 ) -> tuple[list[Finding], list[str]]:
     """Return (findings, ids of the rules that could be evaluated on this server).
 
-    ``status`` is accepted for symmetry with the other inputs; no current rule needs a counter.
+    ``role`` ({"replica": bool|None, "source": bool|None}) enables the replication rules; without
+    it they are skipped. ``status`` only feeds the write-rate check of binlog_row_image.
     """
-    ctx = _Ctx(variables, info, user_data_bytes)
+    ctx = _Ctx(variables, info, user_data_bytes, role, status)
     findings: list[Finding] = []
     checked: list[str] = []
-    for rule_id, rule in CONFIG_RULES:
+    for rule_id, rule in (*CONFIG_RULES, *REPLICATION_RULES):
         result = rule(ctx)
         if result is _SKIP:
             continue
@@ -541,8 +766,9 @@ def review_config(
     status: dict[str, Any],
     info: ServerInfo,
     user_data_bytes: int | None = None,
+    role: dict[str, Any] | None = None,
 ) -> list[Finding]:
-    return run_config_rules(variables, status, info, user_data_bytes)[0]
+    return run_config_rules(variables, status, info, user_data_bytes, role)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -782,6 +1008,301 @@ def review_schema(
 
 
 # ---------------------------------------------------------------------------
+# schema_review: tablespace fragmentation and stale InnoDB statistics
+
+FRAGMENTATION_MIN_FREE_BYTES = GIB  # DATA_FREE at or above this ...
+FRAGMENTATION_MIN_FREE_PCT = 25.0  # ... and this share of DATA_LENGTH+INDEX_LENGTH+DATA_FREE
+STALE_STATS_AGE_DAYS = 30  # mysql.innodb_table_stats.last_update older than this ...
+STALE_STATS_ROWS_DIFF_PCT = 50.0  # ... and n_rows vs TABLE_ROWS differing by at least this
+
+
+PARTITION_COUNT_WARNING = 1024  # partitions per table; the hard engine limit is 8192
+PARTITION_HARD_LIMIT = 8192
+PARTITION_SKEW_PCT = 80.0  # one partition holding more than this share of the rows ...
+PARTITION_SKEW_MIN_PARTITIONS = 4  # ... in a table with at least this many partitions ...
+PARTITION_SKEW_MIN_ROWS = 1_000_000  # ... and at least this many rows in total
+
+
+def storage_thresholds() -> dict[str, Any]:
+    return {
+        "fragmentation_min_free_bytes": FRAGMENTATION_MIN_FREE_BYTES,
+        "fragmentation_min_free_pct": FRAGMENTATION_MIN_FREE_PCT,
+        "stale_stats_age_days": STALE_STATS_AGE_DAYS,
+        "stale_stats_rows_diff_pct": STALE_STATS_ROWS_DIFF_PCT,
+        "partition_count_warning": PARTITION_COUNT_WARNING,
+        "partition_skew_pct": PARTITION_SKEW_PCT,
+        "partition_skew_min_partitions": PARTITION_SKEW_MIN_PARTITIONS,
+        "partition_skew_min_rows": PARTITION_SKEW_MIN_ROWS,
+    }
+
+
+def _section(items: list[Any], limit: int) -> dict[str, Any]:
+    return {"count": len(items), "truncated": len(items) > limit, "items": items[:limit]}
+
+
+def fragmentation_items(
+    tables: Iterable[dict[str, Any]], file_per_table: set[str] | None
+) -> list[dict[str, Any]]:
+    """InnoDB tables whose free space inside the tablespace file is large (pure).
+
+    ``tables`` rows carry TABLE_SCHEMA, TABLE_NAME, ENGINE, DATA_LENGTH, INDEX_LENGTH and
+    DATA_FREE. ``file_per_table`` is the set of ``schema/table`` names that own a tablespace
+    file, or None when every InnoDB table is assumed to (innodb_file_per_table=ON fallback).
+    DATA_FREE of a shared tablespace is the whole space's free pages, so those are skipped.
+    """
+    out = []
+    for r in tables:
+        if str(r.get("ENGINE") or "").lower() != "innodb":
+            continue
+        name = f"{r['TABLE_SCHEMA']}/{r['TABLE_NAME']}"
+        if file_per_table is not None and name not in file_per_table:
+            continue
+        data = int(_to_float(r.get("DATA_LENGTH")) or 0)
+        index = int(_to_float(r.get("INDEX_LENGTH")) or 0)
+        free = int(_to_float(r.get("DATA_FREE")) or 0)
+        total = data + index + free
+        pct = round(100.0 * free / total, 1) if total else 0.0
+        if free >= FRAGMENTATION_MIN_FREE_BYTES and pct >= FRAGMENTATION_MIN_FREE_PCT:
+            out.append(
+                {
+                    "table_schema": r["TABLE_SCHEMA"],
+                    "table_name": r["TABLE_NAME"],
+                    "data_bytes": data,
+                    "index_bytes": index,
+                    "data_free_bytes": free,
+                    "free_pct": pct,
+                    "reclaimable_bytes": free,
+                    "note": "OPTIMIZE TABLE or ALTER TABLE ... FORCE rebuilds the table and "
+                    "returns the space; whether and when is the operator's choice (it copies "
+                    "the table and can block or slow writes).",
+                }
+            )
+    return sorted(out, key=lambda i: -i["data_free_bytes"])
+
+
+def stale_stats_items(
+    tables: Iterable[dict[str, Any]],
+    stats: Iterable[dict[str, Any]],
+    persistent_on: bool,
+    now: Any,
+) -> list[dict[str, Any]]:
+    """InnoDB tables with old or absent persistent statistics (pure).
+
+    ``tables`` rows: TABLE_SCHEMA, TABLE_NAME, ENGINE, TABLE_ROWS. ``stats`` rows are
+    mysql.innodb_table_stats: database_name, table_name, last_update (datetime), n_rows.
+    ``now`` is the server's NOW().
+    """
+    by_name = {(r["database_name"], r["table_name"]): r for r in stats}
+    out = []
+    for r in tables:
+        if str(r.get("ENGINE") or "").lower() != "innodb":
+            continue
+        key = (r["TABLE_SCHEMA"], r["TABLE_NAME"])
+        base = {"table_schema": key[0], "table_name": key[1]}
+        stat = by_name.get(key)
+        if stat is None:
+            if persistent_on:
+                out.append(
+                    {
+                        **base,
+                        "reason": "missing_from_innodb_table_stats",
+                        "detail": "innodb_stats_persistent is ON but the table has no row in "
+                        "mysql.innodb_table_stats; statistics were never persisted.",
+                    }
+                )
+            continue
+        last = stat.get("last_update")
+        if not hasattr(last, "year") or not hasattr(now, "year"):
+            continue
+        age_days = (now - last).total_seconds() / 86400
+        persisted = int(_to_float(stat.get("n_rows")) or 0)
+        current = int(_to_float(r.get("TABLE_ROWS")) or 0)
+        diff = 100.0 * abs(current - persisted) / max(persisted, current, 1)
+        if age_days > STALE_STATS_AGE_DAYS and diff >= STALE_STATS_ROWS_DIFF_PCT:
+            out.append(
+                {
+                    **base,
+                    "reason": "stale_statistics",
+                    "last_update": str(last),
+                    "age_days": int(age_days),
+                    "stats_n_rows": persisted,
+                    "table_rows_estimate": current,
+                    "rows_diff_pct": round(diff, 1),
+                    "detail": "Persistent statistics are old and far from the current row "
+                    "estimate; ANALYZE TABLE refreshes them (operator's choice).",
+                }
+            )
+    return out
+
+
+def review_storage(
+    tables: Sequence[dict[str, Any]],
+    file_per_table: set[str] | None,
+    fragmentation_note: str | None,
+    stats: Sequence[dict[str, Any]] | None,
+    stats_reason: str | None,
+    persistent_on: bool,
+    now: Any,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """The two storage sections of schema_review. Pure.
+
+    ``stats`` None means mysql.innodb_table_stats could not be read (``stats_reason`` says why).
+    ``file_per_table`` None means "assume every InnoDB table has its own file".
+    """
+    frag: dict[str, Any] = {
+        **_section(fragmentation_items(tables, file_per_table), limit),
+        "available": True,
+        "thresholds": {
+            "min_free_bytes": FRAGMENTATION_MIN_FREE_BYTES,
+            "min_free_pct": FRAGMENTATION_MIN_FREE_PCT,
+        },
+    }
+    if fragmentation_note:
+        frag["note"] = fragmentation_note
+    if stats is None:
+        stale: dict[str, Any] = {"available": False, "reason": stats_reason or "unavailable"}
+    else:
+        stale = {
+            **_section(stale_stats_items(tables, stats, persistent_on, now), limit),
+            "available": True,
+            "thresholds": {
+                "age_days": STALE_STATS_AGE_DAYS,
+                "rows_diff_pct": STALE_STATS_ROWS_DIFF_PCT,
+            },
+        }
+    return {"tablespace_fragmentation": frag, "stale_statistics": stale}
+
+
+def _partition_item(
+    schema: str, table: str, method: str, issue: str, severity: str, detail: str, **extra: Any
+) -> dict[str, Any]:
+    return {
+        "table_schema": schema,
+        "table_name": table,
+        "method": method,
+        "issue": issue,
+        "severity": severity,
+        "detail": detail,
+        **extra,
+    }
+
+
+def partition_items(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Partitioning design findings from information_schema.PARTITIONS rows (pure).
+
+    Rows carry TABLE_SCHEMA, TABLE_NAME, PARTITION_NAME, SUBPARTITION_NAME, PARTITION_METHOD,
+    PARTITION_ORDINAL_POSITION, PARTITION_DESCRIPTION and TABLE_ROWS. HASH/KEY are only checked
+    for the partition count. DDL in ``detail`` is a suggestion, never executed.
+    """
+    tables: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in rows:
+        method = str(r.get("PARTITION_METHOD") or "").upper()
+        name = r.get("PARTITION_NAME")
+        if not method or name is None:
+            continue
+        key = (str(r.get("TABLE_SCHEMA")), str(r.get("TABLE_NAME")))
+        entry = tables.setdefault(key, {"method": method, "parts": {}})
+        part = entry["parts"].setdefault(
+            str(name),
+            {
+                "pos": _to_float(r.get("PARTITION_ORDINAL_POSITION")) or 0,
+                "desc": r.get("PARTITION_DESCRIPTION"),
+                "rows": 0.0,
+            },
+        )
+        part["rows"] += _to_float(r.get("TABLE_ROWS")) or 0.0  # subpartitions add up
+    out: list[dict[str, Any]] = []
+    for (schema, table), entry in sorted(tables.items()):
+        method, parts = entry["method"], entry["parts"]
+        n = len(parts)
+        if method.startswith("RANGE"):
+            last = max(parts.items(), key=lambda kv: kv[1]["pos"])
+            bound = str(last[1]["desc"] if last[1]["desc"] is not None else "")
+            if not all(x.strip().strip("`'\"").upper() == "MAXVALUE" for x in bound.split(",")):
+                out.append(
+                    _partition_item(
+                        schema,
+                        table,
+                        method,
+                        "range_without_maxvalue",
+                        "warning",
+                        f"Last partition `{last[0]}` ends at {bound}; an INSERT above it fails "
+                        "with error 1526 (Table has no partition for value). Add a catch-all, "
+                        "for example (comment only): ALTER TABLE ... REORGANIZE PARTITION or "
+                        "ADD PARTITION (PARTITION pmax VALUES LESS THAN (MAXVALUE)).",
+                        last_bound=bound,
+                        last_partition=last[0],
+                        partitions=n,
+                    )
+                )
+        elif method.startswith("LIST"):
+            if not any(str(p["desc"]).strip().upper() == "DEFAULT" for p in parts.values()):
+                out.append(
+                    _partition_item(
+                        schema,
+                        table,
+                        method,
+                        "list_without_catch_all",
+                        "info",
+                        "No catch-all: a value not listed in any partition makes the INSERT fail "
+                        "with error 1526. MySQL has no DEFAULT list partition (MariaDB 10.2+ "
+                        "does); make sure the application only writes listed values.",
+                        partitions=n,
+                    )
+                )
+        if n > PARTITION_COUNT_WARNING:
+            out.append(
+                _partition_item(
+                    schema,
+                    table,
+                    method,
+                    "too_many_partitions",
+                    "warning",
+                    f"{n} partitions (warning above {PARTITION_COUNT_WARNING}, hard limit "
+                    f"{PARTITION_HARD_LIMIT}): every open table keeps per-partition handler "
+                    "state and DDL gets slow. Use coarser partitions or drop old ones.",
+                    partitions=n,
+                )
+            )
+        total = sum(p["rows"] for p in parts.values())
+        if n >= PARTITION_SKEW_MIN_PARTITIONS and total >= PARTITION_SKEW_MIN_ROWS:
+            big_name, big = max(parts.items(), key=lambda kv: kv[1]["rows"])
+            pct = round(100.0 * big["rows"] / total, 1)
+            if pct > PARTITION_SKEW_PCT:
+                out.append(
+                    _partition_item(
+                        schema,
+                        table,
+                        method,
+                        "partition_skew",
+                        "info",
+                        f"Partition `{big_name}` holds {pct}% of about {int(total)} rows over "
+                        f"{n} partitions, so partition pruning helps little. Revisit the "
+                        "partitioning key or boundaries.",
+                        partition=big_name,
+                        share_pct=pct,
+                        partitions=n,
+                        rows=int(total),
+                    )
+                )
+    return out
+
+
+def review_partitions(rows: Sequence[dict[str, Any]], limit: int = 200) -> dict[str, Any]:
+    return {
+        **_section(partition_items(rows), limit),
+        "available": True,
+        "thresholds": {
+            "count_warning": PARTITION_COUNT_WARNING,
+            "skew_pct": PARTITION_SKEW_PCT,
+            "skew_min_partitions": PARTITION_SKEW_MIN_PARTITIONS,
+            "skew_min_rows": PARTITION_SKEW_MIN_ROWS,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Health report
 
 
@@ -857,12 +1378,14 @@ def innodb_findings(innodb: dict[str, Any], skipped: list[dict[str, str]]) -> li
 
 def _replication_findings(rep: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
     out: list[Finding] = []
-    for section in ("replica", "binlog", "appliers"):
-        reason = _unavailable_reason(rep.get(section))
-        if reason:
+    for section in ("replica", "binlog", "appliers", "binlog_files"):
+        value = rep.get(section)
+        reason = _unavailable_reason(value)
+        if reason and not (isinstance(value, dict) and value.get("log_bin") is False):
             skipped.append(_skipped(f"replication.{section}", reason))
     for key, msg in (rep.get("errors") or {}).items():
         skipped.append(_skipped(f"replication.{key}", msg))
+    out += binlog_findings(rep)
     replica = rep.get("replica")
     if not isinstance(replica, dict) or _unavailable_reason(replica):
         return out
@@ -1003,6 +1526,176 @@ def _transaction_findings(trx: dict[str, Any], skipped: list[dict[str, str]]) ->
     return out
 
 
+BLOCKING_FANOUT_WARNING = 5  # one root blocking this many sessions is a warning
+
+
+def _pid_or_none(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _find_cycles(blockers_of: dict[int, set[int]]) -> list[list[int]]:
+    """Cycles in the waiter -> blocker graph (iterative DFS; defensive, InnoDB resolves them)."""
+    cycles: list[list[int]] = []
+    seen_cycles: set[frozenset[int]] = set()
+    done: set[int] = set()
+    for start in sorted(blockers_of):
+        if start in done:
+            continue
+        stack: list[tuple[int, Any]] = [(start, iter(sorted(blockers_of.get(start, ()))))]
+        path = [start]
+        on_path = {start}
+        while stack:
+            node, it = stack[-1]
+            nxt = next(it, None)
+            if nxt is None:
+                stack.pop()
+                path.pop()
+                on_path.discard(node)
+                done.add(node)
+                continue
+            if nxt in on_path:
+                cyc = path[path.index(nxt) :]
+                key = frozenset(cyc)
+                if key not in seen_cycles:
+                    seen_cycles.add(key)
+                    cycles.append(cyc)
+            elif nxt not in done:
+                stack.append((nxt, iter(sorted(blockers_of.get(nxt, ())))))
+                path.append(nxt)
+                on_path.add(nxt)
+    return cycles
+
+
+def build_blocking_tree(
+    row_waits: Sequence[dict[str, Any]], sessions: dict[Any, dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Roots of the row-lock wait graph with waiter counts. Pure.
+
+    ``row_waits``: rows of lock_waits (waiting_pid, blocking_pid, wait_seconds, blocking_query,
+    object_schema, object_name). ``sessions``: pid -> {user, host, command, time, trx_started,
+    trx_age_seconds}. A root is a blocking pid that is not itself waiting. It is ``idle_in_trx``
+    when every blocking_query is NULL and its processlist COMMAND is 'Sleep'.
+    """
+    by_pid = {_pid_or_none(k): v for k, v in (sessions or {}).items()}
+    waiters_of: dict[int, set[int]] = {}  # blocker -> direct waiters
+    blockers_of: dict[int, set[int]] = {}  # waiter -> blockers
+    wait_secs: dict[int, float] = {}
+    info: dict[int, dict[str, Any]] = {}
+    for w in row_waits:
+        waiter, blocker = _pid_or_none(w.get("waiting_pid")), _pid_or_none(w.get("blocking_pid"))
+        if waiter is None or blocker is None:
+            continue
+        waiters_of.setdefault(blocker, set()).add(waiter)
+        blockers_of.setdefault(waiter, set()).add(blocker)
+        secs = _to_float(w.get("wait_seconds")) or 0.0
+        wait_secs[waiter] = max(wait_secs.get(waiter, 0.0), secs)
+        rec = info.setdefault(blocker, {"queries": [], "tables": set()})
+        rec["queries"].append(w.get("blocking_query"))
+        if w.get("object_name"):
+            schema = w.get("object_schema")
+            rec["tables"].add(f"{schema}.{w['object_name']}" if schema else str(w["object_name"]))
+
+    roots: list[dict[str, Any]] = []
+    for pid in sorted(waiters_of):
+        if pid in blockers_of:
+            continue  # itself waiting: not a root
+        reached: set[int] = set()
+        frontier = list(waiters_of[pid])
+        while frontier:
+            n = frontier.pop()
+            if n in reached or n == pid:
+                continue
+            reached.add(n)
+            frontier.extend(waiters_of.get(n, ()))
+        sess = by_pid.get(pid) or {}
+        command = sess.get("command")
+        idle = all(q is None for q in info[pid]["queries"]) and command == "Sleep"
+        user, host = sess.get("user"), sess.get("host")
+        action = (
+            f"Investigate pid {pid}: idle in an open transaction holding locks for "
+            f"{len(reached)} session(s); ask the owner to commit or roll back, or end it "
+            f"with KILL {pid} after checking (nothing is executed by this server)."
+            if idle
+            else f"Investigate pid {pid} (blocks {len(reached)} session(s)); wait for it "
+            "or end it only after checking what it is doing."
+        )
+        roots.append(
+            {
+                "pid": pid,
+                "user": user,
+                "host": host,
+                "user_host": f"{user}@{host}" if user is not None else None,
+                "command": command,
+                "idle_in_trx": idle,
+                "idle_seconds": sess.get("time") if idle else None,
+                "trx_started": sess.get("trx_started"),
+                "trx_age_seconds": sess.get("trx_age_seconds"),
+                "direct_waiters": len(waiters_of[pid]),
+                "waiter_count": len(reached),
+                "max_wait_seconds": int(max((wait_secs.get(n, 0.0) for n in reached), default=0)),
+                "tables": sorted(info[pid]["tables"]),
+                "blocking_query": next((q for q in info[pid]["queries"] if q), None),
+                "suggested_action": action,
+            }
+        )
+    roots.sort(key=lambda r: (-r["waiter_count"], r["pid"]))
+    return {
+        "roots": roots,
+        "waiting_sessions": len(blockers_of),
+        "cycles": _find_cycles(blockers_of),
+    }
+
+
+def _blocking_findings(tree: Any) -> list[Finding]:
+    out: list[Finding] = []
+    if not isinstance(tree, dict):
+        return out
+    for r in tree.get("roots") or []:
+        n, pid = r.get("waiter_count", 0), r.get("pid")
+        if r.get("idle_in_trx"):
+            out.append(
+                make_finding(
+                    "idle_transaction_blocking",
+                    "critical",
+                    "locks",
+                    f"Idle transaction (pid {pid}) is blocking {n} session(s)",
+                    f"Thread {pid} ({r.get('user_host')}) runs no statement (Sleep) but holds row "
+                    f"locks on {', '.join(r.get('tables') or []) or 'unknown tables'}; "
+                    f"{n} session(s) wait, longest {r.get('max_wait_seconds')}s; transaction age "
+                    f"{r.get('trx_age_seconds')}s.",
+                    f"Investigate pid {pid} in session_detail or long_transactions; ask the owner "
+                    f"to commit/roll back, or kill pid {pid} if abandoned.",
+                )
+            )
+        elif n >= BLOCKING_FANOUT_WARNING:
+            out.append(
+                make_finding(
+                    "blocking_root_fanout",
+                    "warning",
+                    "locks",
+                    f"Session {pid} is blocking {n} sessions",
+                    f"Root blocker {pid} ({r.get('user_host')}) holds locks that {n} sessions "
+                    f"wait for; longest wait {r.get('max_wait_seconds')}s.",
+                    f"Investigate pid {pid} (session_detail); end it only after checking.",
+                )
+            )
+    for cyc in tree.get("cycles") or []:
+        out.append(
+            make_finding(
+                "lock_wait_cycle",
+                "warning",
+                "locks",
+                "Cycle in the lock wait graph",
+                f"Sessions {cyc} wait for each other; InnoDB normally rolls one back.",
+                "Check deadlock_analysis.",
+            )
+        )
+    return out
+
+
 def _lock_findings(locks: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
     out: list[Finding] = []
     row_waits = locks.get("row_lock_waits")
@@ -1021,6 +1714,7 @@ def _lock_findings(locks: dict[str, Any], skipped: list[dict[str, str]]) -> list
                 "Inspect lock_waits and end or fix the blocking transaction.",
             )
         )
+    out += _blocking_findings(locks.get("blocking_tree"))
     mdl = locks.get("metadata_lock_waits")
     reason = _unavailable_reason(mdl)
     if reason:
@@ -1043,6 +1737,52 @@ def _lock_findings(locks: dict[str, Any], skipped: list[dict[str, str]]) -> list
                 )
             )
     return out
+
+
+DEADLOCK_RECENT_SECONDS = 3600  # a deadlock younger than this is a health warning
+
+
+def _deadlock_findings(dl: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """Warn when the latest detected deadlock is less than DEADLOCK_RECENT_SECONDS old."""
+    reason = _unavailable_reason(dl)
+    if reason:
+        skipped.append(_skipped("deadlock", reason))
+        return []
+    latest = dl.get("latest") or {}
+    age = dl.get("age_seconds")
+    if not latest.get("found") or latest.get("parse_error") or age is None:
+        return []
+    if age >= DEADLOCK_RECENT_SECONDS:
+        return []
+    tables = latest.get("tables") or []
+    indexes = sorted(
+        {
+            f"{lk['index']} on {lk['table']}"
+            for tx in latest.get("transactions") or []
+            for lk in [*tx.get("holds", []), tx.get("waits_for")]
+            if lk and lk.get("index")
+        }
+    )
+    victim = (latest.get("victim") or {}).get("trx_id")
+    count = dl.get("deadlock_count")
+    detail = (
+        f"Deadlock at {latest.get('timestamp')} ({age // 60} min ago) between transactions on "
+        f"{', '.join(tables) or 'unknown tables'}; index {', '.join(indexes) or 'unknown'}; "
+        f"transaction {victim} was rolled back"
+        + (f"; {count} deadlock(s) since start" if count is not None else "")
+        + "."
+    )
+    return [
+        make_finding(
+            "recent_deadlock",
+            "warning",
+            "locks",
+            "InnoDB deadlock in the last hour",
+            detail,
+            "Read deadlock_analysis for the statements and locks involved. Make transactions "
+            "touch rows in the same order, keep them short, and retry on error 1213.",
+        )
+    ]
 
 
 def _account_findings(users: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
@@ -1081,13 +1821,646 @@ def _account_findings(users: dict[str, Any], skipped: list[dict[str, str]]) -> l
     return out
 
 
+# ---------------------------------------------------------------------------
+# Status sample (per-second rates between two SHOW GLOBAL STATUS snapshots)
+
+SAMPLE_MISS_RATIO_PCT = 1.0
+SAMPLE_MISS_MIN_REQUESTS = 1000  # fewer buffer pool read requests than this say nothing
+SAMPLE_TMP_DISK_PER_S = 1.0
+SAMPLE_THREADS_RUNNING = 32
+
+
+def status_sample_findings(sample: dict[str, Any]) -> list[Finding]:
+    """Findings for the interval measured by tools.status_sample. Pure."""
+    out: list[Finding] = []
+    rates = sample.get("rates_per_second") or {}
+    bp = sample.get("buffer_pool") or {}
+    resets = sample.get("counter_resets") or []
+    if resets:
+        why = (
+            "the server restarted"
+            if sample.get("server_restarted")
+            else "FLUSH STATUS or a restart reset them"
+        )
+        out.append(
+            make_finding(
+                "sample_counter_reset",
+                "info",
+                "status",
+                "Status counters were reset during the sample",
+                f"{len(resets)} counter(s) went backwards ({', '.join(resets[:6])}"
+                f"{', ...' if len(resets) > 6 else ''}): {why}. Their rates are reported as null.",
+                "Run status_sample again to get a clean interval.",
+            )
+        )
+    miss = _to_float(bp.get("miss_ratio_pct"))
+    if (
+        miss is not None
+        and miss > SAMPLE_MISS_RATIO_PCT
+        and (_to_float(bp.get("read_requests_in_interval")) or 0) >= SAMPLE_MISS_MIN_REQUESTS
+    ):
+        out.append(
+            make_finding(
+                "sample_buffer_pool_misses",
+                "warning",
+                "innodb",
+                "Buffer pool miss ratio is high right now",
+                f"{miss:.2f}% of buffer pool read requests went to disk during the interval "
+                f"(threshold {SAMPLE_MISS_RATIO_PCT:g}%).",
+                "Check whether the working set fits innodb_buffer_pool_size; look for scans in "
+                "query_review.",
+            )
+        )
+    tmp = _to_float(rates.get("Created_tmp_disk_tables"))
+    if tmp is not None and tmp > SAMPLE_TMP_DISK_PER_S:
+        out.append(
+            make_finding(
+                "sample_tmp_disk_tables",
+                "warning",
+                "queries",
+                "On-disk temporary tables are being created",
+                f"{tmp:.1f} tables/s went to disk during the interval "
+                f"(threshold {SAMPLE_TMP_DISK_PER_S:g}/s).",
+                "Find the statements with query_review (tmp_disk_tables) and check "
+                "tmp_table_size / max_heap_table_size.",
+            )
+        )
+    running = _to_float((sample.get("gauges") or {}).get("Threads_running"))
+    if running is not None and running > SAMPLE_THREADS_RUNNING:
+        out.append(
+            make_finding(
+                "sample_threads_running",
+                "warning",
+                "connections",
+                "Many threads are running at once",
+                f"Threads_running = {running:.0f} at the end of the interval "
+                f"(threshold {SAMPLE_THREADS_RUNNING}).",
+                "Look at processlist and lock_waits for a pile-up behind a lock or a slow query.",
+            )
+        )
+    aborted = _to_float(rates.get("Aborted_connects"))
+    if aborted is not None and aborted > 0:
+        out.append(
+            make_finding(
+                "sample_aborted_connects",
+                "warning",
+                "connections",
+                "Connection attempts are failing",
+                f"{aborted:.2f} aborted connects/s during the interval.",
+                "Check for wrong credentials, a port scanner, SSL errors or connect_timeout "
+                "problems (error_log, connection_summary).",
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Cluster (Group Replication / Galera)
+
+CLUSTER_MIN_MEMBERS = 3
+APPLIER_QUEUE_LIMIT = 100
+GALERA_FLOW_CONTROL_PAUSED = 0.1
+GALERA_RECV_QUEUE_AVG = 10.0
+
+
+def cluster_findings(cluster: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """Findings from tools.cluster_status. Pure."""
+    reason = _unavailable_reason(cluster)
+    if reason:
+        skipped.append(_skipped("cluster", reason))
+        return []
+    for key, msg in (cluster.get("errors") or {}).items():
+        skipped.append(_skipped(f"cluster.{key}", msg))
+    kind = cluster.get("type")
+    out: list[Finding] = []
+    if kind == "group_replication":
+        members = cluster.get("members") or []
+        for m in members:
+            state = str(m.get("state") or "").upper()
+            if state != "ONLINE":
+                label = f"{m.get('host')}:{m.get('port')}"
+                out.append(
+                    make_finding(
+                        "cluster_member_not_online",
+                        "warning" if state == "RECOVERING" else "critical",
+                        "cluster",
+                        "Group Replication member is not ONLINE",
+                        f"Member {label} is {state or 'in an unknown state'}.",
+                        "RECOVERING members are catching up; for UNREACHABLE, ERROR or OFFLINE "
+                        "check the member's error log and network.",
+                    )
+                )
+        if members and len(members) < CLUSTER_MIN_MEMBERS:
+            out.append(_few_members(len(members), "Group Replication"))
+        names = {m.get("id"): f"{m.get('host')}:{m.get('port')}" for m in members}
+        for st in cluster.get("stats") or []:
+            who = names.get(st.get("member_id")) or st.get("member_id") or "member"
+            for key, label in (
+                ("remote_applier_queue", "remote applier queue"),
+                ("transactions_in_queue", "certification queue"),
+            ):
+                depth = _to_float(st.get(key)) or 0
+                if depth > APPLIER_QUEUE_LIMIT:
+                    out.append(
+                        make_finding(
+                            "cluster_applier_queue",
+                            "warning",
+                            "cluster",
+                            "Group Replication queue is growing",
+                            f"{who}: {depth:.0f} transactions in the {label} "
+                            f"(limit {APPLIER_QUEUE_LIMIT}).",
+                            "The member applies slower than the group commits: check disk and "
+                            "replica_parallel_workers, and flow control settings.",
+                        )
+                    )
+    elif kind == "galera":
+        if str(cluster.get("cluster_status")) != "Primary":
+            out.append(
+                make_finding(
+                    "cluster_not_primary",
+                    "critical",
+                    "cluster",
+                    "Galera node is not in the Primary component",
+                    f"wsrep_cluster_status = {cluster.get('cluster_status')}: the node refuses "
+                    "queries when it has lost quorum.",
+                    "Check network between nodes; bootstrap only the node with the highest seqno.",
+                )
+            )
+        if cluster.get("ready") is False:
+            out.append(
+                make_finding(
+                    "cluster_not_ready",
+                    "critical",
+                    "cluster",
+                    "Galera node is not ready (wsrep_ready OFF)",
+                    "The node cannot accept queries (wsrep_ready = OFF, "
+                    f"state {cluster.get('local_state_comment')}).",
+                    "Wait for the node to reach Synced, or check the Galera log for the cause.",
+                )
+            )
+        size = _to_float(cluster.get("cluster_size"))
+        if size is not None and 0 < size < CLUSTER_MIN_MEMBERS:
+            out.append(_few_members(int(size), "Galera"))
+        paused = _to_float(cluster.get("flow_control_paused"))
+        if paused is not None and paused > GALERA_FLOW_CONTROL_PAUSED:
+            out.append(
+                make_finding(
+                    "cluster_flow_control",
+                    "warning",
+                    "cluster",
+                    "Galera flow control is pausing writes",
+                    f"wsrep_flow_control_paused = {paused:.2f} (threshold "
+                    f"{GALERA_FLOW_CONTROL_PAUSED:g}): the cluster spent that fraction of time "
+                    "paused by a slow node.",
+                    "Find the slowest node (wsrep_local_recv_queue_avg) and raise "
+                    "wsrep_slave_threads or fix its disk.",
+                )
+            )
+        recv = _to_float(cluster.get("local_recv_queue_avg"))
+        if recv is not None and recv > GALERA_RECV_QUEUE_AVG:
+            out.append(
+                make_finding(
+                    "cluster_recv_queue",
+                    "warning",
+                    "cluster",
+                    "Galera receive queue is long",
+                    f"wsrep_local_recv_queue_avg = {recv:.1f} (threshold "
+                    f"{GALERA_RECV_QUEUE_AVG:g}): this node applies writesets slower than it "
+                    "receives them.",
+                    "Raise wsrep_slave_threads and check disk latency on this node.",
+                )
+            )
+    return out
+
+
+def _few_members(count: int, what: str) -> Finding:
+    return make_finding(
+        "cluster_few_members",
+        "warning",
+        "cluster",
+        f"{what} has fewer than {CLUSTER_MIN_MEMBERS} members",
+        f"Only {count} member(s): the group cannot lose a node and keep quorum.",
+        f"Run at least {CLUSTER_MIN_MEMBERS} members (an odd number) for fault tolerance.",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Binary log disk usage
+
+BINLOG_TOTAL_BYTES_LIMIT = 50 * GIB
+BINLOG_VS_BUFFER_POOL = 2.0
+BINLOG_VS_BUFFER_POOL_FLOOR = 10 * GIB  # a tiny buffer pool must not make small logs "large"
+BINLOG_FILE_COUNT_LIMIT = 1000
+
+
+def _retention_seconds(variables: dict[str, Any]) -> float | None:
+    """Binlog retention in seconds; None when unknown, 0 when logs are never purged."""
+    seconds = _to_float(variables.get("binlog_expire_logs_seconds"))
+    days = _to_float(variables.get("expire_logs_days"))
+    if seconds is None and days is None:
+        return None
+    return seconds if seconds else (days or 0.0) * 86400
+
+
+def binlog_findings(rep: dict[str, Any]) -> list[Finding]:
+    """Binlog size, file count and retention-vs-lag findings from replication_status. Pure."""
+    bf = rep.get("binlog_files")
+    if not isinstance(bf, dict) or bf.get("available") is not True:
+        return []
+    out: list[Finding] = []
+    variables = rep.get("variables") or {}
+    total = _to_float(bf.get("total_bytes")) or 0.0
+    count = int(_to_float(bf.get("count")) or 0)
+    pool = _to_float(variables.get("innodb_buffer_pool_size"))
+    reason = None
+    if total > BINLOG_TOTAL_BYTES_LIMIT:
+        reason = f"above {BINLOG_TOTAL_BYTES_LIMIT // GIB} GiB"
+    elif pool and total > BINLOG_VS_BUFFER_POOL * pool and total > BINLOG_VS_BUFFER_POOL_FLOOR:
+        reason = f"more than {BINLOG_VS_BUFFER_POOL:g}x innodb_buffer_pool_size"
+    if reason:
+        out.append(
+            make_finding(
+                "binlog_disk_usage",
+                "warning",
+                "storage",
+                "Binary logs use a lot of disk",
+                f"{count} binlog file(s) hold {_mib(total)} ({reason}).",
+                "Lower binlog_expire_logs_seconds, or find the replica or backup that needs the "
+                "old files; PURGE BINARY LOGS only after checking replicas have read them.",
+            )
+        )
+    if count > BINLOG_FILE_COUNT_LIMIT:
+        out.append(
+            make_finding(
+                "binlog_file_count",
+                "warning",
+                "storage",
+                "Very many binary log files",
+                f"{count} binlog files (limit {BINLOG_FILE_COUNT_LIMIT}).",
+                "Raise max_binlog_size or shorten retention; many files slow SHOW BINARY LOGS "
+                "and purge.",
+            )
+        )
+    replicas = (rep.get("connected_replicas") or {}).get("replicas")
+    retention = _retention_seconds(variables)
+    channels = ((rep.get("replica") or {}).get("channels")) or []
+    lags = [v for c in channels if isinstance(c, dict) and (v := _to_float(c.get("lag_seconds")))]
+    if replicas and retention and lags and retention < 2 * max(lags):
+        out.append(
+            make_finding(
+                "binlog_retention_vs_lag",
+                "warning",
+                "replication",
+                "Binary log retention is short compared with replica lag",
+                f"Retention is {retention:.0f}s while the observed lag is {max(lags):.0f}s and "
+                f"{len(replicas)} replica(s) are connected: a replica can lose its position "
+                "when the source purges.",
+                "Keep retention well above the worst lag (several times larger).",
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Account privileges (SHOW GRANTS) and instrumentation readiness
+
+
+def _skip_quoted(text: str, i: int) -> int:
+    """Index just after the quoted string that starts at text[i]."""
+    quote, n, j = text[i], len(text), i + 1
+    while j < n:
+        c = text[j]
+        if c == "\\" and quote != "`":
+            j += 2
+            continue
+        if c == quote:
+            if j + 1 < n and text[j + 1] == quote:
+                j += 2
+                continue
+            return j + 1
+        j += 1
+    return n
+
+
+def _find_top(text: str, needle: str, start: int = 0) -> int:
+    """Index of needle outside quotes and parentheses (case-insensitive), or -1."""
+    depth, i, n, up = 0, start, len(text), needle.upper()
+    while i < n:
+        c = text[i]
+        if c in "'\"`":
+            i = _skip_quoted(text, i)
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and text[i : i + len(up)].upper() == up:
+            return i
+        i += 1
+    return -1
+
+
+def _split_top(text: str, sep: str) -> list[str]:
+    parts, last, i = [], 0, 0
+    while True:
+        i = _find_top(text, sep, i)
+        if i < 0:
+            break
+        parts.append(text[last:i])
+        i += len(sep)
+        last = i
+    parts.append(text[last:])
+    return parts
+
+
+def _unquote(token: str) -> str:
+    t = token.strip()
+    if len(t) >= 2 and t[0] in "'\"`" and t[-1] == t[0]:
+        q, body = t[0], t[1:-1]
+        body = body.replace(q * 2, q)
+        if q != "`":
+            body = re.sub(r"\\(.)", r"\1", body)
+        return body
+    return t
+
+
+def _norm_priv(name: str) -> str:
+    return " ".join(name.upper().replace("_", " ").split())
+
+
+def _parse_object(raw: str) -> dict[str, Any]:
+    o = raw.strip()
+    kind = "table"
+    for word in ("TABLE", "FUNCTION", "PROCEDURE"):
+        if o.upper().startswith(word + " "):
+            o, kind = o[len(word) + 1 :].strip(), word.lower()
+            break
+    if _find_top(o, "@") >= 0:
+        return {"on": raw.strip(), "scope": "proxy", "schema": None, "table": None}
+    parts = _split_top(o, ".")
+    if len(parts) != 2:
+        return {"on": raw.strip(), "scope": "other", "schema": None, "table": None}
+    rs, rt = parts[0].strip(), parts[1].strip()
+    schema = None if rs == "*" else _unquote(rs).replace("\\_", "_").replace("\\%", "%")
+    table = None if rt == "*" else _unquote(rt)
+    if rs == "*" and rt == "*":
+        scope = "global"
+    elif table is None:
+        scope = "schema"
+    else:
+        scope = "routine" if kind in ("function", "procedure") else "table"
+    return {"on": raw.strip(), "scope": scope, "schema": schema, "table": table}
+
+
+_QUOTED_RE = re.compile(r"'(?:[^'\\]|\\.|'')*'|`(?:[^`]|``)*`|\"(?:[^\"\\]|\\.|\"\")*\"")
+
+
+def parse_grants(lines: Iterable[str]) -> dict[str, Any]:
+    """Parse SHOW GRANTS statements (MySQL 5.7/8, MariaDB incl. roles). Pure.
+
+    Returns {"grants": [{privileges, norm, on, scope, schema, table, grant_option}],
+    "roles": [...]}.
+    """
+    grants: list[dict[str, Any]] = []
+    roles: list[str] = []
+    for line in lines:
+        text = str(line).strip()
+        if text[:6].upper() != "GRANT ":
+            continue
+        body = text[5:]  # keeps the leading space so " ON " / " TO " match at the start
+        on_idx, to_idx = _find_top(body, " ON "), _find_top(body, " TO ")
+        if on_idx < 0 or 0 <= to_idx < on_idx:
+            if to_idx >= 0:  # GRANT role[, role] TO user: a role membership
+                for part in _split_top(body[:to_idx], ","):
+                    name = _unquote(_split_top(part.strip(), "@")[0])
+                    if name:
+                        roles.append(name)
+            continue
+        privs = [p.strip() for p in _split_top(body[:on_idx], ",") if p.strip()]
+        rest_all = body[on_idx + 4 :]
+        to2 = _find_top(rest_all, " TO ")
+        obj = rest_all[:to2] if to2 >= 0 else rest_all
+        tail = rest_all[to2:] if to2 >= 0 else ""
+        unquoted = _QUOTED_RE.sub("", tail)
+        names = [re.sub(r"\s*\(.*\)\s*$", "", p) for p in privs]
+        grants.append(
+            {
+                "privileges": [" ".join(n.upper().split()) for n in names],
+                "norm": [_norm_priv(n) for n in names],
+                "columns": any("(" in p for p in privs),
+                "grant_option": "WITH GRANT OPTION" in unquoted.upper(),
+                **_parse_object(obj),
+            }
+        )
+    return {"grants": grants, "roles": roles}
+
+
+_EXCESS_PRIVS = frozenset(
+    {
+        "ALL PRIVILEGES",
+        "ALL",
+        "SUPER",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "DROP",
+        "ALTER",
+        "CREATE",
+        "FILE",
+        "SHUTDOWN",
+        "GRANT OPTION",
+        "CREATE USER",
+        "CREATE ROUTINE",
+        "ALTER ROUTINE",
+        "CREATE VIEW",
+        "TRIGGER",
+        "EVENT",
+        "SET USER",
+        "PROXY",
+    }
+)
+
+# (label, privilege names that satisfy it, tools that degrade without it)
+RECOMMENDED_GRANTS: tuple[tuple[str, frozenset[str], tuple[str, ...]], ...] = (
+    (
+        "PROCESS",
+        frozenset({"PROCESS"}),
+        (
+            "processlist",
+            "connection_summary",
+            "long_transactions",
+            "innodb_status",
+            "innodb_metrics",
+        ),
+    ),
+    (
+        "REPLICATION CLIENT",
+        frozenset({"REPLICATION CLIENT", "BINLOG MONITOR"}),
+        ("replication_status", "health_check"),
+    ),
+)
+_PERF_SCHEMA_TOOLS = (
+    "top_queries",
+    "query_review",
+    "explain_digest",
+    "io_hotspots",
+    "memory_usage",
+    "lock_waits",
+    "unused_indexes",
+)
+_ALL = frozenset({"ALL PRIVILEGES", "ALL"})
+
+
+def _covers(g: dict[str, Any], names: frozenset[str]) -> bool:
+    return bool(set(g["norm"]) & (names | _ALL))
+
+
+def _has_select(grants: list[dict[str, Any]], schema: str, table: str | None = None) -> bool:
+    for g in grants:
+        if not _covers(g, frozenset({"SELECT"})):
+            continue
+        if g["scope"] == "global":
+            return True
+        same_schema = (g["schema"] or "").lower() == schema
+        if g["scope"] == "schema" and same_schema:
+            return True
+        if g["scope"] == "table" and same_schema and table and (g["table"] or "").lower() == table:
+            return True
+    return False
+
+
+def assess_grants(grants: list[dict[str, Any]], info: ServerInfo) -> dict[str, Any]:
+    """Excess (beyond monitoring) and missing recommended privileges. Pure."""
+    excess: list[dict[str, str]] = []
+    for g in grants:
+        flagged = [
+            p
+            for p, n in zip(g["privileges"], g["norm"], strict=True)
+            if n in _EXCESS_PRIVS or n.endswith(" ADMIN")
+        ]
+        if g["grant_option"]:
+            flagged.append("GRANT OPTION")
+        for p in flagged:
+            excess.append({"privilege": p, "on": g["on"], "scope": g["scope"]})
+    missing: list[dict[str, Any]] = []
+    for label, names, tools_ in RECOMMENDED_GRANTS:
+        if not any(g["scope"] == "global" and _covers(g, names) for g in grants):
+            missing.append({"grant": label, "degrades": list(tools_)})
+    if info.is_mariadb and info.at_least(10, 5, 1):
+        names = frozenset({"SLAVE MONITOR", "REPLICA MONITOR"})
+        if not any(g["scope"] == "global" and _covers(g, names) for g in grants):
+            missing.append({"grant": "SLAVE MONITOR", "degrades": ["replication_status"]})
+    if not _has_select(grants, "performance_schema"):
+        missing.append(
+            {"grant": "SELECT ON performance_schema.*", "degrades": list(_PERF_SCHEMA_TOOLS)}
+        )
+    if not _has_select(grants, "mysql", "user"):
+        missing.append({"grant": "SELECT ON mysql.user", "degrades": ["users", "health_check"]})
+    return {"excess": excess, "missing": missing}
+
+
+def grant_findings(assessment: dict[str, Any]) -> list[Finding]:
+    out: list[Finding] = []
+    excess = assessment.get("excess") or []
+    if excess:
+        shown = sorted({f"{e['privilege']} on {e['on']}" for e in excess})
+        out.append(
+            make_finding(
+                "access_excess_privileges",
+                "critical",
+                "security",
+                "Monitoring account has privileges beyond monitoring",
+                f"{len(shown)} grant(s) allow writes or administration: "
+                f"{'; '.join(shown[:8])}{'; ...' if len(shown) > 8 else ''}.",
+                "Connect with an account that only has SELECT, PROCESS and REPLICATION CLIENT "
+                "(see the README); a leaked MCP session should not be able to change data.",
+            )
+        )
+    missing = assessment.get("missing") or []
+    if missing:
+        parts = [f"{m['grant']} ({', '.join(m['degrades'][:4])})" for m in missing]
+        out.append(
+            make_finding(
+                "access_missing_grants",
+                "warning",
+                "security",
+                "Monitoring account lacks recommended grants",
+                "Missing: " + "; ".join(parts) + ". These tools will report partial data.",
+                "GRANT the missing privileges to the monitoring account.",
+            )
+        )
+    return out
+
+
+CONSUMER_NEEDS: dict[str, tuple[str, ...]] = {
+    "statements_digest": ("query_review", "top_queries", "explain_digest"),
+    "global_instrumentation": ("io_hotspots", "memory_usage", "lock_waits"),
+    "thread_instrumentation": ("memory_usage",),
+}
+INSTRUMENT_NEEDS: dict[str, tuple[str, ...]] = {
+    "wait/lock/metadata/sql/mdl": ("lock_waits",),
+    "wait/io/table/sql/handler": ("io_hotspots",),
+    "wait/io/file/innodb/innodb_data_file": ("io_hotspots",),
+    "statement/sql/select": ("query_review", "top_queries"),
+}
+
+
+def instrumentation_findings(instr: dict[str, Any]) -> list[Finding]:
+    out: list[Finding] = []
+    if instr.get("performance_schema") is False:
+        out.append(
+            make_finding(
+                "instrumentation_perf_schema_off",
+                "warning",
+                "observability",
+                "performance_schema is OFF",
+                "query_review, io_hotspots, memory_usage, lock_waits and top_queries have no data.",
+                "Set performance_schema = ON in the server config and restart.",
+            )
+        )
+        return out
+    parts: list[str] = []
+    for kind in ("consumers_disabled", "instruments_disabled"):
+        for item in instr.get(kind) or []:
+            parts.append(f"{item['name']} ({', '.join(item['needed_by'])})")
+    mem = instr.get("memory_instruments") or {}
+    if mem and not mem.get("enabled"):
+        parts.append("memory/% instruments (memory_usage)")
+    if parts:
+        out.append(
+            make_finding(
+                "instrumentation_disabled",
+                "info",
+                "observability",
+                "Some performance_schema instrumentation is disabled",
+                "Disabled: " + "; ".join(parts) + ".",
+                "UPDATE performance_schema.setup_consumers / setup_instruments SET ENABLED = "
+                "'YES' (or set the matching performance-schema-* options at startup).",
+            )
+        )
+    session = instr.get("session") or {}
+    if session.get("read_only_transaction") is False:
+        out.append(
+            make_finding(
+                "session_not_read_only",
+                "warning",
+                "security",
+                "Session is not in read-only transaction mode",
+                "SET SESSION TRANSACTION READ ONLY did not take effect on this connection.",
+                "Use an account with only monitoring privileges; the server does not rely on "
+                "this setting alone.",
+            )
+        )
+    return out
+
+
 def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
     """Build the ranked health report from gathered inputs. Pure.
 
     Every key is optional; a missing key means that check was not run. A value shaped
     ``{"available": False, "reason": ...}`` moves the check to ``skipped_checks``.
     Keys: server, info, variables, status, user_data_bytes, replication, innodb, long_transactions,
-    lock_waits, users, error_log, query_review, skipped_checks.
+    lock_waits, deadlock, users, cluster, access, error_log, query_review, skipped_checks.
     """
     skipped: list[dict[str, str]] = list(inputs.get("skipped_checks") or [])
     findings: list[Finding] = []
@@ -1096,8 +2469,23 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
     if inputs.get("status") is not None:
         findings += status_findings(inputs["status"], variables)
     if inputs.get("info") is not None and variables:
+        role = inputs.get("role")
+        if role is None and inputs.get("replication") is not None:
+            if _unavailable_reason(inputs["replication"]) is None:
+                role = role_from_replication(inputs["replication"], variables)
+                if role["replica"] is None:
+                    skipped.append(
+                        _skipped(
+                            "config_review.replication_role",
+                            "replica role could not be read; replication rules partly skipped",
+                        )
+                    )
         findings += review_config(
-            variables, inputs.get("status") or {}, inputs["info"], inputs.get("user_data_bytes")
+            variables,
+            inputs.get("status") or {},
+            inputs["info"],
+            inputs.get("user_data_bytes"),
+            role,
         )
     if inputs.get("replication") is not None:
         findings += _replication_findings(inputs["replication"], skipped)
@@ -1107,8 +2495,18 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         findings += _transaction_findings(inputs["long_transactions"], skipped)
     if inputs.get("lock_waits") is not None:
         findings += _lock_findings(inputs["lock_waits"], skipped)
+    if inputs.get("deadlock") is not None:
+        findings += _deadlock_findings(inputs["deadlock"], skipped)
     if inputs.get("users") is not None:
         findings += _account_findings(inputs["users"], skipped)
+    if inputs.get("cluster") is not None:
+        findings += cluster_findings(inputs["cluster"], skipped)
+    if inputs.get("access") is not None:
+        reason = _unavailable_reason(inputs["access"])
+        if reason:
+            skipped.append(_skipped("access", reason))
+        else:
+            findings += inputs["access"].get("findings") or []
     if inputs.get("error_log") is not None:
         findings += _error_log_findings(inputs["error_log"], skipped)
     if inputs.get("query_review") is not None:
@@ -1423,3 +2821,406 @@ def query_review_thresholds() -> dict[str, Any]:
         "errors": f">{ERROR_RATIO:.0%} of executions, exec_count >= {RATIO_MIN_EXEC}",
         "dominant_statement": f">{DOMINANT_SHARE:.0%} of total latency",
     }
+
+
+# ---------------------------------------------------------------------------
+# index_advice: candidate indexes from EXPLAIN FORMAT=JSON (pure)
+
+INDEX_ADVICE_MAX_COLUMNS = 5
+INDEX_ADVICE_CAVEAT = (
+    "Advisory only: verify with EXPLAIN after creating the index, and compare write cost and "
+    "size before keeping it. This server never creates indexes."
+)
+_COL = r"(?:\w+\.){0,2}\w+"
+_COL_RE = re.compile(rf"^{_COL}$")
+_EQ_LHS = re.compile(rf"^({_COL})\s*(?:<=>|=)\s*(.+)$", re.S)
+_EQ_RHS = re.compile(rf"^(.+?)\s*(?:<=>|=)\s*({_COL})$", re.S)
+_RANGE_LHS = re.compile(rf"^({_COL})\s*(?:>=|<=|>|<)\s*(.+)$", re.S)
+_RANGE_RHS = re.compile(rf"^(.+?)\s*(?:>=|<=|>|<)\s*({_COL})$", re.S)
+_BETWEEN = re.compile(rf"^({_COL})\s+between\s+", re.I)
+_IN_LIST = re.compile(rf"^({_COL})\s+in\s*\(", re.I)
+_IS_NULL = re.compile(rf"^({_COL})\s+is\s+null$", re.I)
+_LIKE_PREFIX = re.compile(rf"^({_COL})\s+like\s+'[^'%_]", re.I)
+_ALIAS_STOP = frozenset(
+    "where join inner left right cross natural straight_join on using order group limit having "
+    "union for lock set window partition force use ignore outer full".split()
+)
+_TABLE_REF = re.compile(r"\b(?:from|join)\s+((?:\w+\.)?\w+)(?:\s+(?:as\s+)?(\w+))?", re.I)
+
+
+def normalize_sql_text(text: str) -> str:
+    """Digest text with backticks removed and ' . ' joined, for the light parsers below."""
+    return re.sub(r"\s*\.\s*", ".", text.replace("`", ""))
+
+
+def _strip_parens(expr: str) -> str:
+    expr = expr.strip()
+    while expr.startswith("(") and expr.endswith(")"):
+        depth, i, n = 0, 0, len(expr)
+        while i < n:
+            ch = expr[i]
+            if ch in "'\"":
+                j = i + 1
+                while j < n and expr[j] != ch:
+                    j += 2 if expr[j] == "\\" else 1
+                i = j + 1
+                continue
+            depth += ch == "("
+            depth -= ch == ")"
+            if depth == 0 and i < n - 1:
+                return expr
+            i += 1
+        expr = expr[1:-1].strip()
+    return expr
+
+
+def _split_top_level(expr: str, word: str) -> list[str]:
+    """Split on a top-level keyword (and/or) outside parentheses and quotes; BETWEEN safe."""
+    protected = re.sub(r"(\bbetween\s+\S+(?:\([^)]*\))?)\s+and\s+", "\\1 \x01 ", expr, flags=re.I)
+    parts: list[str] = []
+    depth, start, i, n = 0, 0, 0, len(protected)
+    kw = re.compile(rf"\s+{word}\s+", re.I)
+    while i < n:
+        ch = protected[i]
+        if ch in "'\"":
+            j = i + 1
+            while j < n and protected[j] != ch:
+                j += 2 if protected[j] == "\\" else 1
+            i = j + 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and ch.isspace():
+            m = kw.match(protected, i)
+            if m:
+                parts.append(protected[start:i])
+                start = i = m.end()
+                continue
+        i += 1
+    parts.append(protected[start:])
+    return [p.replace("\x01", "and").strip() for p in parts]
+
+
+def split_conjuncts(condition: str | None) -> list[str]:
+    """Top-level AND terms of a condition; OR terms and anything unparsable are left whole."""
+    if not condition:
+        return []
+    out: list[str] = []
+    for part in _split_top_level(_strip_parens(normalize_sql_text(condition)), "and"):
+        inner = _strip_parens(part)
+        pieces = _split_top_level(inner, "and")
+        if len(pieces) > 1:
+            out += split_conjuncts(inner)
+        else:
+            out.append(inner)
+    return [c for c in out if c]
+
+
+def _owned_column(operand: str, table: str, sole_table: bool) -> str | None:
+    """Column name when ``operand`` is a plain column of ``table`` (by alias), else None."""
+    operand = _strip_parens(operand)
+    if not _COL_RE.match(operand) or re.match(r"^(?:\d|(?:null|true|false)$)", operand, re.I):
+        return None
+    parts = operand.split(".")
+    if len(parts) == 1:
+        return parts[0] if sole_table else None
+    return parts[-1] if parts[-2].lower() == table.lower() else None
+
+
+def condition_columns(
+    conditions: Iterable[str | None], table: str, sole_table: bool = False
+) -> dict[str, list[str]]:
+    """Columns of ``table`` used in equality and range predicates (pure).
+
+    ``eq`` holds ``col = const``, ``IN (...)``, ``IS NULL`` and joins to another table's
+    column; ``range`` holds ``< <= > >= BETWEEN`` and ``LIKE 'prefix%'``. OR terms, functions
+    over the column, ``<>`` and ``IS NOT NULL`` are ignored because an index cannot serve them.
+    Column names are lower-cased, in order of first appearance.
+    """
+    eq: list[str] = []
+    rng: list[str] = []
+
+    def add(bucket: list[str], col: str | None) -> None:
+        if col and col.lower() not in bucket:
+            bucket.append(col.lower())
+
+    for cond in conditions:
+        for term in split_conjuncts(cond):
+            if len(_split_top_level(term, "or")) > 1 or re.search(r"<>|!=", term):
+                continue
+            if _IS_NULL.match(term):
+                add(eq, _owned_column(term.split()[0], table, sole_table))
+            elif m := _IN_LIST.match(term):
+                add(eq, _owned_column(m.group(1), table, sole_table))
+            elif m := _BETWEEN.match(term):
+                add(rng, _owned_column(m.group(1), table, sole_table))
+            elif m := _LIKE_PREFIX.match(term):
+                add(rng, _owned_column(m.group(1), table, sole_table))
+            elif m := _EQ_LHS.match(term):
+                left = _owned_column(m.group(1), table, sole_table)
+                right = _owned_column(m.group(2), table, sole_table)
+                if left and not right:
+                    add(eq, left)
+                elif not left and (m2 := _EQ_RHS.match(term)):
+                    add(eq, _owned_column(m2.group(2), table, sole_table))
+            elif m := _RANGE_LHS.match(term):
+                left = _owned_column(m.group(1), table, sole_table)
+                if left and not _owned_column(m.group(2), table, sole_table):
+                    add(rng, left)
+            elif m := _RANGE_RHS.match(term):
+                add(rng, _owned_column(m.group(2), table, sole_table))
+    return {"eq": eq, "range": rng}
+
+
+def parse_order_by(sql: str | None) -> list[tuple[str | None, str]]:
+    """Plain columns of the outermost ORDER BY as (qualifier, column); [] if any term is not one."""
+    if not sql:
+        return []
+    text = normalize_sql_text(sql)
+    depth, found = 0, -1
+    for m in re.finditer(r"[()]|\border\s+by\b", text, re.I):
+        if m.group(0) == "(":
+            depth += 1
+        elif m.group(0) == ")":
+            depth -= 1
+        elif depth == 0:
+            found = m.end()
+    if found < 0:
+        return []
+    tail = re.split(
+        r"\b(?:limit|for|lock|into|procedure)\b|[)]", text[found:], maxsplit=1, flags=re.I
+    )[0]
+    out: list[tuple[str | None, str]] = []
+    for term in tail.split(","):
+        word = re.sub(r"\s+(?:asc|desc)\s*$", "", term.strip(), flags=re.I)
+        if not _COL_RE.match(word):
+            return []
+        parts = word.split(".")
+        out.append((parts[-2] if len(parts) > 1 else None, parts[-1].lower()))
+    return out
+
+
+def resolve_tables(
+    sql: str | None, default_schema: str | None
+) -> dict[str, tuple[str | None, str]]:
+    """alias-or-name (lower case) -> (schema, real table) from FROM / JOIN references."""
+    out: dict[str, tuple[str | None, str]] = {}
+    for m in _TABLE_REF.finditer(normalize_sql_text(sql or "")):
+        ref, alias = m.group(1), m.group(2)
+        schema, _, name = ref.rpartition(".")
+        entry = (schema or default_schema, name)
+        out.setdefault(name.lower(), entry)
+        if alias and alias.lower() not in _ALIAS_STOP:
+            out[alias.lower()] = entry
+    return out
+
+
+def plan_table_nodes(plan: Any) -> list[dict[str, Any]]:
+    """Table nodes of an EXPLAIN FORMAT=JSON tree (MySQL and MariaDB) with their conditions.
+
+    Each result has ``node`` (the table dict), ``conditions`` (its attached_condition plus any
+    on an enclosing join-buffer node, as MariaDB's ``block-nl-join`` carries the join
+    condition) and ``refs`` (columns of other tables it is looked up by).
+    """
+    found: list[dict[str, Any]] = []
+
+    def walk(node: Any, inherited: tuple[str, ...]) -> None:
+        if isinstance(node, dict):
+            if "table_name" in node and "access_type" in node:
+                own = node.get("attached_condition")
+                found.append(
+                    {
+                        "node": node,
+                        "conditions": [*inherited, *([own] if isinstance(own, str) else [])],
+                    }
+                )
+            carry = inherited
+            cond = node.get("attached_condition")
+            if isinstance(cond, str) and "table_name" not in node:
+                carry = (*inherited, cond)
+            for value in node.values():
+                walk(value, carry)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value, inherited)
+
+    walk(plan, ())
+    return found
+
+
+def _ref_columns(nodes: Sequence[dict[str, Any]], table: str) -> list[str]:
+    """Columns of ``table`` that other tables are joined to (the ``ref`` of their access)."""
+    cols: list[str] = []
+    for entry in nodes:
+        node = entry["node"]
+        if str(node.get("table_name", "")).lower() == table.lower():
+            continue
+        for ref in node.get("ref") or []:
+            parts = str(ref).split(".")
+            if len(parts) >= 2 and parts[-2].lower() == table.lower():
+                col = parts[-1].lower()
+                if col not in cols:
+                    cols.append(col)
+    return cols
+
+
+def _index_covering(
+    columns: list[str], indexes: dict[str, dict[str, Any]]
+) -> tuple[str | None, str | None]:
+    """(index that starts with all columns, index that only starts with the first column)."""
+    full: str | None = None
+    partial: str | None = None
+    for name in sorted(indexes):
+        idx = indexes[name]
+        if idx["type"] in ("FULLTEXT", "SPATIAL"):
+            continue
+        have = [c[0].lower() for c in idx["cols"]]
+        if have[: len(columns)] == columns:
+            full = full or name
+        elif have[:1] == columns[:1]:
+            partial = partial or name
+    return full, partial
+
+
+def suggest_for_table(
+    entry: dict[str, Any],
+    all_nodes: Sequence[dict[str, Any]],
+    order_by: list[tuple[str | None, str]],
+    sole_table: bool,
+) -> dict[str, Any] | None:
+    """Column order for one scanned table: equality, then range, then ORDER BY. None if empty."""
+    table = str(entry["node"]["table_name"])
+    cols = condition_columns(entry["conditions"], table, sole_table)
+    eq = list(cols["eq"])
+    for col in _ref_columns(all_nodes, table):
+        if col not in eq:
+            eq.append(col)
+    rng = [c for c in cols["range"] if c not in eq]
+    suggested = list(eq)
+    if rng:
+        suggested.append(rng[0])
+    ordering: list[str] = []
+    if order_by and all(
+        (q is None and sole_table) or (q is not None and q.lower() == table.lower())
+        for q, _ in order_by
+    ):
+        ordering = [c for _, c in order_by]
+        suggested += [c for c in ordering if c not in suggested]
+    if not suggested:
+        return None
+    parts = []
+    if eq:
+        parts.append(f"equality/join on {', '.join(eq)}")
+    if rng:
+        parts.append(f"range on {rng[0]}")
+    if ordering:
+        parts.append(f"ORDER BY {', '.join(ordering)}")
+    notes = []
+    if len(rng) > 1:
+        notes.append(
+            f"other range columns ({', '.join(rng[1:])}) cannot extend the key after a range column"
+        )
+    if rng and ordering:
+        notes.append("a sort after a range column usually still needs a filesort")
+    return {
+        "columns": suggested[:INDEX_ADVICE_MAX_COLUMNS],
+        "reason": "; ".join(parts),
+        "notes": notes,
+    }
+
+
+def index_advice_for_plan(
+    digest: str,
+    schema: str | None,
+    query_text: str | None,
+    plan: Any,
+    indexes_of: Callable[[str, str], dict[str, dict[str, Any]]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Advice for every scanned table of one plan (pure; ``indexes_of`` reads STATISTICS).
+
+    Returns ``advice`` (new index suggested), ``already_indexed`` (an existing index starts with
+    the suggested columns) and ``skipped`` (nothing indexable, or table not resolvable).
+    """
+    nodes = [e for e in plan_table_nodes(plan) if not str(e["node"]["table_name"]).startswith("<")]
+    sole = len(nodes) == 1
+    aliases = resolve_tables(query_text, schema)
+    order_by = parse_order_by(query_text)
+    out: dict[str, list[dict[str, Any]]] = {"advice": [], "already_indexed": [], "skipped": []}
+    scanned = False
+    for entry in nodes:
+        node = entry["node"]
+        access = str(node.get("access_type", ""))
+        if access.upper() not in ("ALL", "INDEX") and node.get("possible_keys"):
+            continue
+        if access.lower() in ("system", "const"):
+            continue
+        scanned = True
+        alias = str(node["table_name"])
+        rows = node.get("rows_examined_per_scan", node.get("rows"))
+        base = {
+            "digest": digest,
+            "table": alias,
+            "access_type": access,
+            "rows_estimate": int(rows) if isinstance(rows, (int, float)) else None,
+        }
+        t_schema, real = aliases.get(alias.lower(), (schema, alias))
+        if not t_schema:
+            out["skipped"].append(
+                {
+                    **base,
+                    "reason": "default schema of the digest is unknown, cannot look up indexes",
+                }
+            )
+            continue
+        base.update({"schema": t_schema, "table": real, "plan_alias": alias})
+        suggestion = suggest_for_table(entry, nodes, order_by, sole)
+        if suggestion is None:
+            out["skipped"].append(
+                {
+                    **base,
+                    "reason": "no equality, range or ORDER BY column of this table that an "
+                    "index could serve (functions, OR terms or SELECT-only access)",
+                }
+            )
+            continue
+        cols = suggestion["columns"]
+        full, partial = _index_covering(cols, indexes_of(t_schema, real))
+        base["suggested_columns"] = cols
+        if full:
+            out["already_indexed"].append(
+                {
+                    **base,
+                    "existing_index": full,
+                    "rationale": f"Index {full} already starts with ({', '.join(cols)}); no new "
+                    "index suggested. The optimizer still scanned: check selectivity, stale "
+                    "statistics (ANALYZE TABLE) and data type or collation mismatches.",
+                }
+            )
+            continue
+        rationale = suggestion["reason"] + ". " + " ".join(n + "." for n in suggestion["notes"])
+        if partial:
+            rationale += f" Index {partial} starts with {cols[0]} but is not selective enough."
+        ident = ", ".join(f"`{c}`" for c in cols)
+        name = "idx_" + "_".join(cols)[:50]
+        out["advice"].append(
+            {
+                **base,
+                "rationale": rationale.strip(),
+                "advisory_ddl": (
+                    f"-- advisory, not executed: CREATE INDEX `{name}` ON "
+                    f"`{t_schema}`.`{real}` ({ident})"
+                ),
+                "caveat": INDEX_ADVICE_CAVEAT,
+            }
+        )
+    if not scanned:
+        out["skipped"].append(
+            {
+                "digest": digest,
+                "reason": "plan has no full table or index scan (access ALL/index or no "
+                "possible_keys)",
+            }
+        )
+    return out

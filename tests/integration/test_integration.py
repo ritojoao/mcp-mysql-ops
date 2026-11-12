@@ -249,6 +249,8 @@ async def test_all_tools_through_mcp(monitor_settings):
                 args = {"schema": "opsdb"} if "schema" in props else {}
                 if "digest" in props:
                     args = {"digest": "0" * 64}
+                if "interval_seconds" in props:
+                    args = {"interval_seconds": 1}
                 res = await client.call_tool(t.name, args, raise_on_error=False)
                 assert not res.is_error, (t.name, res.content)
                 assert res.structured_content is not None or res.content
@@ -400,3 +402,45 @@ def test_query_review_finds_full_scan_and_explain_accepts_digest(monitor_setting
         assert hits, res["findings"]
         explained = tools.explain_digest(s, hits[0]["digest"])
     assert explained["available"], explained
+
+
+def test_status_sample_one_second(monitor_settings):
+    with open_session(monitor_settings) as s:
+        out = tools.status_sample(s, interval_seconds=1)
+    assert out["interval_seconds"] == 1
+    assert 0.9 <= out["elapsed_seconds"] < 5
+    assert out["rates_per_second"]["Questions"] is not None
+    assert all(v is None or v >= 0 for v in out["rates_per_second"].values())
+    assert out["counter_resets"] == []
+    assert out["gauges"]["Threads_connected"] >= 1
+
+
+def test_cluster_status_not_clustered(monitor_settings):
+    with open_session(monitor_settings) as s:
+        out = tools.cluster_status(s)
+    assert out["type"] == "none", out
+
+
+def test_access_check_monitor_has_no_excess(monitor_settings):
+    with open_session(monitor_settings) as s:
+        out = tools.access_check(s)
+    assert out["excess_privileges"] == [], out["excess_privileges"]
+    assert "access_excess_privileges" not in {f["id"] for f in out["findings"]}
+    assert out["session"]["read_only_transaction"] is True
+    assert "errors" not in out, out.get("errors")
+
+
+def test_access_check_root_is_flagged_high_severity(root_settings):
+    with open_session(root_settings) as s:
+        out = tools.access_check(s)
+    found = {f["id"]: f for f in out["findings"]}
+    assert found["access_excess_privileges"]["severity"] == "critical"
+
+
+def test_replication_status_binlog_files(monitor_settings):
+    with open_session(monitor_settings) as s:
+        out = tools.replication_status(s)
+    bf = out["binlog_files"]
+    assert bf["available"] is True, bf
+    assert bf["count"] >= 1 and bf["total_bytes"] > 0
+    assert bf["current"]["name"]

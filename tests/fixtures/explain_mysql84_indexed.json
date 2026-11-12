@@ -1,0 +1,41 @@
+{
+  "sql": "SELECT * FROM opsdb.ia_i WHERE a = 5",
+  "plan": {
+    "query_block": {
+      "select_id": 1,
+      "cost_info": {
+        "query_cost": "4.06"
+      },
+      "table": {
+        "table_name": "ia_i",
+        "access_type": "ref",
+        "possible_keys": [
+          "k_ab"
+        ],
+        "key": "k_ab",
+        "used_key_parts": [
+          "a"
+        ],
+        "key_length": "5",
+        "ref": [
+          "const"
+        ],
+        "rows_examined_per_scan": 38,
+        "rows_produced_per_join": 38,
+        "filtered": "100.00",
+        "using_index": true,
+        "cost_info": {
+          "read_cost": "0.27",
+          "eval_cost": "3.80",
+          "prefix_cost": "4.07",
+          "data_read_per_join": "608"
+        },
+        "used_columns": [
+          "id",
+          "a",
+          "b"
+        ]
+      }
+    }
+  }
+}

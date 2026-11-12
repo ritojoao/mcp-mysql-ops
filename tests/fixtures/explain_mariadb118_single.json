@@ -1,0 +1,22 @@
+{
+  "sql": "SELECT * FROM opsdb.ia_t WHERE a = 5",
+  "plan": {
+    "query_block": {
+      "select_id": 1,
+      "cost": 0.2596288,
+      "nested_loop": [
+        {
+          "table": {
+            "table_name": "ia_t",
+            "access_type": "ALL",
+            "loops": 1,
+            "rows": 1500,
+            "cost": 0.2596288,
+            "filtered": 100,
+            "attached_condition": "opsdb.ia_t.a = 5"
+          }
+        }
+      ]
+    }
+  }
+}

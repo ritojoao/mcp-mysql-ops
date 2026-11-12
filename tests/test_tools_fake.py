@@ -51,6 +51,7 @@ def test_replication_status_marks_connected_replicas_unavailable_on_1227():
         MYSQL84,
         [
             ("SHOW REPLICA STATUS", [REPLICA_ROW]),
+            ("SHOW BINARY LOGS", []),
             ("SHOW BINARY LOG STATUS", [{"File": "bin.000001", "Position": 4}]),
             ("SHOW REPLICAS", DENIED),
             *APPLIER_EMPTY,
@@ -69,6 +70,7 @@ def test_replication_status_uses_slave_syntax_on_old_server():
         MYSQL57,
         [
             ("SHOW SLAVE STATUS", []),
+            ("SHOW BINARY LOGS", []),
             ("SHOW MASTER STATUS", []),
             ("SHOW SLAVE HOSTS", []),
             ("SHOW GLOBAL VARIABLES", []),
@@ -84,6 +86,7 @@ def test_replication_status_unexpected_error_goes_to_errors():
         MYSQL84,
         [
             ("SHOW REPLICA STATUS", pymysql.err.OperationalError(2013, "lost connection")),
+            ("SHOW BINARY LOGS", []),
             ("SHOW BINARY LOG STATUS", []),
             ("SHOW REPLICAS", []),
             ("SHOW GLOBAL VARIABLES", []),
@@ -283,6 +286,7 @@ def test_mariadb_replication_status_lists_every_named_connection():
                 "SHOW ALL REPLICAS STATUS",
                 [mariadb_conn_row("", 0), mariadb_conn_row("shard2", 900)],
             ),
+            ("SHOW BINARY LOGS", []),
             ("SHOW BINLOG STATUS", []),
             ("SHOW REPLICA HOSTS", []),
             ("SHOW GLOBAL VARIABLES", []),
@@ -306,6 +310,7 @@ def test_mariadb_all_replicas_status_falls_back_to_slaves_syntax():
         [
             ("SHOW ALL REPLICAS STATUS", SYNTAX),
             ("SHOW ALL SLAVES STATUS", [mariadb_conn_row("", 0)]),
+            ("SHOW BINARY LOGS", []),
             ("SHOW BINLOG STATUS", []),
             ("SHOW REPLICA HOSTS", []),
             ("SHOW GLOBAL VARIABLES", []),
@@ -332,6 +337,7 @@ def applier_session(workers, queued=""):
         MYSQL84,
         [
             ("SHOW REPLICA STATUS", [REPLICA_ROW]),
+            ("SHOW BINARY LOGS", []),
             ("SHOW BINARY LOG STATUS", []),
             ("SHOW REPLICAS", []),
             (
@@ -411,6 +417,7 @@ def test_applier_access_denied_is_recorded_as_unavailable_and_skipped():
         MYSQL84,
         [
             ("SHOW REPLICA STATUS", [REPLICA_ROW]),
+            ("SHOW BINARY LOGS", []),
             ("SHOW BINARY LOG STATUS", []),
             ("SHOW REPLICAS", []),
             (

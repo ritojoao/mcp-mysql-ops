@@ -12,26 +12,33 @@ Supported servers: MySQL 5.7, 8.0, 8.4 and MariaDB 10.6+ (tested in CI against
 | Tool | What it returns |
 | --- | --- |
 | `health_check` | **Start here.** One ranked report (`overall` ok/warning/critical): status counters, configuration, replication health, long transactions and history list length, row and metadata lock waits, risky accounts, InnoDB checkpoint age and dirty pages. Checks the account cannot run are listed in `skipped_checks` instead of failing the report |
-| `config_review` | Rule-based findings over global variables (durability, binlog retention, slow log, `performance_schema`, TLS, `sql_mode`, buffer pool and redo size...), aware of MySQL vs MariaDB and the version. Returns `findings`, `counts_by_severity`, `checked_rules` |
+| `config_review` | Rule-based findings over global variables (durability, binlog retention, slow log, `performance_schema`, TLS, `sql_mode`, buffer pool and redo size...), aware of MySQL vs MariaDB and the version. Also role-aware replication/HA rules (replica = `SHOW REPLICA STATUS` returns rows, MariaDB `SHOW ALL REPLICAS STATUS`; source = `log_bin` ON and `SHOW REPLICAS` not empty): replica with `read_only`/`super_read_only` OFF (warning), `relay_log_recovery` OFF (warning), `binlog_format` not ROW on a replica or source (warning), MySQL `gtid_mode` not ON while replicating (info), `log_replica_updates`/`log_slave_updates` OFF on a replica (info), MySQL `replica_parallel_workers` > 1 with `replica_preserve_commit_order` OFF (warning), `binlog_row_image=FULL` on a source above 100 writes/s (info). Nothing fires on a standalone server; an unreadable role is listed in `skipped_checks`. Returns `role`, `findings`, `counts_by_severity`, `checked_rules`, `skipped_checks` |
 | `server_info` | Flavor, version, uptime, data size, feature detection |
 | `server_status` | Key counters with derived ratios (buffer pool hit rate, connection usage) and findings; optional `pattern` filter |
 | `processlist` | Sessions with state, time and truncated query; optional `user`, `db`, `command` equality filters, minimum time |
 | `connection_summary` | Connections grouped by user/host/db/state, plus thread counters |
 | `long_transactions` | Open InnoDB transactions older than `min_seconds` |
-| `lock_waits` | Row lock waits (blocking / waiting pid and query) and metadata lock waits |
+| `lock_waits` | Row lock waits (blocking / waiting pid and query), metadata lock waits and a `blocking_tree`: root blockers (blocking pids that are not themselves waiting) with `user@host`, command, `idle_seconds`, `trx_age_seconds`, direct and transitive `waiter_count`, longest wait and tables; a root with no statement whose processlist command is `Sleep` is `idle_in_trx`. Wait cycles are reported defensively. `health_check` raises a critical `idle_transaction_blocking` finding naming the pid and waiter count, and a warning when one root blocks 5 or more sessions; the suggested action is text only (nothing is killed) |
+| `session_detail` | One-thread drill-down for a `pid` (integer > 0, bind parameter only): processlist row, `performance_schema` thread, current statement and last 10 statements (rows examined, `no_index_used`, tmp tables, timer), current wait, open InnoDB transaction (age, rows locked/modified, isolation), locks held per table/index/mode (`data_locks` on MySQL 8+; `INNODB_LOCKS` on 5.7/MariaDB lists only locks involved in a wait), metadata locks granted and pending, top 5 memory events and client program from `session_connect_attrs`. Each section is `{"available": false, "reason": ...}` when its table is missing, its consumer is disabled or `performance_schema` is OFF; an unknown pid returns `{"found": false}`. Never runs `KILL` |
+| `table_detail` | One table in depth for `schema` and `table` (bind parameters, checked against `information_schema.TABLES`; unknown table returns `{"found": false}`): engine, row format, collation, row estimate, data/index/free bytes, fragmentation %, create/update time; columns with AUTO_INCREMENT usage; indexes with cardinality, selectivity, size (`mysql.innodb_index_stats`) and reads/writes since start (`unused_candidate` follows `unused_indexes`: non-unique, never read, never PRIMARY); foreign keys outgoing and incoming; trigger count; partitions summary with findings; InnoDB statistics age; table I/O and lock wait summaries; the top 5 digests whose text mentions the backtick-quoted table name (matched in Python over the 5000 slowest); table-scoped `schema_review` findings. Unreadable sections come back as `{"available": false, "reason": ...}` |
 | `top_queries` | Statement digests from `performance_schema`, ordered by total/avg latency, exec count, rows examined... |
 | `query_review` | Ranked workload findings per statement digest (no index, rows examined per row sent, disk temp tables, sort merges, error rate, dominant statement); each finding carries a digest for `explain_digest`. Needs `performance_schema` |
 | `error_log` | Recent entries from `performance_schema.error_log` (MySQL 8.0.22+) with counts by priority and top error codes; unavailable on MariaDB and 5.7 |
+| `status_sample` | Two `SHOW GLOBAL STATUS` snapshots `interval_seconds` apart (1-30, default 10; the call blocks that long): per-second rates for the main counters, the interval buffer pool miss ratio and the `Threads_running` / `Threads_connected` gauges. Counter resets are reported in `counter_resets`, never as negative rates |
+| `cluster_status` | Group Replication / InnoDB Cluster members, roles, queues, or Galera state (`wsrep_*`). Returns `type` `group_replication`, `galera` or `none`; a non-clustered server is a normal result. Findings feed `health_check` under the `cluster` area |
+| `access_check` | Parsed `SHOW GRANTS` for the connected account: privileges beyond monitoring (critical), recommended grants it lacks and the tools they degrade, `performance_schema` readiness and the session safety state. Role privileges are listed, not expanded. Findings feed `health_check` |
 | `memory_usage` | Allocated memory from `performance_schema` (total, top events, by thread, by user) plus an upper-bound estimate from global variables |
-| `replication_status` | Replica channels (`SHOW REPLICA STATUS`, falls back to `SHOW SLAVE STATUS`; MariaDB uses `SHOW ALL REPLICAS STATUS` so every multi-source `Connection_name` channel is listed), binlog position, connected replicas. On MySQL 8.0+ an `appliers` block adds per-channel coordinator and per-worker state, errors, lag and queue from `performance_schema`. The advisor raises a critical finding for a worker error and a lag warning per channel |
+| `replication_status` | Replica channels (`SHOW REPLICA STATUS`, falls back to `SHOW SLAVE STATUS`; MariaDB uses `SHOW ALL REPLICAS STATUS` so every multi-source `Connection_name` channel is listed), binlog position, connected replicas, and a `binlog_files` section (`SHOW BINARY LOGS`: file count, total bytes, largest, oldest and current file; `log_bin` false when binary logging is off). The advisor warns on large binlog disk use, many files and retention that is short compared with replica lag. On MySQL 8.0+ an `appliers` block adds per-channel coordinator and per-worker state, errors, lag and queue from `performance_schema`. The advisor raises a critical finding for a worker error and a lag warning per channel |
 | `innodb_status` | `SHOW ENGINE INNODB STATUS` split into sections, history list length, deadlock section |
 | `innodb_metrics` | Buffer pool hit ratio and dirty pages, redo log capacity and checkpoint age (parsed from `SHOW ENGINE INNODB STATUS`), purge and history list length, row lock counters, pending I/O, and the enabled `INNODB_METRICS` counters. Without `PROCESS` the redo section is `_unavailable` and `health_check` lists it in `skipped_checks` |
 | `io_hotspots` | `performance_schema` I/O: table I/O by schema/table, file I/O by event and by file, top non-idle waits. Latencies in ms; optional `schema`, `limit` (1-200). Returns `_unavailable` when `performance_schema` is OFF |
 | `table_sizes` | Largest tables (data, index, free bytes, rows); optional `fresh_stats` |
 | `index_sizes` | Index sizes from `mysql.innodb_index_stats` |
 | `unused_indexes` | Non-unique indexes never read since server start (`performance_schema` index I/O); UNIQUE indexes are never listed |
-| `schema_review` | From `information_schema`: tables without a primary key, non-InnoDB tables, duplicate/redundant indexes, non-utf8mb4 tables, AUTO_INCREMENT columns over 75% of their type; optional `schema`, `limit` |
+| `schema_review` | From `information_schema`: tables without a primary key, non-InnoDB tables, duplicate/redundant indexes, non-utf8mb4 tables, AUTO_INCREMENT columns over 75% of their type, tablespace fragmentation, stale InnoDB statistics and a `partitions` section (RANGE / RANGE COLUMNS whose last bound is not `MAXVALUE` is a warning, error 1526; LIST without a catch-all, info; more than 1024 partitions, warning; one partition over 80% of the rows, info; HASH/KEY only checked for count; fixes appear as comments, never executed) (thresholds below); optional `schema`, `limit` |
 | `explain_digest` | `EXPLAIN FORMAT=JSON` of the sample captured for a digest from `top_queries`, with access types, full scans, filesort/temporary flags |
+| `index_advice` | Candidate indexes for full-scan digests (top N, default 10, max 25), built from the `EXPLAIN FORMAT=JSON` of captured samples through the same safety gate as `explain_digest` (captured, complete, single SELECT; never caller SQL, never `EXPLAIN ANALYZE`). Columns are ordered equality, then range, then `ORDER BY`; tables that already have an index starting with those columns are listed as `already_indexed`. Advisory only: output carries an illustrative `CREATE INDEX` comment, a rationale and a "verify with EXPLAIN after creating" caveat; nothing is executed. Rejected samples are listed under `skipped` with the reason. Needs `performance_schema` |
+| `deadlock_analysis` | Parses the `LATEST DETECTED DEADLOCK` section of `SHOW ENGINE INNODB STATUS` (MySQL 5.7/8.x and MariaDB): timestamp, both transactions (trx id, thread, `user@host`, statement cut to 1 KB, tables), the locks each holds and waits for (table, index, mode, gap/next-key/insert-intention, record) and the victim. Also returns the deadlock counter and `innodb_print_all_deadlocks`. Unrecognised text gives `parse_error` plus the raw text. `health_check` warns when the latest deadlock is under 1 hour old by server `NOW()` and names the tables and index. Needs `PROCESS` |
 | `variables` | Important global variables, or those matching `pattern` |
 | `users` | Accounts with auth plugin, lock/expiry state and risk flags. Password hashes are never returned |
 
@@ -55,6 +62,41 @@ Every tool is annotated `readOnlyHint`. Version differences are handled in `comp
 - Still, use a dedicated low-privilege account (below). Read-only mode does not stop a privileged account
   from, say, `KILL`; the server never issues such statements, the grants make sure nothing else can either.
 
+#### `schema_review` storage thresholds
+
+These are named constants in `advisor.py` and are echoed in the tool output.
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `FRAGMENTATION_MIN_FREE_BYTES` | 1 GiB | A table is reported only when `DATA_FREE` is at least this |
+| `FRAGMENTATION_MIN_FREE_PCT` | 25 | and `DATA_FREE / (DATA_LENGTH + INDEX_LENGTH + DATA_FREE)` is at least this percentage |
+| `STALE_STATS_AGE_DAYS` | 30 | `mysql.innodb_table_stats.last_update` must be older than this |
+| `STALE_STATS_ROWS_DIFF_PCT` | 50 | and `n_rows` must differ from `TABLE_ROWS` by at least this percentage |
+| `PARTITION_COUNT_WARNING` | 1024 | Partitions per table above this are a warning (hard limit 8192) |
+| `PARTITION_SKEW_PCT` | 80 | One partition holding more than this share of the rows is reported (info) ... |
+| `PARTITION_SKEW_MIN_PARTITIONS` / `PARTITION_SKEW_MIN_ROWS` | 4 / 1,000,000 | ... only for tables with at least this many partitions and rows |
+
+Fragmentation is assessed only for file-per-table tablespaces (`INNODB_TABLESPACES` with
+`SPACE_TYPE = 'Single'` on MySQL 8, `INNODB_SYS_TABLESPACES` on MariaDB and 5.7); `DATA_FREE` of a shared
+tablespace belongs to the whole space. If that catalog cannot be read the report falls back to the
+`innodb_file_per_table` variable and says so in `note`. Each item has `reclaimable_bytes`; `OPTIMIZE TABLE` or
+`ALTER TABLE ... FORCE` is the operator's choice and is never run by this server. Stale statistics also lists
+tables absent from `mysql.innodb_table_stats` while `innodb_stats_persistent` is ON. If the account cannot
+read that table the section is `{"available": false, ...}` with a pointer to `access_check`.
+
+## Prompts
+
+Four MCP prompts give a client a ready investigation workflow. They contain no SQL and only name the tools
+above. Each one states that the server is read-only and that fixes (`KILL`, DDL, `SET GLOBAL`) are for the
+human operator.
+
+| Prompt | Arguments | Walks through |
+|---|---|---|
+| `triage_overview` | none | `health_check`, then the drill-down tool for each critical or warning finding |
+| `slow_query_investigation` | `schema` (optional) | `query_review`, `top_queries`, `explain_digest`, `index_advice`, `schema_review` |
+| `replication_lag` | `channel` (optional) | `replication_status`, `status_sample`, `innodb_metrics`, `long_transactions`, `lock_waits`, `error_log` |
+| `lock_contention` | none | `lock_waits`, `processlist`, `long_transactions`, `deadlock_analysis`, `innodb_metrics` |
+
 ## Monitoring account
 
 ```sql
@@ -72,6 +114,15 @@ some sections will show as unavailable. Listing connected replicas (`SHOW REPLIC
 ## Install and run
 
 Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/).
+
+From PyPI (once a release is published):
+
+```bash
+uvx mcp-mysql-ops --version
+pipx install mcp-mysql-ops        # or: pip install mcp-mysql-ops
+```
+
+From source:
 
 ```bash
 git clone https://github.com/Riquinho/mcp-mysql-ops && cd mcp-mysql-ops
@@ -159,6 +210,15 @@ DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh
 `scripts/test-docker.sh` starts throwaway `prova-mysql-ops-*` containers (with `--rm` and tmpfs data dirs),
 optionally a GTID replica, runs the whole suite, and removes the containers and network on exit, failure included.
 Set `DOCKER` to change the docker command (for example `DOCKER="wsl -d Ubuntu -e docker"`).
+
+### Releasing
+
+The version lives in one place, `src/mcp_mysql_ops/__init__.py` (hatch reads it; `mcp-mysql-ops --version`
+prints it). To release: update `__version__` and `CHANGELOG.md`, merge, then push a tag `vX.Y.Z` that matches
+the version. `.github/workflows/release.yml` builds with `uv build`, smoke-installs the wheel, fails if the tag
+and `__version__` differ, and publishes to PyPI through trusted publishing (OIDC, `id-token: write`, the
+`pypi` environment); no token is stored in the repository. One-time setup: add this repository and workflow
+as a trusted publisher in the PyPI project settings and create the `pypi` environment on GitHub.
 
 The idea comes from [MCP-PostgreSQL-Ops](https://github.com/call518/MCP-PostgreSQL-Ops); this is an independent
 implementation for MySQL.
