@@ -23,9 +23,12 @@ mcp = FastMCP(
     "mcp-mysql-ops",
     instructions=(
         "Read-only operations and monitoring tools for MySQL 5.7/8.0/8.4 and MariaDB. "
-        "Start with server_info, then server_status. Use processlist, lock_waits and "
-        "long_transactions for incidents; top_queries for slow workload; table_sizes, "
-        "index_sizes and unused_indexes for storage; replication_status for replicas."
+        "Start with health_check: one ranked report (critical/warning/info) across status, "
+        "configuration, replication, transactions, locks and accounts; checks the account "
+        "cannot run are listed in skipped_checks. Then drill down: server_info, server_status, "
+        "config_review; processlist, lock_waits and long_transactions for incidents; "
+        "top_queries and explain_digest for slow workload; table_sizes, index_sizes, "
+        "unused_indexes and schema_review for storage and design; replication_status for replicas."
     ),
 )
 
@@ -62,6 +65,21 @@ def _tool(fn: Callable[..., Any]) -> Any:
 
 
 @_tool
+def health_check() -> dict[str, Any]:
+    """Start here. One ranked findings report (overall ok/warning/critical) across status,
+    configuration, replication, long transactions, lock waits and risky accounts.
+    Checks that need privileges or views the account lacks are listed in skipped_checks."""
+    return run(tools.health_check)
+
+
+@_tool
+def config_review() -> dict[str, Any]:
+    """Rule-based review of global variables (durability, binlog retention, logging, security,
+    memory, redo size), aware of MySQL vs MariaDB and the server version."""
+    return run(tools.config_review)
+
+
+@_tool
 def server_info() -> dict[str, Any]:
     """Version, flavor (mysql/mariadb), uptime, role flags (read_only, gtid, binlog),
     user data size and which version-specific statements this server needs."""
@@ -78,14 +96,23 @@ def server_status(pattern: str | None = None) -> dict[str, Any]:
 
 @_tool
 def processlist(
-    include_sleeping: bool = False, min_time_seconds: int = 0, limit: int = 50
+    include_sleeping: bool = False,
+    min_time_seconds: int = 0,
+    limit: int = 50,
+    user: str | None = None,
+    db: str | None = None,
+    command: str | None = None,
 ) -> dict[str, Any]:
-    """Current sessions, longest running first. Sleeping/daemon threads hidden by default."""
+    """Current sessions, longest running first. Sleeping/daemon threads hidden by default.
+    user, db, command: optional exact-match filters (command='Sleep' also shows sleeping)."""
     return run(
         tools.processlist,
         include_sleeping=include_sleeping,
         min_time_seconds=min_time_seconds,
         limit=limit,
+        user=user,
+        db=db,
+        command=command,
     )
 
 
@@ -160,8 +187,24 @@ def index_sizes(schema: str | None = None, limit: int = 30) -> dict[str, Any]:
 
 @_tool
 def unused_indexes(schema: str | None = None, limit: int = 50) -> dict[str, Any]:
-    """Secondary indexes with zero reads/writes since server start (performance_schema)."""
+    """Non-unique secondary indexes with zero reads since server start (performance_schema).
+    UNIQUE indexes enforce constraints and are never listed."""
     return run(tools.unused_indexes, schema=schema, limit=limit)
+
+
+@_tool
+def schema_review(schema: str | None = None, limit: int = 200) -> dict[str, Any]:
+    """Design review from information_schema: tables without a primary key, non-InnoDB tables,
+    duplicate/redundant indexes, non-utf8mb4 tables, AUTO_INCREMENT columns over 75% of their type."""
+    return run(tools.schema_review, schema=schema, limit=limit)
+
+
+@_tool
+def explain_digest(digest: str) -> dict[str, Any]:
+    """EXPLAIN FORMAT=JSON for a statement digest from top_queries, using the sample the server
+    captured (never caller SQL, never EXPLAIN ANALYZE). Only complete single SELECTs are
+    explained. Returns the plan, access types, full scans and filesort/temporary flags."""
+    return run(tools.explain_digest, digest=digest)
 
 
 @_tool

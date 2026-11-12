@@ -2,7 +2,7 @@
 # Run the integration suite against a throwaway MySQL/MariaDB in Docker.
 #
 #   DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh
-#   DB_IMAGE=mariadb:11.4 scripts/test-docker.sh
+#   DB_IMAGE=mariadb:11.8 scripts/test-docker.sh
 #
 # DOCKER overrides the docker command (e.g. DOCKER="wsl -d Ubuntu -e docker").
 # Containers use --rm and tmpfs datadirs; everything is removed on exit, even on failure.
@@ -44,9 +44,11 @@ server_args() {
   local args=(--server-id="$id" --log-bin=binlog --binlog-format=ROW)
   if [ "$FLAVOR" = mariadb ]; then
     args+=(--performance-schema=ON --log-slave-updates=ON
-           --performance-schema-instrument=wait/lock/metadata/sql/mdl=ON)
+           --performance-schema-instrument=wait/lock/metadata/sql/mdl=ON
+           --performance-schema-consumer-events-statements-current=ON --performance-schema-consumer-events-statements-history-long=ON)
   else
-    args+=(--gtid-mode=ON --enforce-gtid-consistency=ON)
+    args+=(--gtid-mode=ON --enforce-gtid-consistency=ON
+           --performance-schema-consumer-events-statements-current=ON --performance-schema-consumer-events-statements-history-long=ON)
   fi
   printf '%s\n' "${args[@]}"
 }

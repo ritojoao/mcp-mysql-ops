@@ -6,11 +6,13 @@ them easy to test against a real server.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
 import pymysql
 
+from . import advisor
 from .compat import normalize_replication_key
 from .db import Session
 
@@ -122,8 +124,14 @@ def _human_duration(seconds: int) -> str:
     return f"{days}d {hours}h {minutes}m"
 
 
-def summarize_status(status: dict[str, Any], variables: dict[str, Any]) -> dict[str, Any]:
-    """Turn raw SHOW GLOBAL STATUS counters into ratios plus findings. Pure function."""
+def summarize_status(
+    status: dict[str, Any], variables: dict[str, Any], deadlocks: int | None = None
+) -> dict[str, Any]:
+    """Turn raw SHOW GLOBAL STATUS counters into ratios plus findings. Pure function.
+
+    deadlocks: value for servers without the Innodb_deadlocks status counter (MySQL reads it
+    from INNODB_METRICS); ignored when the counter is present.
+    """
     g = lambda k: _num(status.get(k))  # noqa: E731
     uptime = max(g("Uptime"), 1.0)
     max_conn = _num(variables.get("max_connections"), 0)
@@ -167,7 +175,9 @@ def summarize_status(status: dict[str, Any], variables: dict[str, Any]) -> dict[
             "buffer_pool_dirty_pct": round(dirty_pct, 2),
             "row_lock_waits": int(g("Innodb_row_lock_waits")),
             "row_lock_time_avg_ms": int(g("Innodb_row_lock_time_avg")),
-            "deadlocks": int(g("Innodb_deadlocks")) if "Innodb_deadlocks" in status else None,
+            "deadlocks": int(g("Innodb_deadlocks"))
+            if "Innodb_deadlocks" in status
+            else deadlocks,
         },
         "temp_and_sorts": {
             "created_tmp_tables": int(tmp_tables),
@@ -184,27 +194,26 @@ def summarize_status(status: dict[str, Any], variables: dict[str, Any]) -> dict[
         },
     }
 
-    findings: list[str] = []
-    if conn_pct is not None and conn_pct >= 85:
-        findings.append(f"Peak connections reached {conn_pct:.0f}% of max_connections.")
-    if hit_ratio is not None and read_requests > 10_000 and hit_ratio < 99:
-        findings.append(f"InnoDB buffer pool hit ratio is {hit_ratio:.2f}% (< 99%).")
-    if tmp_tables > 100 and tmp_disk_pct > 25:
-        findings.append(f"{tmp_disk_pct:.0f}% of implicit temp tables went to disk.")
-    if aborted_connects_pct > 5 and g("Connections") > 100:
-        findings.append(f"{aborted_connects_pct:.1f}% of connection attempts were aborted.")
-    if g("Select_full_join") > 0:
-        findings.append(f"Select_full_join = {int(g('Select_full_join'))} (joins without usable index).")
-    if dirty_pct > 75:
-        findings.append(f"{dirty_pct:.0f}% of buffer pool pages are dirty.")
+    findings = [f["detail"] for f in advisor.status_findings(status, variables)]
     summary["findings"] = findings
     return summary
+
+
+def _deadlock_count(s: Session, status: dict[str, Any]) -> int | None:
+    """MariaDB exposes Innodb_deadlocks; MySQL only has the INNODB_METRICS counter."""
+    if "Innodb_deadlocks" in status:
+        return None
+    try:
+        value = s.scalar("SELECT `COUNT` FROM information_schema.INNODB_METRICS WHERE NAME = 'lock_deadlocks'")
+    except pymysql.err.MySQLError:
+        return None
+    return int(_num(value)) if value is not None else None
 
 
 def server_status(s: Session, pattern: str | None = None) -> dict[str, Any]:
     status = s.status()
     variables = s.variables(["max_connections", "table_open_cache"])
-    result = summarize_status(status, variables)
+    result = summarize_status(status, variables, deadlocks=_deadlock_count(s, status))
     if pattern:
         rows = s.all("SHOW GLOBAL STATUS LIKE %s", [pattern])
         result["matching_counters"] = {r["Variable_name"]: r["Value"] for r in rows}
@@ -216,11 +225,21 @@ def server_status(s: Session, pattern: str | None = None) -> dict[str, Any]:
 
 
 def processlist(
-    s: Session, include_sleeping: bool = False, min_time_seconds: int = 0, limit: int = 50
+    s: Session,
+    include_sleeping: bool = False,
+    min_time_seconds: int = 0,
+    limit: int = 50,
+    user: str | None = None,
+    db: str | None = None,
+    command: str | None = None,
 ) -> dict[str, Any]:
     where = ["ID <> CONNECTION_ID()", "TIME >= %s"]
     args: list[Any] = [int(min_time_seconds)]
-    if not include_sleeping:
+    for column, value in (("USER", user), ("DB", db), ("COMMAND", command)):
+        if value:
+            where.append(f"{column} = %s")  # column names are constants; values are bound
+            args.append(value)
+    if not include_sleeping and not command:
         where.append("COMMAND NOT IN ('Sleep', 'Daemon', 'Binlog Dump', 'Binlog Dump GTID')")
     args.append(clamp(limit, 1, 1000))
     rows = s.all(
@@ -672,6 +691,7 @@ def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> di
         "u.INDEX_NAME IS NOT NULL",
         "u.INDEX_NAME <> 'PRIMARY'",
         "u.COUNT_READ = 0",
+        "st.NON_UNIQUE = 1",  # UNIQUE indexes enforce constraints; never suggest dropping them
         f"u.OBJECT_SCHEMA NOT IN ({_SYS_PLACEHOLDERS})",
     ]
     args: list[Any] = list(SYSTEM_SCHEMAS)
@@ -683,6 +703,9 @@ def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> di
         f"""SELECT u.OBJECT_SCHEMA AS table_schema, u.OBJECT_NAME AS table_name,
                    u.INDEX_NAME AS index_name, u.COUNT_WRITE AS writes_since_start
             FROM performance_schema.table_io_waits_summary_by_index_usage u
+            JOIN information_schema.STATISTICS st
+              ON st.TABLE_SCHEMA = u.OBJECT_SCHEMA AND st.TABLE_NAME = u.OBJECT_NAME
+             AND st.INDEX_NAME = u.INDEX_NAME AND st.SEQ_IN_INDEX = 1
             WHERE {' AND '.join(where)}
             ORDER BY u.OBJECT_SCHEMA, u.OBJECT_NAME, u.INDEX_NAME
             LIMIT %s""",
@@ -693,7 +716,8 @@ def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> di
         "available": True,
         "indexes": rows,
         "observed_for_seconds": uptime,
-        "note": "Indexes never read since server start (writes still cost). Counters reset on "
+        "note": "Non-unique indexes never read since server start (writes still cost). UNIQUE "
+        "indexes are never listed because they enforce constraints. Counters reset on "
         "restart; an index used only by monthly jobs can look unused.",
     }
 
@@ -819,3 +843,345 @@ def users(s: Session) -> dict[str, Any]:
         accounts.append(r)
     risky = [a for a in accounts if set(a["flags"]) & {"anonymous_user", "empty_password"}]
     return {"count": len(accounts), "risky_count": len(risky), "accounts": accounts}
+
+
+# ---------------------------------------------------------------------------
+# Advisors: config_review, health_check, schema_review, explain_digest
+
+
+def _user_data_bytes(s: Session) -> int | None:
+    value = s.scalar(
+        f"""SELECT COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0)
+            FROM information_schema.TABLES
+            WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS})""",
+        SYSTEM_SCHEMAS,
+    )
+    return int(_num(value)) if value is not None else None
+
+
+def config_review(s: Session) -> dict[str, Any]:
+    variables = s.variables(advisor.CONFIG_VARIABLES)
+    status = s.status(["Uptime"])
+    findings, checked = advisor.run_config_rules(variables, status, s.info, _user_data_bytes(s))
+    return {
+        "findings": advisor.sort_findings(findings),
+        "counts_by_severity": advisor.counts_by_severity(findings),
+        "checked_rules": checked,
+    }
+
+
+def health_check(s: Session) -> dict[str, Any]:
+    """One ranked report across status, configuration, replication, transactions, locks, accounts.
+
+    Each sub-check is isolated: a missing privilege or view lands in ``skipped_checks``.
+    """
+    skipped: list[dict[str, str]] = []
+
+    def gather(name: str, fn: Any, as_input: bool = True) -> Any:
+        try:
+            return fn()
+        except pymysql.err.MySQLError as exc:
+            msg = str(exc.args[-1]) if exc.args else str(exc)
+            if as_input and exc.args and exc.args[0] in _ACCESS_DENIED:
+                return _unavailable(msg)  # evaluate_health files it under skipped_checks
+            skipped.append({"check": name, "reason": msg})
+            return None
+
+    status = gather("status", s.status, as_input=False)
+    variables = gather(
+        "variables",
+        lambda: s.variables(tuple(advisor.CONFIG_VARIABLES) + ("table_open_cache",)),
+        as_input=False,
+    )
+    uptime = int(_num((status or {}).get("Uptime")))
+    inputs: dict[str, Any] = {
+        "info": s.info,
+        "server": {
+            "flavor": s.info.flavor,
+            "version": s.info.version_str,
+            "uptime_seconds": uptime,
+            "uptime": _human_duration(uptime),
+        },
+        "status": status,
+        "variables": variables,
+        "user_data_bytes": gather("user_data_size", lambda: _user_data_bytes(s), as_input=False),
+        "replication": gather("replication", lambda: replication_status(s)),
+        "long_transactions": gather("long_transactions", lambda: long_transactions(s, 300, 20)),
+        "lock_waits": gather("lock_waits", lambda: lock_waits(s, 20)),
+        "users": gather("users", lambda: users(s)),
+        "skipped_checks": skipped,
+    }
+    return advisor.evaluate_health(inputs)
+
+
+def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> dict[str, Any]:
+    """Design problems visible in information_schema alone (no performance_schema needed)."""
+    limit = clamp(limit, 1, 1000)
+    if s.info.has_stats_expiry:
+        s.try_set("SET SESSION information_schema_stats_expiry = 0")  # fresh AUTO_INCREMENT
+    flt_t, flt_c = "", ""
+    sch_args: list[Any] = list(SYSTEM_SCHEMAS)
+    if schema:
+        flt_t, flt_c = " AND t.TABLE_SCHEMA = %s", " AND c.TABLE_SCHEMA = %s"
+        sch_args.append(schema)
+    tables = s.all(
+        f"""SELECT t.TABLE_SCHEMA AS TABLE_SCHEMA, t.TABLE_NAME AS TABLE_NAME,
+                   t.ENGINE AS ENGINE, t.TABLE_COLLATION AS TABLE_COLLATION
+            FROM information_schema.TABLES t
+            WHERE t.TABLE_TYPE = 'BASE TABLE' AND t.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt_t}
+            ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME LIMIT 20000""",
+        sch_args,
+    )
+    pk_less = s.all(
+        f"""SELECT t.TABLE_SCHEMA AS TABLE_SCHEMA, t.TABLE_NAME AS TABLE_NAME, t.ENGINE AS ENGINE
+            FROM information_schema.TABLES t
+            WHERE t.TABLE_TYPE = 'BASE TABLE' AND t.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt_t}
+              AND NOT EXISTS (
+                  SELECT 1 FROM information_schema.TABLE_CONSTRAINTS k
+                  WHERE k.TABLE_SCHEMA = t.TABLE_SCHEMA AND k.TABLE_NAME = t.TABLE_NAME
+                    AND k.CONSTRAINT_TYPE = 'PRIMARY KEY')
+            ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME LIMIT 20000""",
+        sch_args,
+    )
+    stats = s.all(
+        f"""SELECT t.TABLE_SCHEMA AS TABLE_SCHEMA, t.TABLE_NAME AS TABLE_NAME,
+                   t.INDEX_NAME AS INDEX_NAME, t.NON_UNIQUE AS NON_UNIQUE,
+                   t.SEQ_IN_INDEX AS SEQ_IN_INDEX, t.COLUMN_NAME AS COLUMN_NAME,
+                   t.SUB_PART AS SUB_PART, t.INDEX_TYPE AS INDEX_TYPE, t.NULLABLE AS NULLABLE
+            FROM information_schema.STATISTICS t
+            WHERE t.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt_t}
+            ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME, t.INDEX_NAME, t.SEQ_IN_INDEX LIMIT 100000""",
+        sch_args,
+    )
+    autoinc = s.all(
+        f"""SELECT c.TABLE_SCHEMA AS TABLE_SCHEMA, c.TABLE_NAME AS TABLE_NAME,
+                   c.COLUMN_NAME AS COLUMN_NAME, c.COLUMN_TYPE AS COLUMN_TYPE,
+                   t.AUTO_INCREMENT AS AUTO_INCREMENT
+            FROM information_schema.COLUMNS c
+            JOIN information_schema.TABLES t
+              ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+            WHERE c.EXTRA LIKE '%%auto_increment%%' AND t.AUTO_INCREMENT IS NOT NULL
+              AND c.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt_c}
+            LIMIT 20000""",
+        sch_args,
+    )
+    report = advisor.review_schema(tables, pk_less, stats, autoinc, limit)
+    return {"schema": schema, "tables_checked": len(tables), **report}
+
+
+_DIGEST_RE = re.compile(r"^[0-9a-f]{32,64}$")
+_BLOCKED_WORDS = (
+    (re.compile(r"\binto\b"), "contains INTO (OUTFILE/DUMPFILE/variable)"),
+    (re.compile(r"\bfor\s+(update|share)\b"), "contains FOR UPDATE/FOR SHARE"),
+    (re.compile(r"\block\s+in\s+share\s+mode\b"), "contains LOCK IN SHARE MODE"),
+)
+_WRITE_WORDS = re.compile(r"\b(insert|update|delete|replace)\b")
+
+
+def _mask_sql(sql: str) -> tuple[str | None, str | None]:
+    """Replace comments by a space and literal contents by empty quotes.
+
+    Returns (masked, error). The masked text is only used for keyword checks.
+    """
+    out: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in "'\"`":
+            j = i + 1
+            while j < n:
+                if sql[j] == "\\" and ch != "`":
+                    j += 2
+                    continue
+                if sql[j] == ch:
+                    if j + 1 < n and sql[j + 1] == ch:
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j >= n:
+                return None, "unterminated string literal (sample is probably truncated)"
+            out.append("`x`" if ch == "`" else ch + ch)
+            i = j + 1
+        elif sql.startswith("/*", i):
+            if sql.startswith("/*!", i) or sql.startswith("/*M!", i):
+                return None, "contains an executable comment (/*! ... */)"
+            end = sql.find("*/", i + 2)
+            if end < 0:
+                return None, "unterminated comment (sample is probably truncated)"
+            out.append(" ")
+            i = end + 2
+        elif ch == "#" or (sql.startswith("--", i) and (i + 2 >= n or sql[i + 2] in " \t\r\n")):
+            end = sql.find("\n", i)
+            out.append(" ")
+            i = n if end < 0 else end + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out), None
+
+
+def is_explainable(sql: str | None, max_len: int | None = None) -> tuple[bool, str]:
+    """Safety gate for explain_digest. Returns (ok, reason). Pure.
+
+    Accepts one complete SELECT (or WITH ... SELECT) and nothing that writes, locks or
+    exports. ``max_len`` is the smallest of the performance_schema text limits; a sample that
+    reaches it was cut off.
+    """
+    if not sql or not sql.strip():
+        return False, "empty statement text"
+    text = sql.strip()
+    if text.endswith("..."):
+        return False, "sample text is truncated (ends with '...')"
+    if max_len and len(text.encode("utf-8", errors="replace")) >= max_len:
+        return False, f"sample text is truncated (length reaches the {max_len} byte limit)"
+    masked, error = _mask_sql(text)
+    if error or masked is None:
+        return False, error or "cannot parse statement"
+    low = masked.lower().strip()
+    if ";" in low:
+        return False, "contains ';' (only a single statement is allowed)"
+    if "@" in low:
+        return False, "contains '@' (user variable or system variable)"
+    m = re.match(r"[\s(]*(select|with)\b", low)
+    if not m:
+        return False, "only SELECT or WITH ... SELECT statements can be explained"
+    if m.group(1) == "with" and (_WRITE_WORDS.search(low) or not re.search(r"\bselect\b", low)):
+        return False, "WITH statement is not a plain SELECT"
+    for pattern, reason in _BLOCKED_WORDS:
+        if pattern.search(low):
+            return False, reason
+    return True, "ok"
+
+
+def summarize_plan(plan: Any) -> dict[str, Any]:
+    """Access types, full scans, filesort/temporary flags and row estimate from EXPLAIN JSON."""
+    tables: list[dict[str, Any]] = []
+    flags = {"filesort": False, "temporary": False}
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if "table_name" in node and "access_type" in node:
+                rows = node.get("rows_examined_per_scan", node.get("rows"))
+                tables.append(
+                    {
+                        "table": node["table_name"],
+                        "access_type": node["access_type"],
+                        "key": node.get("key"),
+                        "rows": int(_num(rows)) if rows is not None else None,
+                        "filtered": node.get("filtered"),
+                    }
+                )
+            if node.get("using_filesort") is True or "filesort" in node:
+                flags["filesort"] = True
+            if node.get("using_temporary_table") is True or "temporary_table" in node:
+                flags["temporary"] = True
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(plan)
+    return {
+        "tables": tables,
+        "full_scans": [t["table"] for t in tables if str(t["access_type"]).upper() == "ALL"],
+        "full_index_scans": [t["table"] for t in tables if str(t["access_type"]).lower() == "index"],
+        "uses_filesort": flags["filesort"],
+        "uses_temporary_table": flags["temporary"],
+        "rows_estimate": sum(t["rows"] or 0 for t in tables),
+    }
+
+
+_HISTORY_TABLES = ("events_statements_history_long", "events_statements_history")
+
+
+def _find_digest_sample(s: Session, digest: str) -> tuple[str | None, str, str] | None:
+    """(schema, sql, source) of a captured statement for the digest, or None."""
+    if not s.info.is_mariadb and s.info.at_least(8, 0, 0):
+        try:
+            row = s.one(
+                """SELECT SCHEMA_NAME AS schema_name, QUERY_SAMPLE_TEXT AS sample
+                   FROM performance_schema.events_statements_summary_by_digest
+                   WHERE DIGEST = %s AND QUERY_SAMPLE_TEXT IS NOT NULL
+                   ORDER BY LAST_SEEN DESC LIMIT 1""",
+                [digest],
+            )
+        except pymysql.err.MySQLError:
+            row = None
+        if row and row.get("sample"):
+            return row.get("schema_name"), row["sample"], "events_statements_summary_by_digest"
+    for table in _HISTORY_TABLES:
+        try:
+            row = s.one(
+                f"""SELECT CURRENT_SCHEMA AS schema_name, SQL_TEXT AS sample
+                    FROM performance_schema.{table}
+                    WHERE DIGEST = %s AND SQL_TEXT IS NOT NULL
+                    ORDER BY TIMER_START DESC LIMIT 1""",
+                [digest],
+            )
+        except pymysql.err.MySQLError:
+            continue
+        if row and row.get("sample"):
+            return row.get("schema_name"), row["sample"], table
+    return None
+
+
+def explain_digest(s: Session, digest: str) -> dict[str, Any]:
+    """EXPLAIN FORMAT=JSON of a statement captured by performance_schema, never of caller SQL."""
+    if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
+        raise ValueError("digest must be 32-64 lowercase hex characters (see top_queries)")
+    if not _perf_schema_on(s):
+        return _unavailable("performance_schema is OFF")
+    found = _find_digest_sample(s, digest)
+    if found is None:
+        return _unavailable(
+            "no captured statement for this digest. Enable the consumer "
+            "events_statements_history_long (or events_statements_history) in "
+            "performance_schema.setup_consumers and run the statement again."
+        )
+    schema, sample, source = found
+    text_row = s.one(
+        "SELECT LEFT(DIGEST_TEXT, %s) AS t "
+        "FROM performance_schema.events_statements_summary_by_digest WHERE DIGEST = %s LIMIT 1",
+        [QUERY_TEXT_MAX, digest],
+    )
+    redacted = (text_row or {}).get("t")
+    limits = s.variables(
+        [
+            "performance_schema_max_sql_text_length",
+            "max_digest_length",
+            "performance_schema_max_digest_length",
+        ]
+    )
+    positive = [int(_num(v)) for v in limits.values() if _num(v) > 0]
+    ok, reason = is_explainable(sample, min(positive) if positive else 1024)
+    base = {"digest": digest, "schema": schema, "sample_redacted": redacted}
+    if not ok:
+        return {
+            "available": False,
+            "reason": f"captured statement cannot be explained safely: {reason}",
+            **base,
+        }
+    try:
+        if schema:
+            s.conn.select_db(schema)  # COM_INIT_DB: not SQL text
+        row = s.one("EXPLAIN FORMAT=JSON " + sample.strip())
+    except pymysql.err.MySQLError as exc:
+        return {
+            "available": False,
+            "reason": f"EXPLAIN failed: {exc.args[-1] if exc.args else exc}",
+            **base,
+        }
+    raw = next(iter(row.values())) if row else None
+    try:
+        plan = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return {"available": False, "reason": "server returned an EXPLAIN result that is not JSON", **base}
+    return {
+        "available": True,
+        **base,
+        "sample_source": source,
+        "plan": plan,
+        "summary": summarize_plan(plan),
+    }

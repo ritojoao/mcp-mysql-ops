@@ -5,15 +5,17 @@ built on [FastMCP](https://github.com/jlowin/fastmcp). It lets an assistant look
 is doing (sessions, locks, slow statements, replication, storage, configuration) without being able to change it.
 
 Supported servers: MySQL 5.7, 8.0, 8.4 and MariaDB 10.6+ (tested in CI against
-`mysql:5.7`, `mysql:8.0`, `mysql:8.4`, `mariadb:10.6`, `mariadb:11.4`).
+`mysql:5.7`, `mysql:8.0`, `mysql:8.4`, `mariadb:10.6`, `mariadb:11.4`, `mariadb:11.8`).
 
 ## Tools
 
 | Tool | What it returns |
 | --- | --- |
+| `health_check` | **Start here.** One ranked report (`overall` ok/warning/critical): status counters, configuration, replication health, long transactions and history list length, row and metadata lock waits, risky accounts. Checks the account cannot run are listed in `skipped_checks` instead of failing the report |
+| `config_review` | Rule-based findings over global variables (durability, binlog retention, slow log, `performance_schema`, TLS, `sql_mode`, buffer pool and redo size...), aware of MySQL vs MariaDB and the version. Returns `findings`, `counts_by_severity`, `checked_rules` |
 | `server_info` | Flavor, version, uptime, data size, feature detection |
 | `server_status` | Key counters with derived ratios (buffer pool hit rate, connection usage) and findings; optional `pattern` filter |
-| `processlist` | Sessions with state, time and truncated query; filter by user, db, command, minimum time |
+| `processlist` | Sessions with state, time and truncated query; optional `user`, `db`, `command` equality filters, minimum time |
 | `connection_summary` | Connections grouped by user/host/db/state, plus thread counters |
 | `long_transactions` | Open InnoDB transactions older than `min_seconds` |
 | `lock_waits` | Row lock waits (blocking / waiting pid and query) and metadata lock waits |
@@ -22,7 +24,9 @@ Supported servers: MySQL 5.7, 8.0, 8.4 and MariaDB 10.6+ (tested in CI against
 | `innodb_status` | `SHOW ENGINE INNODB STATUS` split into sections, history list length, deadlock section |
 | `table_sizes` | Largest tables (data, index, free bytes, rows); optional `fresh_stats` |
 | `index_sizes` | Index sizes from `mysql.innodb_index_stats` |
-| `unused_indexes` | Indexes never read since server start (`performance_schema` index I/O) |
+| `unused_indexes` | Non-unique indexes never read since server start (`performance_schema` index I/O); UNIQUE indexes are never listed |
+| `schema_review` | From `information_schema`: tables without a primary key, non-InnoDB tables, duplicate/redundant indexes, non-utf8mb4 tables, AUTO_INCREMENT columns over 75% of their type; optional `schema`, `limit` |
+| `explain_digest` | `EXPLAIN FORMAT=JSON` of the sample captured for a digest from `top_queries`, with access types, full scans, filesort/temporary flags |
 | `variables` | Important global variables, or those matching `pattern` |
 | `users` | Accounts with auth plugin, lock/expiry state and risk flags. Password hashes are never returned |
 
@@ -36,6 +40,13 @@ Every tool is annotated `readOnlyHint`. Version differences are handled in `comp
 
 - Each session runs `SET SESSION TRANSACTION READ ONLY` and a per-statement timeout (`MYSQL_QUERY_TIMEOUT`).
 - No tool accepts free-form SQL; inputs are validated and query text in results is truncated.
+- `explain_digest` takes a digest (`^[0-9a-f]{32,64}$`), never SQL. It explains the statement text that
+  `performance_schema` captured (`QUERY_SAMPLE_TEXT` on MySQL 8+, otherwise the latest row in
+  `events_statements_history_long` / `events_statements_history`; enable one of those consumers (plus `events_statements_current` on MariaDB) on MySQL 5.7 and
+  MariaDB). A sample is explained only if it is a single, complete `SELECT` (or `WITH ... SELECT`) with no `;`,
+  `INTO`, `@variables`, `FOR UPDATE/SHARE`, `LOCK IN SHARE MODE` and no truncation. It runs plain `EXPLAIN FORMAT=JSON`
+  (never `EXPLAIN ANALYZE`), sets the default schema with the protocol call (not SQL text), and returns the digest
+  text instead of the sample, so literal values are not exposed. The account still needs `SELECT` on the tables.
 - Still, use a dedicated low-privilege account (below). Read-only mode does not stop a privileged account
   from, say, `KILL`; the server never issues such statements, the grants make sure nothing else can either.
 
@@ -116,7 +127,7 @@ claude mcp add --transport http mysql-ops http://127.0.0.1:8000/mcp
 uv sync
 uv run pytest                                  # unit tests; integration tests skip without a server
 DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh
-DB_IMAGE=mariadb:11.4 WITH_REPLICA=1 scripts/test-docker.sh
+DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh
 ```
 
 `scripts/test-docker.sh` starts throwaway `prova-mysql-ops-*` containers (with `--rm` and tmpfs data dirs),

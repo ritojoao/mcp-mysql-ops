@@ -17,6 +17,10 @@ EXPECTED = {
     "unused_indexes",
     "variables",
     "users",
+    "config_review",
+    "health_check",
+    "schema_review",
+    "explain_digest",
 }
 
 

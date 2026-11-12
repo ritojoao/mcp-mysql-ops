@@ -76,6 +76,17 @@ def root():
             [(f"c{i % 50}", i) for i in range(2000)],
         )
         c.execute("ANALYZE TABLE opsdb.orders")
+        c.execute("DROP TABLE IF EXISTS opsdb.nopk")
+        c.execute(
+            """CREATE TABLE opsdb.nopk (
+                   customer VARCHAR(40) NOT NULL,
+                   email VARCHAR(80) NOT NULL,
+                   KEY idx_customer_a (customer),
+                   KEY idx_customer_b (customer),
+                   UNIQUE KEY uq_email (email)
+               ) ENGINE=InnoDB"""
+        )
+        c.execute("INSERT INTO opsdb.nopk VALUES ('a', 'a@x'), ('b', 'b@x')")
         c.execute(f"DROP USER IF EXISTS '{MONITOR_USER}'@'%'")
         c.execute(f"CREATE USER '{MONITOR_USER}'@'%' IDENTIFIED BY '{MONITOR_PASSWORD}'")
         c.execute(f"GRANT SELECT, PROCESS, REPLICATION CLIENT ON *.* TO '{MONITOR_USER}'@'%'")

@@ -232,9 +232,58 @@ async def test_all_tools_through_mcp(monitor_settings):
         async with Client(server.mcp) as client:
             listed = await client.list_tools()
             for t in listed:
-                args = {"schema": "opsdb"} if "schema" in (t.input_schema.get("properties") or {}) else {}
+                props = t.input_schema.get("properties") or {}
+                args = {"schema": "opsdb"} if "schema" in props else {}
+                if "digest" in props:
+                    args = {"digest": "0" * 64}
                 res = await client.call_tool(t.name, args, raise_on_error=False)
                 assert not res.is_error, (t.name, res.content)
                 assert res.structured_content is not None or res.content
     finally:
         server.set_settings(None)
+
+
+def test_health_check_as_monitor(monitor_settings):
+    with open_session(monitor_settings) as s:
+        rep = tools.health_check(s)
+    assert rep["overall"] in ("ok", "warning", "critical")
+    assert rep["server"]["flavor"] in ("mysql", "mariadb")
+    assert isinstance(rep["findings"], list)
+    assert isinstance(rep["skipped_checks"], list)
+
+
+def test_config_review_runs(monitor_settings):
+    with open_session(monitor_settings) as s:
+        rep = tools.config_review(s)
+    assert rep["checked_rules"]
+    assert set(rep["counts_by_severity"]) >= {"critical", "warning", "info"}
+
+
+def test_schema_review_and_unused_indexes(monitor_settings):
+    with open_session(monitor_settings) as s:
+        rev = tools.schema_review(s, schema="opsdb")
+        unused = tools.unused_indexes(s, schema="opsdb")
+    assert any(t["table_name"] == "nopk" for t in rev["tables_without_primary_key"]["items"]), rev
+    red = rev["redundant_indexes"]["items"]
+    assert any(r["table_name"] == "nopk" and r["reason"] == "duplicate" for r in red), red
+    if unused.get("available"):
+        names = [i["index_name"] for i in unused["indexes"]]
+        assert "uq_email" not in names
+        assert "PRIMARY" not in names
+
+
+def test_explain_digest_names_table(monitor_settings, root):
+    with root.cursor() as c:
+        c.execute("SELECT COUNT(*) AS n FROM opsdb.orders WHERE customer = 'c7'")
+        c.fetchall()
+    with open_session(monitor_settings) as s:
+        top = tools.top_queries(s, schema="opsdb", limit=50)
+        assert top.get("available"), top
+        digest = next(
+            q["digest"] for q in top["queries"] if "orders" in (q["query"] or "").lower()
+            and q["query"].upper().startswith("SELECT")
+        )
+        res = tools.explain_digest(s, digest)
+    assert res["available"], res
+    assert "orders" in json.dumps(res["plan"])
+    assert "c7" not in json.dumps(res["sample_redacted"])
