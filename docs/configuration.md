@@ -72,10 +72,10 @@ conn_headroom_warn_pct = 85
   `conn_headroom_crit_pct`, `conn_max_used_info_pct`, `conn_max_used_peak_pct`,
   `thread_cache_miss_warn_pct`, `thread_cache_min_connections`, `conn_errors_crit_count`,
   `conn_errors_crit_pct`, `binlog_cache_spill_pct`, `binlog_cache_spill_warn_pct`,
-  `thread_cache_miss_pct`, `auto_increment_threshold_pct`, `fragmentation_min_free_pct`,
+  `thread_cache_miss_pct`, `tls_cert_expiry_warn_days`, `auto_increment_threshold_pct`, `fragmentation_min_free_pct`,
   `stale_stats_age_days`, `stale_stats_rows_diff_pct`, `partition_count_warning`,
   `partition_skew_pct`, `capacity_dominance_pct`, `rollback_warn_pct`,
-  `xa_prepared_warn_seconds`, `xa_prepared_critical_seconds`, `relay_space_warn_pct`,
+  `xa_prepared_warn_seconds`, `xa_prepared_critical_seconds`, `relay_space_warn_pct`, `gtid_executed_rows_warn`,
   `relay_space_critical_pct`, `client_errors_warning_pct`, `client_dominant_share_pct`,
   `account_dominant_share_pct`, `account_error_pct` and `account_no_index_pct`.
 
@@ -155,13 +155,13 @@ Every claim names the code or test that enforces it.
   `deadlock_analysis`, `top_queries`, `query_review`, `explain_digest` and `slow_log` can return
   SQL text. With `MYSQL_REDACT_SQL` on (the default) `redact_sql` in `collectors/_common.py` replaces string and numeric
   literals, hex and bit values and IN-lists with `?` and drops comments (`tests/test_redaction.py`,
-  `tests/test_slow_log.py`). The `sensitive` group (`TOOL_GROUPS` in `server.py`) covers `processlist`, `session_detail`,
+  `tests/test_slow_log.py`). The `sensitive` group (`TOOL_GROUPS` in `server/`) covers `processlist`, `session_detail`,
   `explain_digest`, `slow_log` and the account and log readers; `MCP_DISABLED_TOOLS=sensitive` removes them.
 - **Minimal grants.** The block below is what `access_check` expects; `tests/test_security_docs.py` fails if it
   drifts from `RECOMMENDED_GRANTS` and `assess_grants` in `rules/accounts.py`. `access_check` reports any privilege
   beyond monitoring as `access_excess_privileges`.
 - **HTTP.** A non-loopback `--host` refuses to start without `MCP_AUTH_TOKEN` (bearer token) unless
-  `--allow-unauthenticated` is passed (`main` in `server.py`; `tests/test_server.py`). stdio has no network
+  `--allow-unauthenticated` is passed (`main` in `server/`; `tests/test_server.py`). stdio has no network
   surface.
 - **TLS and password.** `MYSQL_SSL_MODE`, `MYSQL_SSL_CA`, `MYSQL_SSL_CERT`/`MYSQL_SSL_KEY` and
   `MYSQL_SSL_VERIFY_IDENTITY` configure the database connection; `VERIFY_CA` and `VERIFY_IDENTITY` need a CA.

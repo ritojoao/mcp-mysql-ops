@@ -211,6 +211,7 @@ from .collectors.schema import (
     table_sizes as table_sizes,
     unused_indexes as unused_indexes,
 )
+from .collectors.session_defaults import time_zone_tables_report as time_zone_tables_report
 from .collectors.upgrade import (
     _upgrade_column_types as _upgrade_column_types,
     _upgrade_native as _upgrade_native,
@@ -977,6 +978,7 @@ def backup_readiness(
 
 
 _CONFIG_STATUS = (
+    "Ssl_server_not_after",
     "Uptime",
     "Com_insert",
     "Com_update",
@@ -1007,6 +1009,7 @@ def config_review(s: Session) -> dict[str, Any]:
     rule_skips: list[dict[str, str]] = []
     plugins = plugin_review(s)
     encryption = encrypted_tables_report(s)
+    tz_tables = time_zone_tables_report(s)
     filter_vals = filter_values(
         replica_rows,
         variables,
@@ -1022,6 +1025,7 @@ def config_review(s: Session) -> dict[str, Any]:
         rule_skips,
         plugins,
         encryption,
+        tz_tables,
     )
     skipped = skipped + rule_skips
     findings = findings + advisor.status_counter_findings(status, variables)
@@ -1036,6 +1040,13 @@ def config_review(s: Session) -> dict[str, Any]:
         "platform": platform,
         "plugins": plugins,
         "encryption_at_rest": encryption,
+        "session_defaults": {
+            "time_zone": variables.get("time_zone"),
+            "sql_mode": variables.get("sql_mode"),
+            "character_set_server": variables.get("character_set_server"),
+            "collation_server": variables.get("collation_server"),
+            "time_zone_tables": tz_tables,
+        },
         "checked_rules": checked,
         "skipped_checks": skipped,
     }

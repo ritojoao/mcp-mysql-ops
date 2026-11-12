@@ -29,7 +29,7 @@ GOOD = {
     "performance_schema": "ON",
     "innodb_print_all_deadlocks": "ON",
     "require_secure_transport": "ON",
-    "sql_mode": "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+    "sql_mode": "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
     "innodb_buffer_pool_size": str(8 * GIB),
     "max_connections": "200",
     "wait_timeout": "600",

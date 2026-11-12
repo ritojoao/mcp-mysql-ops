@@ -45,6 +45,16 @@ _ENCRYPTION_PROBE = re.compile(
     re.I,
 )
 
+# replication_status reads mysql.gtid_executed size and the latest clone row; none unless scripted
+_HOUSEKEEPING_PROBE = re.compile(
+    r"information_schema\.TABLES WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'gtid_executed'"
+    r"|performance_schema\.clone_status",
+    re.I,
+)
+
+# config_review counts the named time zones; unreadable unless scripted
+_TZ_PROBE = re.compile(r"mysql\.time_zone_name", re.I)
+
 _PLUGIN_PROBE = re.compile(
     r"information_schema\.PLUGINS|mysql\.component|FROM mysql\.user WHERE Super_priv", re.I
 )
@@ -93,6 +103,8 @@ class FakeSession(Session):
         ):
             return []  # binary log status / applier filters empty unless a test scripts them
         if _OSC_PROBE.search(sql) or _ENCRYPTION_PROBE.search(sql):
+            return []
+        if _HOUSEKEEPING_PROBE.search(sql) or _TZ_PROBE.search(sql):
             return []
         if _PLUGIN_PROBE.search(sql):
             return []  # plugin inventory unavailable unless a test scripts it

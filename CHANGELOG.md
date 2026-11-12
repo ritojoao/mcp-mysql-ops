@@ -6,6 +6,48 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-11-12
+
+### Added
+
+- TLS server posture in `config_review` and `health_check`: `tls_cert_expired` (critical),
+  `tls_cert_expiring` (warning, threshold `tls_cert_expiry_warn_days`, default 30),
+  `tls_legacy_protocols` and `tls_not_configured`. The certificate date comes from the
+  `Ssl_server_not_after` status counter already fetched (no new SQL); a server that does not
+  report it (managed services) skips the rules. New module `collectors/tls.py`.
+- GTID and clone housekeeping in `replication_status` (MySQL only, fail-soft): `gtid_housekeeping`
+  and `clone` blocks, findings `gtid_executed_table_bloat` and `clone_failed`, threshold
+  `gtid_executed_rows_warn`. `replica_writable` is already covered by `replica_not_read_only`.
+- Session defaults review in `config_review`: `session_defaults` block (one bounded `COUNT(*)`
+  on `mysql.time_zone_name`, fail-soft), findings `tz_tables_not_loaded`, `sql_mode_weak` and
+  `charset_server_non_default` (compared per flavor). `config_drift` highlights a `sql_mode`
+  that differs between source and replica and raises `sql_mode_divergent`.
+
+### Changed
+
+- `server.py` is now the `server/` package: `core` (FastMCP instance, settings, `run`, error
+  mapping), `diagnostics`, `replication`, `schema`, `queries`, `fleet`, `resources`, `prompts` and
+  `cli` (tool filter, auth, doctor, `main`); no file is over 400 lines. Tool names, schemas,
+  descriptions, prompts and resources are unchanged (sorted registry dump identical before and
+  after). `mcp_mysql_ops.server.<name>` still resolves, and assigning `open_session`,
+  `get_settings` or `_settings` on the package reaches the module that reads it, so existing
+  monkeypatches work. The entry point stays `mcp_mysql_ops.server:main`.
+
+### Documentation
+
+- `docs/tools.md` and `docs/configuration.md` describe the new rules, the `gtid_executed_rows_warn`
+  and `tls_cert_expiry_warn_days` thresholds, and the `server/` layout.
+
+### Verified
+
+- Unit suite (`uv run python -I -m pytest -q`): 1583 passed, 101 skipped, the same count before and
+  after the package split; `ruff check`, `ruff format --check` and `mypy src` clean;
+  `tests/test_protocol_e2e.py` 7 passed; the wheel built with `uv build` installs in a clean venv
+  and `mcp-mysql-ops --version` prints 0.13.0.
+- Not run: `tests/integration/test_round31_integration.py` on `mysql:8.4` and `mariadb:11.8`. The
+  disk preflight failed (3.8 GB free on `/c`, 5 GB needed), so the module is listed as pending in
+  `docs/VERIFICATION.md` and reported by `scripts/verification_status.py`.
+
 ## [0.12.0] - 2026-11-12
 
 ### Added
@@ -587,7 +629,8 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.9.0...v0.10.0

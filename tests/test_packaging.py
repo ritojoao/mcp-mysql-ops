@@ -37,6 +37,6 @@ def test_sdist_has_no_caches_or_coverage_data(tmp_path):
     assert len(archives) == 1
     with tarfile.open(archives[0]) as tar:
         names = tar.getnames()
-    assert any(n.endswith("src/mcp_mysql_ops/server.py") for n in names)
+    assert any(n.endswith("src/mcp_mysql_ops/server/__init__.py") for n in names)
     bad = [n for n in names if any(part in FORBIDDEN for part in n.split("/"))]
     assert not bad, bad

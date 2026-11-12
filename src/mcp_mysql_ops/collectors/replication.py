@@ -12,6 +12,7 @@ from ..compat import ServerInfo, normalize_replication_key
 from ..db import ConfigError, Session, validate_heartbeat_table
 from ..rules._core import make_finding
 from ._common import _ACCESS_DENIED, _num, _rd, _record, _unavailable, clamp, fmt_bytes
+from .gtid_housekeeping import clone_status, gtid_executed_table
 
 # ---------------------------------------------------------------------------
 # Replication
@@ -387,6 +388,7 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
             "gtid_mode",
             "gtid_strict_mode",
             "gtid_executed",
+            "gtid_executed_compression_period",
             "gtid_current_pos",
             "sync_binlog",
             "innodb_flush_log_at_trx_commit",
@@ -418,6 +420,12 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
     if all_channels:
         result["relay"] = relay_status(all_channels, result["variables"])
     result["gtid"] = gtid_status(s.info, all_channels, result["variables"])
+    housekeeping = gtid_executed_table(s, result["variables"])
+    if housekeeping is not None:
+        result["gtid_housekeeping"] = housekeeping
+    clone = clone_status(s)
+    if clone is not None:
+        result["clone"] = clone
     try:
         result["semi_sync"] = semi_sync_status(s, result["variables"])
     except pymysql.err.MySQLError as exc:

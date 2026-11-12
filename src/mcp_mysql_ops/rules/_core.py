@@ -71,7 +71,9 @@ class _Ctx:
         platform: dict[str, Any] | None = None,
         plugins: dict[str, Any] | None = None,
         encryption: dict[str, Any] | None = None,
+        tz_tables: dict[str, Any] | None = None,
     ) -> None:
+        self.tz_tables = tz_tables  # time_zone_tables_report result; None = not collected
         self.plugins = plugins  # plugin_review result; None = not collected
         self.encryption = encryption  # encrypted_tables_report result; None = not collected
         self.v = variables

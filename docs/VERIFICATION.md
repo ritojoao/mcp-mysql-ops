@@ -11,10 +11,13 @@ lists them. `tests/integration/VERIFIED.json` is the ledger (module -> flavors t
 Output of `python -I scripts/verification_status.py` (a unit test keeps this block equal to it):
 
 ```text
-all verified
+test_round31_integration: mysql:8.4, mariadb:11.8
 ```
 
-Every module ran on both `mysql:8.4` and `mariadb:11.8` (ledger dates 2026-11-12).
+`test_round31_integration` (TLS inputs, session defaults, GTID table and clone blocks) was written in
+round 31 and has not run: the disk preflight failed (3.8 GB free on `/c`, 5 GB needed). Run it on both
+flavors, then add it to `VERIFIED.json` and clear this block. Every other module ran on both
+`mysql:8.4` and `mariadb:11.8` (ledger dates 2026-11-12).
 `test_round28_integration` (osc leftovers, encryption-at-rest count, digest regression block) ran on
 both in round 29. The osc trigger scan needs the TRIGGER privilege: `information_schema.TRIGGERS`
 hides triggers from a user without it, so the test grants it on `opsdb`.
@@ -24,8 +27,8 @@ hides triggers from a user without it, so the test grants it on `opsdb`.
 Run one module on one flavor (replica block included; `-k` takes the module name):
 
 ```bash
-DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh -k test_round28_integration
-DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh -k test_round28_integration
+DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh -k test_round31_integration
+DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh -k test_round31_integration
 ```
 
 On Windows with Docker inside WSL:

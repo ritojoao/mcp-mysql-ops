@@ -162,15 +162,15 @@ def test_every_tool_with_a_target_parameter_passes_it_on():
     import ast
     from pathlib import Path
 
-    src = Path(server.__file__).read_text(encoding="utf-8")
     missing = []
-    for node in ast.parse(src).body:
-        if isinstance(node, ast.FunctionDef) and any(a.arg == "target" for a in node.args.args):
-            used = [
-                n
-                for n in ast.walk(node)
-                if isinstance(n, ast.Name) and n.id == "target" and isinstance(n.ctx, ast.Load)
-            ]
-            if not used:
-                missing.append(node.name)
+    for path in sorted(Path(server.__file__).parent.glob("*.py")):
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.FunctionDef) and any(a.arg == "target" for a in node.args.args):
+                used = [
+                    n
+                    for n in ast.walk(node)
+                    if isinstance(n, ast.Name) and n.id == "target" and isinstance(n.ctx, ast.Load)
+                ]
+                if not used:
+                    missing.append(node.name)
     assert not missing, f"tools ignore their target argument: {missing}"

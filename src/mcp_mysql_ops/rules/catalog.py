@@ -1572,6 +1572,112 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "Store the key file apart from the data directory with tight permissions and backups, "
         "or move to a key server provider.",
     ),
+    "tls_cert_expired": (
+        "critical",
+        "security",
+        "The server TLS certificate has expired",
+        "Ssl_server_not_after is in the past, so clients that verify the certificate fail to "
+        "connect and the rest get no authenticated encryption.",
+        "SHOW GLOBAL STATUS LIKE 'Ssl_server_not%'; compare Ssl_server_not_after with today.",
+        "Issue a new certificate and install it through ssl_cert, ssl_key and ssl_ca in the "
+        "server config (or the parameter group on a managed service), then restart or reload TLS.",
+    ),
+    "tls_cert_expiring": (
+        "warning",
+        "security",
+        "The server TLS certificate expires soon",
+        "Ssl_server_not_after is within the warning window (30 days by default, key "
+        "tls_cert_expiry_warn_days in MYSQL_FINDINGS_FILE).",
+        "SHOW GLOBAL STATUS LIKE 'Ssl_server_not%'; the finding states the days left.",
+        "Renew the certificate before it expires and install it through the server config (or "
+        "the parameter group on a managed service).",
+    ),
+    "tls_legacy_protocols": (
+        "warning",
+        "security",
+        "Legacy TLS protocol versions are enabled",
+        "tls_version still lists TLSv1 or TLSv1.1, which are deprecated and weak. MySQL 5.7 and "
+        "MariaDB 10.6 defaults include them.",
+        "SHOW GLOBAL VARIABLES LIKE 'tls_version'.",
+        "Limit tls_version to TLSv1.2,TLSv1.3 in the server config after checking that no old "
+        "client library needs TLS 1.0 or 1.1; the change needs a restart.",
+    ),
+    "tls_not_configured": (
+        "info",
+        "security",
+        "TLS is not configured on a network-facing server",
+        "have_ssl is DISABLED, or ssl_cipher and Ssl_server_not_after are empty, while the "
+        "server listens beyond loopback, so traffic and passwords on the wire are clear text.",
+        "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('have_ssl','ssl_cipher','bind_address').",
+        "Provide ssl_cert, ssl_key and ssl_ca in the server config and restart; then consider "
+        "require_secure_transport = ON once every client uses TLS.",
+    ),
+    "gtid_executed_table_bloat": (
+        "warning",
+        "replication",
+        "mysql.gtid_executed is large and not being compressed",
+        "The table has more rows than expected (InnoDB estimate) while "
+        "gtid_executed_compression_period is 0 and the server writes it per transaction "
+        "(binary log or log_replica_updates off), so it grows without bound.",
+        "replication_status, gtid_housekeeping block: rows_estimate, size_bytes and "
+        "compression_period.",
+        "Set gtid_executed_compression_period to a positive value in the server config, or "
+        "enable the binary log with log_replica_updates on the replica.",
+    ),
+    "clone_failed": (
+        "warning",
+        "replication",
+        "The latest clone operation failed",
+        "performance_schema.clone_status shows STATE Failed for the most recent clone within "
+        "the last day (MySQL 8.0.17+ only).",
+        "replication_status, clone block: state, error_no, error_message and age_hours.",
+        "Read the clone error in the donor and recipient error logs, fix the cause and run the "
+        "clone again; do not start the recipient from a half-cloned data directory.",
+    ),
+    "tz_tables_not_loaded": (
+        "info",
+        "config",
+        "Time zone tables are not loaded",
+        "mysql.time_zone_name is empty, so named time zones in SET time_zone and CONVERT_TZ "
+        "fail or return NULL; numeric offsets still work.",
+        "config_review, session_defaults block: time_zone_tables.count (needs SELECT on "
+        "mysql.time_zone_name).",
+        "Load the zoneinfo data once with mysql_tzinfo_to_sql (mariadb-tzinfo-to-sql on "
+        "MariaDB) run by the operator, or use numeric offsets in the applications.",
+    ),
+    "sql_mode_weak": (
+        "warning",
+        "correctness",
+        "sql_mode lacks ONLY_FULL_GROUP_BY on a primary",
+        "On a MySQL 5.7.5+ primary the sql_mode does not include ONLY_FULL_GROUP_BY, so "
+        "GROUP BY queries can return arbitrary values for non-grouped columns. A missing "
+        "STRICT mode is reported as sql_mode_not_strict.",
+        "SELECT @@GLOBAL.sql_mode.",
+        "Add ONLY_FULL_GROUP_BY to sql_mode in the server config after fixing queries that "
+        "rely on the loose behavior.",
+    ),
+    "sql_mode_divergent": (
+        "warning",
+        "replication",
+        "sql_mode differs between source and replica",
+        "A statement valid on the source can fail or behave differently on the replica when "
+        "the sql_mode values differ, which stops or silently skews replication.",
+        "Run config_drift for the source and replica targets; the sql_mode difference is "
+        "marked highlight.",
+        "Align sql_mode through the server config on both sides after deciding which value is "
+        "intended, and restart or set it at runtime as the operator.",
+    ),
+    "charset_server_non_default": (
+        "info",
+        "config",
+        "Server character set or collation differs from the default",
+        "character_set_server or collation_server is not the flavor default (MySQL 8.0+: "
+        "utf8mb4 / utf8mb4_0900_ai_ci; MariaDB 11.6+: utf8mb4 / utf8mb4_uca1400_ai_ci). "
+        "Mixed defaults cause collation mismatch errors in joins and replication.",
+        "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('character_set_server','collation_server').",
+        "Set character_set_server and collation_server to the default in the server config if "
+        "the difference is not deliberate; existing tables keep their own collation.",
+    ),
     "osc_orphan_shadow_table": (
         "warning",
         "schema",

@@ -375,6 +375,60 @@ def heartbeat_findings(rep: dict[str, Any], warn_seconds: float = 30.0) -> list[
     return out
 
 
+GTID_EXECUTED_ROWS_WARN = 50000
+CLONE_FAILED_WINDOW_HOURS = 24
+
+
+def housekeeping_findings(rep: dict[str, Any]) -> list[Finding]:
+    """Findings from the ``gtid_housekeeping`` and ``clone`` blocks of replication_status. Pure."""
+    out: list[Finding] = []
+    g = rep.get("gtid_housekeeping")
+    if isinstance(g, dict) and g.get("available"):
+        rows = g.get("rows_estimate")
+        period = g.get("compression_period")
+        log_bin = str(g.get("log_bin") or "").strip().upper() in ("ON", "1")
+        updates = g.get("log_replica_updates")
+        updates_off = updates is not None and str(updates).strip().upper() in ("OFF", "0")
+        writes_every_trx = not log_bin or updates_off
+        if rows is not None and rows > GTID_EXECUTED_ROWS_WARN and period == 0 and writes_every_trx:
+            out.append(
+                make_finding(
+                    "gtid_executed_table_bloat",
+                    "warning",
+                    "replication",
+                    "mysql.gtid_executed is large and not being compressed",
+                    f"mysql.gtid_executed has about {rows} rows (warning above "
+                    f"{GTID_EXECUTED_ROWS_WARN}) with gtid_executed_compression_period = 0 while "
+                    "binary logging or log_replica_updates is off, so the table gets a row per "
+                    "transaction batch and grows without bound.",
+                    "Set gtid_executed_compression_period to a positive value (1000 is the "
+                    "usual default) in the server config, or enable the binary log with "
+                    "log_replica_updates on the replica; the table shrinks as compression runs.",
+                )
+            )
+    clone = rep.get("clone")
+    latest = clone.get("latest") if isinstance(clone, dict) else None
+    if isinstance(latest, dict) and str(latest.get("state") or "").strip().lower() == "failed":
+        age = latest.get("age_hours")
+        if age is None or age <= CLONE_FAILED_WINDOW_HOURS:
+            err = latest.get("error_no")
+            out.append(
+                make_finding(
+                    "clone_failed",
+                    "warning",
+                    "replication",
+                    "The latest clone operation failed",
+                    f"performance_schema.clone_status shows STATE Failed (error {err}"
+                    + (f": {latest['error_message']}" if latest.get("error_message") else "")
+                    + f") within the last {CLONE_FAILED_WINDOW_HOURS} hours.",
+                    "Read the clone error in the donor and recipient error logs, fix the cause, "
+                    "and run the clone again; do not start the recipient from a half-cloned "
+                    "data directory.",
+                )
+            )
+    return out
+
+
 def _replication_findings(
     rep: dict[str, Any],
     skipped: list[dict[str, str]],
@@ -392,6 +446,7 @@ def _replication_findings(
     out += binlog_findings(rep, platform)
     out += heartbeat_findings(rep, heartbeat_warn)
     out += semi_sync_findings(rep.get("semi_sync"))
+    out += housekeeping_findings(rep)
     out += relay_findings(rep.get("relay"))
     replica = rep.get("replica")
     if not isinstance(replica, dict) or _unavailable_reason(replica):

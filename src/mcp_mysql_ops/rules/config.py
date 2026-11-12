@@ -6,6 +6,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
+from ..collectors import tls as tls_posture
 from ..compat import ServerInfo, support_status
 from ._core import _SKIP, GIB, Finding, Rule, _Ctx, _is_on, _mib, _to_float, make_finding
 from .replication import REPLICATION_RULES, managed_binlog_hint
@@ -14,6 +15,14 @@ from .replication import REPLICATION_RULES, managed_binlog_hint
 # Configuration review
 
 CONFIG_VARIABLES = (
+    "time_zone",
+    "default_time_zone",
+    "character_set_server",
+    "collation_server",
+    "tls_version",
+    "have_ssl",
+    "ssl_cipher",
+    "bind_address",
     "innodb_temp_data_file_path",
     "max_heap_table_size",
     "tmp_table_size",
@@ -1227,6 +1236,212 @@ ENCRYPTION_RULES: tuple[tuple[str, Rule], ...] = (
 )
 
 
+# ---------------------------------------------------------------------------
+# TLS server posture (variables and status counters already fetched; text-only advice)
+#
+# Ssl_server_not_after is empty without TLS and absent on RDS and some old releases: no finding
+# then. tls_version has the same name on MySQL 5.7+ and MariaDB; a server without it is skipped.
+
+TLS_CERT_EXPIRY_WARN_DAYS = 30
+_TLS_CONFIG_HINT = "in the server config (or the parameter group on a managed service)"
+
+
+def _tls_cert_expired(c: _Ctx) -> Any:
+    days = tls_posture.cert_days_left(c.status)
+    if days is None:
+        return _SKIP
+    if days >= 0:
+        return None
+    return make_finding(
+        "tls_cert_expired",
+        "critical",
+        "security",
+        "The server TLS certificate has expired",
+        f"Ssl_server_not_after is {c.status.get('Ssl_server_not_after')} "
+        f"({-days} day(s) ago). Clients that verify the certificate fail to connect, and clients "
+        "that do not verify it get no real protection.",
+        f"Issue a new certificate and install it {_TLS_CONFIG_HINT} (ssl_cert, ssl_key, "
+        "ssl_ca), then restart or reload TLS on the server; clients that pin the CA keep working "
+        "when the same CA signs the new certificate.",
+    )
+
+
+def _tls_cert_expiring(c: _Ctx) -> Any:
+    days = tls_posture.cert_days_left(c.status)
+    if days is None:
+        return _SKIP
+    if days < 0 or days > TLS_CERT_EXPIRY_WARN_DAYS:
+        return None
+    return make_finding(
+        "tls_cert_expiring",
+        "warning",
+        "security",
+        "The server TLS certificate expires soon",
+        f"Ssl_server_not_after is {c.status.get('Ssl_server_not_after')}: {days} day(s) left "
+        f"(warning at {TLS_CERT_EXPIRY_WARN_DAYS:g} days).",
+        f"Renew the certificate before it expires and install it {_TLS_CONFIG_HINT}; "
+        "put the expiry date in your certificate calendar.",
+    )
+
+
+def _tls_legacy(c: _Ctx) -> Any:
+    if not c.has("tls_version"):
+        return _SKIP
+    legacy = tls_posture.legacy_protocols(c.v["tls_version"])
+    if not legacy:
+        return None
+    return make_finding(
+        "tls_legacy_protocols",
+        "warning",
+        "security",
+        "Legacy TLS protocol versions are enabled",
+        f"tls_version = {c.v['tls_version']}; {', '.join(legacy)} is deprecated and weak.",
+        f"Limit tls_version to TLSv1.2,TLSv1.3 {_TLS_CONFIG_HINT}, after checking that no "
+        "old client library still needs TLS 1.0 or 1.1; the change needs a restart.",
+    )
+
+
+def _tls_not_configured(c: _Ctx) -> Any:
+    have_ssl = c.v.get("have_ssl")
+    cipher = c.v.get("ssl_cipher")
+    if have_ssl is None and cipher is None:
+        return _SKIP
+    if tls_posture.loopback_only(c.v.get("bind_address")):
+        return None
+    disabled = str(have_ssl or "").strip().upper() == "DISABLED"
+    # ssl_cipher is empty by default even when TLS works (auto-generated certificates); an empty
+    # Ssl_server_not_after counter next to it confirms TLS is off. Missing counter: unknown.
+    counter = c.status.get("Ssl_server_not_after")
+    no_cert = counter is not None and not str(counter).strip()
+    cipher_empty = cipher is not None and not str(cipher).strip()
+    if not disabled and not (cipher_empty and no_cert):
+        return None
+    return make_finding(
+        "tls_not_configured",
+        "info",
+        "security",
+        "TLS is not configured on a network-facing server",
+        "The server listens beyond loopback but has no TLS certificate loaded "
+        f"(have_ssl = {have_ssl or 'n/a'}, ssl_cipher empty), so client traffic and "
+        "passwords on the wire are not encrypted.",
+        f"Provide ssl_cert, ssl_key and ssl_ca {_TLS_CONFIG_HINT} and restart; then consider "
+        "require_secure_transport = ON once every client connects with TLS.",
+    )
+
+
+TLS_RULES: tuple[tuple[str, Rule], ...] = (
+    ("tls_cert_expired", _tls_cert_expired),
+    ("tls_cert_expiring", _tls_cert_expiring),
+    ("tls_legacy_protocols", _tls_legacy),
+    ("tls_not_configured", _tls_not_configured),
+)
+
+
+# ---------------------------------------------------------------------------
+# Session defaults: time zone tables, sql_mode and character set defaults (text-only advice)
+#
+# sql_mode without STRICT_TRANS_TABLES / STRICT_ALL_TABLES is already reported as
+# sql_mode_not_strict; sql_mode_weak covers the part that rule does not: ONLY_FULL_GROUP_BY missing
+# on a MySQL primary. Divergence between source and replica is sql_mode_divergent (config_drift).
+
+_TZ_OFFSET = re.compile(r"^[+-]\d{1,2}:\d{2}$")
+
+# Server defaults per flavor: (first version, character_set_server, collation_server).
+# MySQL 5.7 and MariaDB before 11.6 default to latin1, so nothing is compared there.
+_CHARSET_DEFAULTS: dict[str, tuple[tuple[int, int, int], str, str]] = {
+    "mysql": ((8, 0, 0), "utf8mb4", "utf8mb4_0900_ai_ci"),
+    "mariadb": ((11, 6, 0), "utf8mb4", "utf8mb4_uca1400_ai_ci"),
+}
+
+
+def _tz_tables_not_loaded(c: _Ctx) -> Any:
+    tz = c.tz_tables
+    if not tz or not tz.get("available") or tz.get("count") is None:
+        return _SKIP
+    if tz["count"] > 0:
+        return None
+    configured = ""
+    for name in ("default_time_zone", "time_zone"):
+        value = str(c.v.get(name) or "").strip()
+        if value and value.upper() != "SYSTEM":
+            configured = value
+            break
+    if configured and not _TZ_OFFSET.match(configured):
+        detail = (
+            f"time_zone is the named zone '{configured}' but mysql.time_zone_name is empty, so "
+            "the server cannot resolve it and SET time_zone or CONVERT_TZ with zone names "
+            "fails or returns NULL."
+        )
+    else:
+        detail = (
+            "mysql.time_zone_name is empty, so CONVERT_TZ(..., 'Europe/Berlin') and "
+            "SET time_zone = 'Europe/Berlin' return NULL or fail; offsets such as '+01:00' "
+            "still work."
+        )
+    return make_finding(
+        "tz_tables_not_loaded",
+        "info",
+        "config",
+        "Time zone tables are not loaded",
+        detail,
+        "Load the zoneinfo data once with the server's tzinfo loader (mysql_tzinfo_to_sql, "
+        "mariadb-tzinfo-to-sql on MariaDB) run by the operator, or use numeric offsets in the "
+        "applications. Managed services usually load the tables for you.",
+    )
+
+
+def _sql_mode_weak(c: _Ctx) -> Any:
+    if c.info.is_mariadb or not c.info.at_least(5, 7, 5) or not c.has("sql_mode"):
+        return _SKIP
+    if not c.role or c.role.get("replica") is not False:
+        return _SKIP  # only a primary: a replica must follow its source
+    modes = {m.strip().upper() for m in str(c.v["sql_mode"]).split(",")}
+    if "ONLY_FULL_GROUP_BY" in modes:
+        return None
+    return make_finding(
+        "sql_mode_weak",
+        "warning",
+        "correctness",
+        "sql_mode lacks ONLY_FULL_GROUP_BY on a primary",
+        f"sql_mode = '{c.v['sql_mode']}': GROUP BY queries may return an arbitrary value for "
+        "non-grouped columns instead of failing.",
+        "Add ONLY_FULL_GROUP_BY back to sql_mode (the default since MySQL 5.7.5) in the server "
+        "config after fixing the queries that rely on the loose behavior; test on a replica "
+        "or staging first.",
+    )
+
+
+def _charset_default_mismatch(c: _Ctx) -> Any:
+    entry = _CHARSET_DEFAULTS.get("mariadb" if c.info.is_mariadb else "mysql")
+    if entry is None or not c.info.at_least(*entry[0]) or not c.has("character_set_server"):
+        return _SKIP
+    _first, charset, collation = entry
+    have_cs = str(c.v["character_set_server"]).strip().lower()
+    have_co = str(c.v.get("collation_server") or "").strip().lower()
+    if have_cs == charset and (not have_co or have_co == collation):
+        return None
+    flavor = "MariaDB" if c.info.is_mariadb else "MySQL"
+    return make_finding(
+        "charset_server_non_default",
+        "info",
+        "config",
+        "Server character set or collation differs from the default",
+        f"character_set_server = {have_cs}, collation_server = {have_co or 'n/a'}; the "
+        f"{flavor} {c.info.version_str} default is {charset} / {collation}. Mixed defaults "
+        "across servers or schemas cause collation mismatch errors in joins and replication.",
+        "If the difference is deliberate, suppress this finding. Otherwise set "
+        f"character_set_server = {charset} and collation_server = {collation} in the server "
+        "config for new schemas; existing tables keep their own collation until converted.",
+    )
+
+
+SESSION_DEFAULT_RULES: tuple[tuple[str, Rule], ...] = (
+    ("tz_tables_not_loaded", _tz_tables_not_loaded),
+    ("sql_mode_weak", _sql_mode_weak),
+    ("charset_server_non_default", _charset_default_mismatch),
+)
+
+
 # Rules whose advice (edit the server config, set super_read_only, ...) cannot be followed on a
 # managed service; they are reported under skipped_checks, not as findings.
 MANAGED_INAPPLICABLE_RULES = frozenset(
@@ -1250,16 +1465,26 @@ def run_config_rules(
     skipped: list[dict[str, str]] | None = None,
     plugins: dict[str, Any] | None = None,
     encryption: dict[str, Any] | None = None,
+    tz_tables: dict[str, Any] | None = None,
 ) -> tuple[list[Finding], list[str]]:
     """Return (findings, ids of the rules that could be evaluated on this server).
 
     ``role`` ({"replica": bool|None, "source": bool|None}) enables the replication rules; without
     it they are skipped. ``status`` only feeds the write-rate check of binlog_row_image.
     """
-    ctx = _Ctx(variables, info, user_data_bytes, role, status, platform, plugins, encryption)
+    ctx = _Ctx(
+        variables, info, user_data_bytes, role, status, platform, plugins, encryption, tz_tables
+    )
     findings: list[Finding] = []
     checked: list[str] = []
-    for rule_id, rule in (*CONFIG_RULES, *PLUGIN_RULES, *ENCRYPTION_RULES, *REPLICATION_RULES):
+    for rule_id, rule in (
+        *CONFIG_RULES,
+        *PLUGIN_RULES,
+        *ENCRYPTION_RULES,
+        *TLS_RULES,
+        *SESSION_DEFAULT_RULES,
+        *REPLICATION_RULES,
+    ):
         if ctx.managed and rule_id in MANAGED_INAPPLICABLE_RULES:
             if skipped is not None:
                 skipped.append(
@@ -1502,22 +1727,30 @@ def compare_variables(
         if all(_drift_equal(first, per[t]) for t in names[1:]):
             continue
         kind = "drift"
+        highlight = var == "sql_mode" and _source_replica_split({"values": per}, roles)
         if var in DRIFT_ROLE_EXPECTED:
             on = [t for t in names if _is_on(per[t])]
             if on and all((roles.get(t) or {}).get("replica") is True for t in on):
                 kind = "expected"
-        differences.append(
-            {
-                "variable": var,
-                "kind": kind,
-                "values": {t: _drift_shown(var, per[t]) for t in names},
-            }
-        )
+        entry: dict[str, Any] = {
+            "variable": var,
+            "kind": kind,
+            "values": {t: _drift_shown(var, per[t]) for t in names},
+        }
+        if highlight:
+            entry["highlight"] = "sql_mode differs between source and replica"
+        differences.append(entry)
     return {
         "differences": differences,
         "ignored_count": ignored,
         "partial_count": len(union - common),
     }
+
+
+def _source_replica_split(item: dict[str, Any], roles: dict[str, dict[str, Any] | None]) -> bool:
+    """True when the differing variable is on at least one replica and one non-replica target."""
+    flags = {(roles.get(t) or {}).get("replica") for t in item["values"]}
+    return True in flags and False in flags
 
 
 def _packet_drift(item: dict[str, Any], roles: dict[str, dict[str, Any] | None]) -> bool:
@@ -1532,7 +1765,9 @@ def drift_findings(
     differences: Sequence[dict[str, Any]], roles: dict[str, dict[str, Any] | None]
 ) -> list[Finding]:
     """Advisor findings for ``compare_variables`` output: a warning per drifted critical
-    variable (and max_allowed_packet smaller on a replica), one info for the rest."""
+    variable (and max_allowed_packet smaller on a replica), one info for the rest. A sql_mode
+    that differs between a source and a replica also gets ``sql_mode_divergent`` next to the
+    generic ``config_drift_sql_mode``."""
     out: list[Finding] = []
     others: list[str] = []
     for item in differences:
@@ -1540,6 +1775,19 @@ def drift_findings(
             continue
         var = item["variable"]
         shown = ", ".join(f"{t}={v}" for t, v in item["values"].items())
+        if var == "sql_mode" and _source_replica_split(item, roles):
+            out.append(
+                make_finding(
+                    "sql_mode_divergent",
+                    "warning",
+                    "replication",
+                    "sql_mode differs between source and replica",
+                    f"sql_mode: {shown}.",
+                    "A statement valid on the source can fail or behave differently on the "
+                    "replica. Align sql_mode through the server config on both sides after "
+                    "deciding which value is intended.",
+                )
+            )
         if var in DRIFT_CRITICAL:
             out.append(
                 make_finding(
