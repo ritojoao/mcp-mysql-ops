@@ -1410,3 +1410,89 @@ def range_window_item(schema: str, table: str, gap: dict[str, Any] | None) -> di
         "ADD PARTITION.",
         boundary_date=gap.get("boundary_date"),
     )
+
+
+# ---------------------------------------------------------------------------
+# Per-table statistics freshness (table_detail)
+
+STATS_DRIFT_PCT = 25.0  # persisted n_rows vs TABLE_ROWS differing by at least this ...
+STATS_DRIFT_MIN_ROWS = 1000  # ... and by at least this many rows
+STATS_HOT_OPERATIONS = 10000  # table_io_waits_summary_by_table COUNT_STAR since restart
+_STATS_OPTION_RE = re.compile(r"\bstats_(persistent|auto_recalc|sample_pages)=(\S+)", re.I)
+
+
+def parse_stats_options(create_options: Any) -> dict[str, str]:
+    """Per-table STATS_PERSISTENT / STATS_AUTO_RECALC / STATS_SAMPLE_PAGES from CREATE_OPTIONS.
+
+    Absent options are left out (the table follows the server variables). Pure."""
+    return {
+        f"stats_{m.group(1).lower()}": m.group(2)
+        for m in _STATS_OPTION_RE.finditer(str(create_options or ""))
+    }
+
+
+def index_stats_drift(
+    index_stats: Iterable[dict[str, Any]],
+    cardinalities: dict[str, int],
+    now: Any,
+) -> dict[str, Any] | None:
+    """The index whose persisted n_diff_pfx01 differs most from information_schema CARDINALITY,
+    with the age of its mysql.innodb_index_stats row. ``index_stats`` rows: index_name,
+    stat_value, last_update (optional). Pure; None when nothing can be compared."""
+    worst: dict[str, Any] | None = None
+    for r in index_stats:
+        name = str(r.get("index_name"))
+        persisted = _to_float(r.get("stat_value"))
+        current = cardinalities.get(name)
+        if persisted is None or current is None:
+            continue
+        diff = 100.0 * abs(current - persisted) / max(persisted, current, 1)
+        if worst is None or diff > worst["drift_pct"]:
+            last = r.get("last_update")
+            age = None
+            if hasattr(last, "year") and hasattr(now, "year"):
+                age = round((now - last).total_seconds() / 86400, 1)
+            worst = {
+                "index": name,
+                "persisted_distinct": int(persisted),
+                "cardinality": int(current),
+                "drift_pct": round(diff, 1),
+                "last_update": str(last) if last is not None else None,
+                "age_days": age,
+            }
+    return worst
+
+
+def table_stats_drift_findings(
+    freshness: dict[str, Any], io: dict[str, Any] | None
+) -> list[Finding]:
+    """'table_stats_drift' when n_rows is far from TABLE_ROWS on a hot table. Text only."""
+    if not freshness.get("available"):
+        return []
+    drift = freshness.get("rows_drift_pct")
+    diff_rows = freshness.get("rows_diff")
+    if drift is None or diff_rows is None:
+        return []
+    if drift < STATS_DRIFT_PCT or diff_rows < STATS_DRIFT_MIN_ROWS:
+        return []
+    ops = _to_float((io or {}).get("operations")) or 0.0
+    if ops < STATS_HOT_OPERATIONS:
+        return []
+    age = freshness.get("age_days")
+    return [
+        make_finding(
+            "table_stats_drift",
+            "warning",
+            "schema",
+            f"Statistics of {freshness.get('table')} are {drift:g}% away from its row estimate",
+            f"Persisted n_rows is {freshness.get('stats_n_rows')} against TABLE_ROWS "
+            f"{freshness.get('table_rows')}"
+            + (f", last updated {age:g} days ago" if age is not None else "")
+            + f", while the table saw {int(ops)} row operations since restart. "
+            f"innodb_stats_auto_recalc is {freshness.get('auto_recalc_effective')}.",
+            "ANALYZE TABLE refreshes the statistics; it is a metadata-only write (it takes a "
+            "brief metadata lock and samples index pages) and is left to the operator to run in "
+            "a quiet moment. If statistics keep drifting, review innodb_stats_auto_recalc, "
+            "STATS_AUTO_RECALC and STATS_SAMPLE_PAGES for the table.",
+        )
+    ]

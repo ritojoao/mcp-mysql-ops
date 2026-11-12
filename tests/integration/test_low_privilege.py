@@ -63,6 +63,8 @@ def _args(props: dict) -> dict:
         args = {"target_a": "default", "target_b": "default", "schema": "opsdb"}
     if "code" in props:
         args = {"code": "config_sync_binlog"}
+    if "operation" in props:
+        args = {**args, "operation": "add_index"}
     return args
 
 

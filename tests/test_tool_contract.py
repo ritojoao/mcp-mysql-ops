@@ -22,6 +22,7 @@ UNBOUNDED_OK = {
     "schema_diff": "capped by MYSQL_SCHEMA_SCAN_LIMIT and the response budget",
     "upgrade_check": "fixed rule list",
     "config_review": "fixed rule list",
+    "perf_schema_readiness": "fixed instrument groups and consumers",
     "server_info": "fixed fields",
     "server_status": "fixed counters",
     "connection_summary": "aggregates by user and host, capped in SQL",

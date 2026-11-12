@@ -160,3 +160,27 @@ def test_bad_variants_produce_findings():
         if p.id.endswith("-bad"):
             s = profile_session(p)
             assert len(tools.config_review(s)["findings"]) >= 3, p.id
+
+
+# --- perf_schema_readiness advice ------------------------------------------------------------
+
+_STATE_CHANGING = re.compile(r"\b(SET|UPDATE|INSERT|DELETE|TRUNCATE|CALL)\b")
+
+
+def test_readiness_advice_is_text_only_and_flavor_correct(profile):
+    """The readiness advice names startup options and variables only: no statement that changes
+    settings, and nothing MySQL-only on MariaDB (transaction consumers, SET PERSIST)."""
+    s = profile_session(profile)
+    out = tools.perf_schema_readiness(s)
+    report = tools.health_check(s, budget_seconds=0)
+    texts = list(_strings(out)) + [
+        t
+        for f in report["findings"]
+        if str(f["id"]).startswith("perf_schema_")
+        for t in _strings(f)
+    ]
+    for text in texts:
+        assert not _STATE_CHANGING.search(text), text
+        for pattern, why in _forbidden(profile.info):
+            assert not re.search(pattern, text, re.I), f"{why}: {text[:200]}"
+    assert not any(_STATE_CHANGING.search(sql) for sql, _ in s.queries)

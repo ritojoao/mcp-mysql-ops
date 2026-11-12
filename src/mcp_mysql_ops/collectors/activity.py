@@ -551,3 +551,209 @@ def _session_mdl(s: Session, tid: int) -> Any:
         [tid],
         shape,
     )
+
+
+# ---------------------------------------------------------------------------
+# performance_schema readiness: which consumers and instruments are off, and what that costs
+
+# consumer -> tools that lose data when it is disabled
+READINESS_CONSUMER_TOOLS: dict[str, tuple[str, ...]] = {
+    "global_instrumentation": (
+        "top_queries",
+        "query_review",
+        "io_hotspots",
+        "memory_usage",
+        "lock_waits",
+        "account_workload",
+    ),
+    "thread_instrumentation": ("processlist", "session_detail", "memory_usage", "account_workload"),
+    "statements_digest": (
+        "top_queries",
+        "query_review",
+        "explain_digest",
+        "digest_detail",
+        "workload_sample",
+    ),
+    "events_statements_current": ("session_detail", "ddl_progress"),
+    "events_statements_history": ("session_detail", "explain_digest"),
+    "events_statements_history_long": ("explain_digest", "digest_detail"),
+    "events_waits_current": ("session_detail",),
+    "events_stages_current": ("ddl_progress",),
+    "events_transactions_current": ("innodb_metrics", "session_detail"),
+    "events_transactions_history": ("session_detail",),
+    "events_transactions_history_long": ("innodb_metrics",),
+}
+# instrument group -> (description, tools that lose data when it is off)
+READINESS_INSTRUMENT_GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "statement": (
+        "statement/%",
+        ("top_queries", "query_review", "account_workload", "digest_detail", "workload_sample"),
+    ),
+    "wait_io": ("wait/io/table/% and wait/io/file/%", ("io_hotspots", "index_advice")),
+    "metadata_locks": (
+        "wait/lock/metadata/sql/mdl",
+        ("lock_waits", "session_detail", "ddl_progress"),
+    ),
+    "memory": ("memory/%", ("memory_usage",)),
+    "transaction": ("transaction", ("innodb_metrics",)),
+    "stage_alter": ("stage/innodb/alter%", ("ddl_progress",)),
+}
+_READINESS_INSTRUMENTS_SQL = """SELECT CASE
+         WHEN NAME LIKE 'statement/%' THEN 'statement'
+         WHEN NAME LIKE 'wait/io/table/%' OR NAME LIKE 'wait/io/file/%' THEN 'wait_io'
+         WHEN NAME = 'wait/lock/metadata/sql/mdl' THEN 'metadata_locks'
+         WHEN NAME LIKE 'memory/%' THEN 'memory'
+         WHEN NAME = 'transaction' THEN 'transaction'
+         WHEN NAME LIKE 'stage/innodb/alter%' THEN 'stage_alter'
+       END AS grp, COUNT(*) AS total, SUM(ENABLED = 'YES') AS enabled
+       FROM performance_schema.setup_instruments
+       WHERE NAME LIKE 'statement/%' OR NAME LIKE 'wait/io/table/%' OR NAME LIKE 'wait/io/file/%'
+          OR NAME = 'wait/lock/metadata/sql/mdl' OR NAME LIKE 'memory/%' OR NAME = 'transaction'
+          OR NAME LIKE 'stage/innodb/alter%'
+       GROUP BY grp"""
+_READINESS_DIGEST_SQL = """SELECT COUNT(*) AS digest_rows,
+       COALESCE(SUM(CASE WHEN DIGEST IS NULL THEN COUNT_STAR END), 0) AS overflow_count,
+       COALESCE(SUM(COUNT_STAR), 0) AS total_count
+       FROM performance_schema.events_statements_summary_by_digest"""
+_READINESS_TRUNCATED_SQL = (
+    "SELECT COUNT(*) AS n FROM performance_schema.events_statements_summary_by_digest "
+    "WHERE DIGEST_TEXT IS NOT NULL AND LENGTH(DIGEST_TEXT) >= %s"
+)
+# digest text is cut a few bytes short of performance_schema_max_digest_length
+DIGEST_TRUNCATION_SLACK = 8
+_READINESS_VARS = (
+    "performance_schema_max_digest_length",
+    "performance_schema_digests_size",
+    "performance_schema_max_sql_text_length",
+)
+
+
+def _all_perf_schema_tools() -> list[str]:
+    names: set[str] = set()
+    for consumer_tools in READINESS_CONSUMER_TOOLS.values():
+        names.update(consumer_tools)
+    for _, group_tools in READINESS_INSTRUMENT_GROUPS.values():
+        names.update(group_tools)
+    return sorted(names)
+
+
+def _msg(exc: Exception) -> str:
+    return str(exc.args[-1]) if exc.args else str(exc)
+
+
+def _opt_int(variables: dict[str, Any], name: str) -> int | None:
+    return int(_num(variables[name])) if name in variables else None
+
+
+def perf_schema_readiness(s: Session) -> dict[str, Any]:
+    """Instrumentation and consumer coverage: performance_schema ON/OFF, disabled consumers and
+    key instrument groups with the tools that lose data because of each, digest text truncation
+    and overflow, and the Performance_schema_*_lost counters. Read only; settings are never
+    changed and no statement that changes them is produced."""
+    on = _perf_schema_on(s)
+    result: dict[str, Any] = {"available": True, "performance_schema": on}
+    if not on:
+        result["note"] = (
+            "performance_schema is OFF; every tool that reads it reports unavailable. "
+            "The server config needs performance_schema = ON and a restart."
+        )
+        result["degraded_tools"] = {
+            t: ["performance_schema is OFF"] for t in _all_perf_schema_tools()
+        }
+        return result
+    skipped: list[dict[str, str]] = []
+    degraded: dict[str, list[str]] = {}
+
+    def degrade(names: tuple[str, ...], why: str) -> None:
+        for t in names:
+            degraded.setdefault(t, []).append(why)
+
+    try:
+        rows = s.all("SELECT NAME, ENABLED FROM performance_schema.setup_consumers")
+        present = {str(r["NAME"]).lower(): str(r["ENABLED"]).upper() == "YES" for r in rows}
+        disabled = []
+        for name, consumer_tools in READINESS_CONSUMER_TOOLS.items():
+            if name in present and not present[name]:
+                disabled.append({"name": name, "needed_by": list(consumer_tools)})
+                degrade(consumer_tools, f"consumer {name} is disabled")
+        result["consumers"] = {
+            "checked": len([n for n in READINESS_CONSUMER_TOOLS if n in present]),
+            "disabled": disabled,
+        }
+    except pymysql.err.MySQLError as exc:
+        skipped.append({"check": "consumers", "reason": f"setup_consumers: {_msg(exc)}"})
+    try:
+        groups = []
+        for r in s.all(_READINESS_INSTRUMENTS_SQL):
+            grp = str(r.get("grp"))
+            if grp not in READINESS_INSTRUMENT_GROUPS:
+                continue
+            label, group_tools = READINESS_INSTRUMENT_GROUPS[grp]
+            total, enabled = int(_num(r.get("total"))), int(_num(r.get("enabled")))
+            off = total - enabled
+            # memory/% has mixed defaults (5.7 enables few); only "none enabled" counts as off
+            bad = enabled == 0 if grp == "memory" else off > 0
+            groups.append(
+                {
+                    "group": grp,
+                    "instruments": label,
+                    "total": total,
+                    "enabled": enabled,
+                    "disabled": off,
+                    "needed_by": list(group_tools),
+                    "ok": not bad,
+                }
+            )
+            if bad:
+                degrade(group_tools, f"{off} of {total} {label} instruments are disabled")
+        groups.sort(key=lambda g: str(g["group"]))
+        result["instruments"] = {"groups": groups}
+    except pymysql.err.MySQLError as exc:
+        skipped.append({"check": "instruments", "reason": f"setup_instruments: {_msg(exc)}"})
+    variables: dict[str, Any] = {}
+    try:
+        for r in s.all("SHOW GLOBAL VARIABLES LIKE 'performance_schema%'"):
+            if str(r.get("Variable_name")).lower() in _READINESS_VARS:
+                variables[str(r["Variable_name"]).lower()] = r.get("Value")
+    except pymysql.err.MySQLError as exc:
+        skipped.append({"check": "variables", "reason": _msg(exc)})
+    max_len = _opt_int(variables, "performance_schema_max_digest_length")
+    digest: dict[str, Any] = {
+        "max_digest_length": max_len,
+        "digests_size": _opt_int(variables, "performance_schema_digests_size"),
+    }
+    try:
+        row = s.one(_READINESS_DIGEST_SQL) or {}
+        total_count = int(_num(row.get("total_count")))
+        overflow = int(_num(row.get("overflow_count")))
+        digest["digest_rows"] = int(_num(row.get("digest_rows")))
+        digest["overflow_count"] = overflow
+        digest["overflow_pct"] = round(100.0 * overflow / total_count, 1) if total_count else 0.0
+        if max_len:
+            t = s.one(_READINESS_TRUNCATED_SQL, [max(1, max_len - DIGEST_TRUNCATION_SLACK)]) or {}
+            digest["truncated_digests"] = int(_num(t.get("n")))
+        if overflow:
+            degrade(
+                ("top_queries", "query_review"),
+                "digest table is full; new statements are counted under a NULL digest",
+            )
+    except pymysql.err.MySQLError as exc:
+        skipped.append(
+            {"check": "digest", "reason": f"events_statements_summary_by_digest: {_msg(exc)}"}
+        )
+    result["digest"] = digest
+    try:
+        lost: dict[str, int] = {}
+        for r in s.all("SHOW GLOBAL STATUS LIKE 'Performance_schema%lost'"):
+            name = str(r.get("Variable_name", ""))
+            if name.startswith("Performance_schema") and name.endswith("_lost"):
+                value = int(_num(r.get("Value")))
+                if value > 0:
+                    lost[name] = value
+        result["lost_counters"] = dict(sorted(lost.items()))
+    except pymysql.err.MySQLError as exc:
+        skipped.append({"check": "lost_counters", "reason": _msg(exc)})
+    result["degraded_tools"] = dict(sorted(degraded.items()))
+    if skipped:
+        result["skipped_checks"] = skipped
+    return result

@@ -382,6 +382,17 @@ def account_workload(limit: int = 20, target: str | None = None) -> dict[str, An
 
 
 @_tool
+def perf_schema_readiness(target: str | None = None) -> dict[str, Any]:
+    """Instrumentation and consumer coverage review (read only): performance_schema ON/OFF,
+    which consumers (statement history, waits, digests, transactions) and key instrument groups
+    (statement, wait/io, metadata locks, memory, transaction, stage/innodb/alter) are disabled
+    and which tools lose data because of each (degraded_tools), performance_schema_max_digest_length
+    truncation, digest table overflow (the NULL-digest row) and the Performance_schema_*_lost
+    counters. Findings are in health_check. Fix hints are text only; nothing is enabled."""
+    return run(tools.perf_schema_readiness, target=target)
+
+
+@_tool
 def slow_log(
     limit: int = 50,
     since_minutes: int = 60,
@@ -1057,6 +1068,7 @@ TOOL_BLURBS: dict[str, str] = {
     "connection_summary": "connections by user, host and state",
     "client_activity": "connections per account, connect errors vs max_connect_errors",
     "account_workload": "statement load, errors and full scans per account",
+    "perf_schema_readiness": "disabled consumers and instruments, digest overflow, lost counters",
     "long_transactions": "old open transactions",
     "lock_waits": "blocking tree and idle-in-transaction roots",
     "session_detail": "one thread drill-down",
@@ -1133,6 +1145,7 @@ INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "innodb_metrics",
             "io_hotspots",
             "memory_usage",
+            "perf_schema_readiness",
         ),
     ),
     (

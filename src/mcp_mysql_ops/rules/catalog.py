@@ -175,6 +175,58 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "Run account_workload (no_index_pct), then query_review and index_advice.",
         "Add the missing indexes after checking them on a replica; this server never runs DDL.",
     ),
+    "perf_schema_consumers_disabled": (
+        "info",
+        "observability",
+        "performance_schema consumers are disabled",
+        "One or more setup_consumers rows that tools read (statement history, waits, "
+        "transactions, digests) are off, so the tools that depend on them return no data.",
+        "Run perf_schema_readiness: consumers.disabled lists each consumer and degraded_tools "
+        "the tools it affects.",
+        "Enable the consumers in the server config (performance-schema-consumer-* = ON) or in "
+        "setup_consumers as the operator; this server never changes settings.",
+    ),
+    "perf_schema_instruments_disabled": (
+        "info",
+        "observability",
+        "performance_schema instrument groups are disabled",
+        "Statement, wait/io, metadata lock, memory, transaction or stage/innodb/alter "
+        "instruments are partly or fully off, so tools reading them show gaps.",
+        "Run perf_schema_readiness: instruments.groups shows enabled against total per group.",
+        "Enable only the groups the affected tools need (setup_instruments or "
+        "performance-schema-instrument at startup); timing every wait adds overhead.",
+    ),
+    "perf_schema_digest_overflow": (
+        "warning",
+        "observability",
+        "Statement digest table is full",
+        "events_statements_summary_by_digest has no room for new digests, so further "
+        "statements are counted under one NULL-digest row and top_queries cannot see them.",
+        "Run perf_schema_readiness: digest.overflow_count, overflow_pct and digests_size.",
+        "Raise performance_schema_digests_size in the server config and restart, and keep "
+        "statement texts parameterised.",
+    ),
+    "perf_schema_digest_truncated": (
+        "info",
+        "observability",
+        "Statement digests reach performance_schema_max_digest_length",
+        "Digest text is cut at the maximum length, so long statements that differ only past "
+        "it share one digest and the text shown is incomplete.",
+        "Run perf_schema_readiness: digest.truncated_digests and max_digest_length.",
+        "Raise performance_schema_max_digest_length (and max_sql_text_length on MySQL 8) in "
+        "the server config and restart; both increase memory per row.",
+    ),
+    "perf_schema_lost_counters": (
+        "warning",
+        "observability",
+        "performance_schema dropped instrumentation data",
+        "A Performance_schema_*_lost status counter is above zero: a fixed-size table or buffer "
+        "was full and the totals undercount.",
+        "Run perf_schema_readiness: lost_counters, or SHOW GLOBAL STATUS LIKE "
+        "'Performance_schema%lost'.",
+        "Raise the matching performance_schema_*_size variable in the server config and "
+        "restart; the counters reset only at restart.",
+    ),
     # configuration
     "sync_binlog_not_durable": (
         "warning",
@@ -984,6 +1036,17 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "Mismatched types or collations force implicit conversions and make FK changes fail.",
         "Run schema_review (fk_type_mismatch section) or table_detail on the table.",
         "Align the child column with the parent type and collation as a planned ALTER.",
+    ),
+    "table_stats_drift": (
+        "warning",
+        "schema",
+        "Table statistics are far from the row estimate on a hot table",
+        "Persisted InnoDB statistics (mysql.innodb_table_stats n_rows) differ strongly from "
+        "TABLE_ROWS while the table is busy, so the optimizer plans with stale numbers.",
+        "Run table_detail on the table: stats_freshness (rows_drift_pct, age_days, "
+        "worst_drift_index, auto_recalc_effective, table_options) and io.operations.",
+        "ANALYZE TABLE is a metadata-only write left to the operator; check "
+        "innodb_stats_auto_recalc and the per-table STATS_* options.",
     ),
     "definer_missing": (
         "warning",

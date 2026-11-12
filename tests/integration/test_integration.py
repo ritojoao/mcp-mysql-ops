@@ -266,6 +266,8 @@ async def test_all_tools_through_mcp(monitor_settings):
                     args = {"target_a": "default", "target_b": "default", "schema": "opsdb"}
                 if "code" in props:
                     args = {"code": "config_sync_binlog"}
+                if "operation" in props:
+                    args = {**args, "operation": "add_index"}
                 res = await client.call_tool(t.name, args, raise_on_error=False)
                 assert not res.is_error, (t.name, res.content)
                 assert res.structured_content is not None or res.content

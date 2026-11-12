@@ -11,31 +11,20 @@ lists them. `tests/integration/VERIFIED.json` is the ledger (module -> flavors t
 Output of `python -I scripts/verification_status.py` (a unit test keeps this block equal to it):
 
 ```text
-test_binlog_events_integration: mariadb:11.8
-test_round22_integration: mariadb:11.8
-test_round25_integration: mysql:8.4, mariadb:11.8
+all verified
 ```
 
-| Module | Features | Ran on | Missing | Source |
-| --- | --- | --- | --- | --- |
-| `test_round22_integration` | `--doctor`, `table_sizes(capacity=true)`, `partition_list` (round 22) | `mysql:8.4` | `mariadb:11.8` | CHANGELOG 0.8.0, Verified |
-| `test_binlog_events_integration` | `binlog_events` (round 23) | `mysql:8.4` | `mariadb:11.8` | CHANGELOG 0.8.0, Verified |
-| `test_round25_integration` | `account_workload`, `digest_detail`, `health_check(format=markdown)`, `ddl_advice` (rounds 24-25) | none | `mysql:8.4`, `mariadb:11.8` | CHANGELOG 0.9.0, Verified |
-
-`test_round25_integration` is written but has not run on either flavor: the preflight (3 GB free on
-`/c`) failed in round 26 (2.6 GB free), so Docker was not started. It is absent from `VERIFIED.json` on
-purpose (the ledger records runs, and the script counts a missing module as unverified on both flavors).
-Nothing here claims a pass.
+Every integration module has run on both `mysql:8.4` and `mariadb:11.8` (ledger dates 2026-11-12).
+Round 25 and 26 modules, `test_round22_integration`, `test_binlog_events_integration` and
+`test_round27_integration` were all run in round 27. Nothing is pending.
 
 ## Commands
 
 Run one module on one flavor (replica block included; `-k` takes the module name):
 
 ```bash
-DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh -k test_round22_integration
-DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh -k test_binlog_events_integration
-DB_IMAGE=mysql:8.4 scripts/test-docker.sh -k test_round25_integration
-DB_IMAGE=mariadb:11.8 scripts/test-docker.sh -k test_round25_integration
+DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh -k test_round27_integration
+DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh -k test_round27_integration
 ```
 
 On Windows with Docker inside WSL:

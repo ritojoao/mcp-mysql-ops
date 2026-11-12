@@ -1,7 +1,8 @@
 {
   "test_binlog_events_integration": {
     "flavors": [
-      "mysql:8.4"
+      "mysql:8.4",
+      "mariadb:11.8"
     ],
     "date": "2026-11-12"
   },
@@ -70,7 +71,29 @@
   },
   "test_round22_integration": {
     "flavors": [
-      "mysql:8.4"
+      "mysql:8.4",
+      "mariadb:11.8"
+    ],
+    "date": "2026-11-12"
+  },
+  "test_round25_integration": {
+    "flavors": [
+      "mysql:8.4",
+      "mariadb:11.8"
+    ],
+    "date": "2026-11-12"
+  },
+  "test_round26_integration": {
+    "flavors": [
+      "mysql:8.4",
+      "mariadb:11.8"
+    ],
+    "date": "2026-11-12"
+  },
+  "test_round27_integration": {
+    "flavors": [
+      "mysql:8.4",
+      "mariadb:11.8"
     ],
     "date": "2026-11-12"
   },

@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-11-12
+
 ### Added
 
 - Replication and binlog filter review: `replication_status` returns a `filters` section
@@ -23,6 +25,53 @@ All notable changes to this project are documented here. The format follows
   `innodb_temp_tablespace_large` (`innodb_metrics`, `health_check`).
 - `fleet_overview(format="markdown")` renders the fleet as a Markdown report
   (`render_fleet_markdown`).
+- `perf_schema_readiness` tool (collector in `collectors/activity.py`, rules in
+  `rules/status.py`): `performance_schema` ON/OFF, disabled consumers and key instrument groups
+  (statement, wait I/O, metadata locks, memory, transaction, InnoDB alter stages) each with the
+  tools that lose data because of it, digest table overflow (NULL-digest share), digest text
+  truncation against `performance_schema_max_digest_length` and the `Performance_schema_*_lost`
+  counters. Findings `perf_schema_consumers_disabled`, `perf_schema_instruments_disabled`,
+  `perf_schema_digest_overflow`, `perf_schema_digest_truncated` and `perf_schema_lost_counters`
+  (catalog and `explain_finding`), run by `health_check` as section `perf_schema_readiness`.
+  Advice is text only; no statement that changes settings is produced or run. Per-check
+  fail-soft on a missing privilege.
+- `table_detail` returns `stats_freshness`: persisted `n_rows` against `TABLE_ROWS`
+  (`rows_drift_pct`), the index with the most `n_diff_pfx01` drift and the age of its
+  `mysql.innodb_index_stats` row, the effective `innodb_stats_auto_recalc` and the per-table
+  `STATS_PERSISTENT` / `STATS_AUTO_RECALC` / `STATS_SAMPLE_PAGES` from `CREATE_OPTIONS`. New
+  finding `table_stats_drift` when drift is large and the table is hot
+  (`table_io_waits_summary_by_table`). `ANALYZE TABLE` is described as a metadata-only write and
+  is never run. MariaDB uses `mysql.innodb_table_stats` where present and reports
+  `available: false` with a reason otherwise.
+- `tests/test_env_docs.py`: every `MYSQL_*` / `MCP_*` variable named in `src/` must appear in
+  `docs/configuration.md`, and no documented variable may be unused.
+
+### Fixed
+
+- `docs/tools.md`: removed a duplicated `account_workload` row from the output limits table.
+- Integration tests that call every tool (`test_integration.py`, `test_low_privilege.py`) now pass
+  the required `operation` argument to `ddl_advice`.
+
+### Verified
+
+Run against live servers (`scripts/test-docker.sh`, `WITH_REPLICA=1`; the ledger is
+`tests/integration/VERIFIED.json`, listed in `docs/VERIFICATION.md`):
+
+- `mysql:8.4` and `mariadb:11.8`: every integration module recorded in `VERIFIED.json` passed on
+  both flavors, including `test_round22_integration` and `test_binlog_events_integration` on
+  `mariadb:11.8`, `test_round25_integration` (`account_workload`, `digest_detail`,
+  `health_check(format="markdown")`, `ddl_advice`), `test_round26_integration` (replication and
+  binlog filters, temporary tablespace) and `test_round27_integration` (`perf_schema_readiness`,
+  `table_detail.stats_freshness`).
+
+NOT verified against a live server:
+
+- The `table_stats_drift` finding and the `perf_schema_readiness` findings that need a degraded
+  server (disabled consumers, full digest table, lost counters): exercised through fake sessions
+  only; the live runs check shape and the healthy case.
+- MySQL 5.7 and MariaDB versions other than 11.8 (fakes only).
+
+Unit suite at the cut: 1469 passed, 98 skipped; ruff and mypy clean.
 
 ## [0.9.0] - 2026-11-12
 
@@ -475,7 +524,8 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.6.0...v0.7.0

@@ -586,6 +586,10 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         findings += account_workload_findings(inputs["account_workload"], skipped)
     if inputs.get("slow_log") is not None:
         findings += slow_log_findings(inputs["slow_log"], skipped)
+    if inputs.get("perf_schema_readiness") is not None:
+        findings += perf_schema_readiness_findings(
+            inputs["perf_schema_readiness"], skipped, inputs.get("info")
+        )
     if variables.get("performance_schema") is not None and not _is_on(
         variables["performance_schema"]
     ):
@@ -617,3 +621,121 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         "server": inputs.get("server") or {},
         "platform": platform,
     }
+
+
+# ---------------------------------------------------------------------------
+# performance_schema readiness (instrumentation and consumer coverage)
+
+READINESS_OVERFLOW_PCT = 1.0  # NULL-digest share of statements that raises the finding
+READINESS_TRUNCATED_MIN = 1  # digests at the length limit before the finding fires
+
+
+def _consumer_option(name: str) -> str:
+    return "performance-schema-consumer-" + name.replace("_", "-") + "=ON"
+
+
+def perf_schema_readiness_findings(
+    ps: dict[str, Any], skipped: list[dict[str, str]], info: ServerInfo | None = None
+) -> list[Finding]:
+    """Findings from perf_schema_readiness(). Pure. Advice is text only: it names startup options
+    and variables for the operator and never contains statements that change settings. With
+    performance_schema OFF the existing perf_schema_off finding covers it."""
+    reason = _unavailable_reason(ps)
+    if reason:
+        skipped.append(_skipped("perf_schema_readiness", reason))
+        return []
+    for item in ps.get("skipped_checks") or []:
+        skipped.append(
+            _skipped(f"perf_schema_readiness.{item.get('check')}", str(item.get("reason")))
+        )
+    if ps.get("performance_schema") is False:
+        return []
+    out: list[Finding] = []
+    disabled = (ps.get("consumers") or {}).get("disabled") or []
+    if disabled:
+        parts = [f"{c['name']} ({', '.join(c['needed_by'])})" for c in disabled]
+        options = ", ".join(_consumer_option(str(c["name"])) for c in disabled[:4])
+        out.append(
+            make_finding(
+                "perf_schema_consumers_disabled",
+                "info",
+                "observability",
+                f"{len(disabled)} performance_schema consumer(s) disabled",
+                "Disabled consumers and the tools that lose data: " + "; ".join(parts) + ".",
+                "To get the data back, an operator enables the consumers in the setup_consumers "
+                f"table or at startup in the server config ({options}). This server never "
+                "changes settings.",
+            )
+        )
+    groups = (ps.get("instruments") or {}).get("groups") or []
+    bad = [g for g in groups if not g.get("ok", True)]
+    if bad:
+        parts = [
+            f"{g['instruments']}: {g['disabled']} of {g['total']} off ({', '.join(g['needed_by'])})"
+            for g in bad
+        ]
+        out.append(
+            make_finding(
+                "perf_schema_instruments_disabled",
+                "info",
+                "observability",
+                f"{len(bad)} performance_schema instrument group(s) partly or fully disabled",
+                "; ".join(parts) + ".",
+                "An operator enables the instruments in the setup_instruments table (ENABLED and "
+                "TIMED) or at startup with performance-schema-instrument in the server config; "
+                "timing every wait adds overhead, so enable only the groups the listed tools need.",
+            )
+        )
+    digest = ps.get("digest") or {}
+    overflow = _to_float(digest.get("overflow_count")) or 0.0
+    pct = _to_float(digest.get("overflow_pct")) or 0.0
+    if overflow > 0 and pct >= READINESS_OVERFLOW_PCT:
+        out.append(
+            make_finding(
+                "perf_schema_digest_overflow",
+                "warning",
+                "observability",
+                f"Statement digest table is full ({pct:g}% of statements under a NULL digest)",
+                f"{int(overflow)} statements were counted in the NULL-digest row because "
+                f"performance_schema_digests_size ({digest.get('digests_size')}) is exhausted; "
+                "top_queries and query_review cannot see them individually.",
+                "Raise performance_schema_digests_size in the server config and restart, or "
+                "truncate events_statements_summary_by_digest as an operator after reading the "
+                "counters. Fewer distinct statement texts (bind parameters instead of literal "
+                "lists) also keeps the table from filling.",
+            )
+        )
+    truncated = int(_to_float(digest.get("truncated_digests")) or 0)
+    if truncated >= READINESS_TRUNCATED_MIN:
+        out.append(
+            make_finding(
+                "perf_schema_digest_truncated",
+                "info",
+                "observability",
+                f"{truncated} statement digest(s) reach performance_schema_max_digest_length",
+                f"Digest text is cut at {digest.get('max_digest_length')} bytes, so long "
+                "statements that differ only after that point share one digest and "
+                "explain_digest sees an incomplete text.",
+                "Raise performance_schema_max_digest_length (and, on MySQL 8, "
+                "performance_schema_max_sql_text_length for the stored sample) in the server "
+                "config and restart; both multiply per-row memory.",
+            )
+        )
+    lost = ps.get("lost_counters") or {}
+    if lost:
+        names = ", ".join(f"{k}={v}" for k, v in lost.items())
+        out.append(
+            make_finding(
+                "perf_schema_lost_counters",
+                "warning",
+                "observability",
+                f"{len(lost)} Performance_schema_*_lost counter(s) above zero",
+                f"{names}. performance_schema dropped instrumentation data because a fixed-size "
+                "table or buffer was full, so its totals undercount.",
+                "Raise the matching performance_schema_*_size variable (for example "
+                "performance_schema_digests_size for digest_lost, "
+                "performance_schema_max_table_handles for table_handles_lost) in the server "
+                "config and restart; the counters reset only at restart.",
+            )
+        )
+    return out

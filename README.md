@@ -120,6 +120,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `connection_summary` | Session counts by user, host, db and command against `max_connections`. |
 | `client_activity` | Connections per account and connect errors per client host. |
 | `account_workload` | Statement load, errors and full scans per account (`user@host`), with findings for a dominant, failing or index-less account. |
+| `perf_schema_readiness` | Which `performance_schema` consumers and instruments are off, which tools lose data because of each, digest truncation and overflow, `*_lost` counters. Text advice only. |
 | `slow_log` | Recent `mysql.slow_log` entries (log_output=TABLE), grouped by redacted statement. |
 | `long_transactions` | Open InnoDB transactions older than a threshold, with history list length. |
 | `lock_waits` | Who blocks whom, with the blocking statement. |
@@ -147,7 +148,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `unused_indexes` | Secondary indexes with zero reads since start. |
 | `schema_review` | Design review: keys, types, fragmentation, stale statistics, partitions. |
 | `ddl_advice` | Before an ALTER: best ALGORITHM and LOCK for the server version, rebuild, replica-lag and metadata-lock risks. Advice only; no DDL is run. |
-| `table_detail` | One table in depth: columns, indexes, size, usage. |
+| `table_detail` | One table in depth: columns, indexes, size, usage, statistics freshness. |
 | `digest_detail` | One digest: all counters, per-schema rows, p50/p95/p99 (MySQL 8.0+), redacted sample and review findings; no EXPLAIN. |
 | `explain_digest` | `EXPLAIN FORMAT=JSON` for a captured digest sample (never caller SQL). |
 | `variables` | Global variables, optionally filtered by pattern. |

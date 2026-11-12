@@ -65,6 +65,7 @@ from .collectors.activity import (
     ddl_progress_fields as ddl_progress_fields,
     ddl_target as ddl_target,
     is_ddl_statement as is_ddl_statement,
+    perf_schema_readiness as perf_schema_readiness,
     processlist as processlist,
     session_detail as session_detail,
 )
@@ -1264,6 +1265,7 @@ HEALTH_SECTIONS = (
     "schema_columns",
     "schema_objects",
     "account_workload",
+    "perf_schema_readiness",
     "clients",
     "slow_log",
     "capacity",
@@ -1411,6 +1413,9 @@ def health_check(
         "schema_objects", lambda: stored_objects_report(s, None, 50, skipped)
     )
     inputs["account_workload"] = gather("account_workload", lambda: account_workload(s, 10))
+    inputs["perf_schema_readiness"] = gather(
+        "perf_schema_readiness", lambda: perf_schema_readiness(s)
+    )
     inputs["clients"] = gather("clients", lambda: client_activity(s, 20))
     inputs["slow_log"] = gather("slow_log", lambda: slow_log(s, 20, 60, 0.0))
     inputs["capacity"] = gather("capacity", lambda: capacity_overview(s))

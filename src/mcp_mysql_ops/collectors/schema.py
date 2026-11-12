@@ -904,7 +904,7 @@ def table_detail(s: Session, schema: str, table: str) -> dict[str, Any]:
                   TABLE_ROWS AS table_rows, DATA_LENGTH AS data_length,
                   INDEX_LENGTH AS index_length, DATA_FREE AS data_free,
                   AUTO_INCREMENT AS auto_increment, CREATE_TIME AS create_time,
-                  UPDATE_TIME AS update_time
+                  UPDATE_TIME AS update_time, CREATE_OPTIONS AS create_options
            FROM information_schema.TABLES
            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s""",
         [schema, table],
@@ -1053,6 +1053,9 @@ def table_detail(s: Session, schema: str, table: str) -> dict[str, Any]:
     else:
         for key in ("io", "lock_waits", "top_digests"):
             out[key] = _unavailable("performance_schema is OFF")
+    out["stats_freshness"] = _guarded(
+        "statistics freshness", lambda: _stats_freshness(s, schema, table, t, rows, stats, out)
+    )
     has_pk = any(r["index_name"] == "PRIMARY" for r in stats)
     s_rows = [
         {
@@ -1089,7 +1092,82 @@ def table_detail(s: Session, schema: str, table: str) -> dict[str, Any]:
     ]
     report = advisor.review_schema(base, [] if has_pk else [base[0]], s_rows, autoinc, 50, s.info)
     out["findings"] = {k: v["items"] for k, v in report.items() if v.get("items")}
+    drift = advisor.table_stats_drift_findings(out["stats_freshness"], out.get("io"))
+    if drift:
+        out["findings"]["table_stats_drift"] = drift
     return out
+
+
+def _stats_freshness(
+    s: Session,
+    schema: str,
+    table: str,
+    head: dict[str, Any],
+    rows: int | None,
+    stats: list[dict[str, Any]],
+    out: dict[str, Any],
+) -> dict[str, Any]:
+    """What table_detail adds on top of innodb_stats: row drift, the index with the most drift,
+    the auto-recalc settings in force and the per-table STATS_* options. Read only; ANALYZE TABLE
+    is never run."""
+    table_stats = out.get("innodb_stats") or {}
+    options = advisor.parse_stats_options(head.get("create_options"))
+    result: dict[str, Any] = {
+        "available": bool(table_stats.get("available")) and bool(table_stats.get("present")),
+        "table": table,
+        "table_rows": rows,
+        "table_options": options,
+    }
+    try:
+        v = s.variables(["innodb_stats_auto_recalc", "innodb_stats_persistent"])
+    except pymysql.err.MySQLError:
+        v = {}
+    auto = str(v.get("innodb_stats_auto_recalc", "")).upper() or None
+    result["innodb_stats_auto_recalc"] = auto
+    result["innodb_stats_persistent"] = str(v.get("innodb_stats_persistent", "")).upper() or None
+    per_table = options.get("stats_auto_recalc")
+    if per_table in ("0", "1"):
+        result["auto_recalc_effective"] = "ON" if per_table == "1" else "OFF"
+        result["auto_recalc_source"] = "table option STATS_AUTO_RECALC"
+    elif per_table == "DEFAULT" or per_table is None:
+        result["auto_recalc_effective"] = auto
+        result["auto_recalc_source"] = "server variable"
+    if not result["available"]:
+        result["reason"] = (
+            table_stats.get("reason")
+            if not table_stats.get("available")
+            else "table has no row in mysql.innodb_table_stats"
+        )
+        return result
+    persisted = table_stats.get("n_rows")
+    if persisted is not None and rows is not None:
+        n = int(_num(persisted))
+        result["stats_n_rows"] = n
+        result["rows_diff"] = abs(rows - n)
+        result["rows_drift_pct"] = round(100.0 * abs(rows - n) / max(rows, n, 1), 1)
+    result["last_update"] = table_stats.get("last_update")
+    result["age_days"] = table_stats.get("age_days")
+    cards = {
+        str(r["index_name"]): int(_num(r["cardinality"]))
+        for r in stats
+        if int(_num(r["seq"])) == 1 and r.get("cardinality") is not None
+    }
+    try:
+        idx_rows = s.all(
+            """SELECT index_name, stat_value, last_update FROM mysql.innodb_index_stats
+               WHERE database_name = %s AND table_name = %s AND stat_name = 'n_diff_pfx01'""",
+            [schema, table],
+        )
+        worst = advisor.index_stats_drift(idx_rows, cards, _server_now(s))
+        if worst:
+            result["worst_drift_index"] = worst
+    except pymysql.err.MySQLError as exc:
+        result["index_stats_note"] = f"mysql.innodb_index_stats not readable: {exc.args[-1]}"
+    result["note"] = (
+        "ANALYZE TABLE would refresh these statistics; it is a metadata-only write and is not "
+        "run by this tool."
+    )
+    return result
 
 
 def _definer_rows(s: Session, sql: str, args: list[Any], object_type: str) -> list[dict[str, Any]]:
