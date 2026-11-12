@@ -28,6 +28,7 @@ UNBOUNDED_OK = {
     "session_detail": "one pid, fixed sections",
     "status_sample": "fixed counter list",
     "ddl_progress": "only in-flight DDL, a handful of rows",
+    "ddl_advice": "one table, fixed advice fields",
     "cluster_status": "one row per cluster member",
     "backup_readiness": "fixed checks",
     "access_check": "one row per configured target",

@@ -417,7 +417,8 @@ def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> di
         f"""SELECT t.TABLE_SCHEMA AS TABLE_SCHEMA, t.TABLE_NAME AS TABLE_NAME,
                    t.ENGINE AS ENGINE, t.TABLE_COLLATION AS TABLE_COLLATION,
                    t.TABLE_ROWS AS TABLE_ROWS, t.DATA_LENGTH AS DATA_LENGTH,
-                   t.INDEX_LENGTH AS INDEX_LENGTH, t.DATA_FREE AS DATA_FREE
+                   t.INDEX_LENGTH AS INDEX_LENGTH, t.DATA_FREE AS DATA_FREE,
+                   t.ROW_FORMAT AS ROW_FORMAT
             FROM information_schema.TABLES t
             WHERE t.TABLE_TYPE = 'BASE TABLE' AND t.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt_t}
             ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME LIMIT {tcap}""",
@@ -458,7 +459,9 @@ def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> di
               AND c.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt_c}
             LIMIT {tcap}""",
     )
+    binlog = s.variables(["log_bin", "binlog_format", "read_only"])
     report = advisor.review_schema(tables, pk_less, stats, autoinc, limit, s.info)
+    report["findings"] = advisor.engine_review_findings(tables, s.info, binlog)
     report.update(_storage_report(s, tables, schema, limit))
     report["partitions"] = _partition_report(s, flt_t, sch_args, limit, notes, schema)
     report["fk_type_mismatch"] = fk_type_mismatch_report(s, schema, limit, skipped)
@@ -475,6 +478,30 @@ def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> di
         "truncation": notes,
         "skipped_checks": skipped,
         **report,
+    }
+
+
+def engine_review(s: Session, schema: str | None = None) -> dict[str, Any]:
+    """Engine and row-format findings for health_check: one information_schema.TABLES scan."""
+    sch_args: list[Any] = list(SYSTEM_SCHEMAS)
+    flt = ""
+    if schema:
+        flt = " AND t.TABLE_SCHEMA = %s"
+        sch_args.append(schema)
+    cap = scan_cap(s, "tables")
+    rows = s.all(
+        f"""SELECT t.TABLE_SCHEMA AS TABLE_SCHEMA, t.TABLE_NAME AS TABLE_NAME,
+                   t.ENGINE AS ENGINE, t.ROW_FORMAT AS ROW_FORMAT
+            FROM information_schema.TABLES t
+            WHERE t.TABLE_TYPE = 'BASE TABLE' AND t.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt}
+            ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME LIMIT {cap}""",
+        sch_args,
+    )
+    binlog = s.variables(["log_bin", "binlog_format", "read_only"])
+    return {
+        "tables_checked": len(rows),
+        "truncated": len(rows) >= cap,
+        "findings": advisor.engine_review_findings(rows, s.info, binlog),
     }
 
 

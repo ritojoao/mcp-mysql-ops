@@ -250,6 +250,118 @@ def _redundant_section(
     return out
 
 
+ENGINE_SYSTEM_SCHEMAS = frozenset({"mysql", "information_schema", "performance_schema", "sys"})
+NON_TRANSACTIONAL_ENGINES = {  # engine (lower case) -> (display name, severity)
+    "myisam": ("MyISAM", "warning"),
+    "aria": ("Aria", "warning"),
+    "memory": ("MEMORY", "info"),
+    "heap": ("MEMORY", "info"),
+    "archive": ("ARCHIVE", "info"),
+    "csv": ("CSV", "info"),
+}
+OLD_ROW_FORMATS = ("redundant", "compact")
+ENGINE_FINDING_SAMPLE = 5  # table names quoted in a finding; the section holds the rest
+
+
+def _table_names(rows: Sequence[dict[str, Any]]) -> str:
+    names = [f"{r['TABLE_SCHEMA']}.{r['TABLE_NAME']}" for r in rows[:ENGINE_FINDING_SAMPLE]]
+    more = len(rows) - len(names)
+    return ", ".join(names) + (f" and {more} more" if more > 0 else "")
+
+
+def engine_review_findings(
+    tables: Sequence[dict[str, Any]],
+    info: ServerInfo | None = None,
+    binlog: dict[str, Any] | None = None,
+) -> list[Finding]:
+    """Engine and row-format findings from information_schema.TABLES rows. Pure.
+
+    ``tables`` rows carry TABLE_SCHEMA, TABLE_NAME, ENGINE and (optionally) ROW_FORMAT.
+    ``binlog`` is ``{"log_bin": ..., "binlog_format": ..., "read_only": ...}`` from the variables;
+    None skips the replication rule. Aria is the MariaDB system-table engine, so it is info-level
+    in system schemas and a warning in user schemas.
+    """
+    out: list[Finding] = []
+    user: list[dict[str, Any]] = []
+    for r in tables:
+        spec = NON_TRANSACTIONAL_ENGINES.get(str(r.get("ENGINE") or "").lower())
+        if spec is None:
+            continue
+        if str(r.get("TABLE_SCHEMA")).lower() in ENGINE_SYSTEM_SCHEMAS:
+            continue  # system tables are the server's own business
+        user.append({**r, "_name": spec[0], "_sev": spec[1]})
+    if user:
+        counts: dict[str, int] = defaultdict(int)
+        for r in user:
+            counts[r["_name"]] += 1
+        worst = "warning" if any(r["_sev"] == "warning" for r in user) else "info"
+        kinds = ", ".join(f"{n} x{c}" for n, c in sorted(counts.items()))
+        out.append(
+            make_finding(
+                "schema_non_innodb_user_tables",
+                worst,
+                "schema",
+                f"{len(user)} user table(s) use a non-transactional engine",
+                f"{kinds}: {_table_names(user)}.",
+                "These engines have no crash recovery or row-level locking (MyISAM and Aria "
+                "lock the whole table on writes). Plan a move to InnoDB per table, rehearsed on a "
+                "replica; ddl_advice(operation='optimize') explains the rebuild cost.",
+            )
+        )
+    modern = info is None or (
+        info.at_least(10, 2, 0) if info.is_mariadb else info.at_least(8, 0, 0)
+    )
+    if modern:
+        old = [
+            r
+            for r in tables
+            if str(r.get("ENGINE") or "").lower() == "innodb"
+            and str(r.get("ROW_FORMAT") or "").lower() in OLD_ROW_FORMATS
+            and str(r.get("TABLE_SCHEMA")).lower() not in ENGINE_SYSTEM_SCHEMAS
+        ]
+        if old:
+            fmts = sorted({str(r["ROW_FORMAT"]).upper() for r in old})
+            out.append(
+                make_finding(
+                    "schema_old_row_format",
+                    "info",
+                    "schema",
+                    f"{len(old)} InnoDB table(s) use the {'/'.join(fmts)} row format",
+                    f"{_table_names(old)}.",
+                    "DYNAMIC is the default row format and stores long columns off page with a "
+                    "smaller on-page footprint. Switch with ALTER TABLE ... ROW_FORMAT=DYNAMIC as "
+                    "a "
+                    "planned operator change (it rebuilds the table; ddl_advice covers the cost).",
+                )
+            )
+    if binlog is not None and user and _is_on_value(binlog.get("log_bin")):
+        replica_hint = (
+            " read_only is on, so this server looks like a replica."
+            if _is_on_value(binlog.get("read_only"))
+            else ""
+        )
+        out.append(
+            make_finding(
+                "schema_myisam_with_replication",
+                "warning",
+                "schema",
+                "Non-transactional tables are written through the binary log",
+                f"log_bin is on (binlog_format = {binlog.get('binlog_format', 'unknown')}) and "
+                f"{len(user)} table(s) are non-transactional: {_table_names(user)}. Their changes "
+                "are not rolled back with a failed transaction and are not crash-safe, so a "
+                f"replica can diverge after a crash or a failed multi-statement transaction."
+                f"{replica_hint}",
+                "Move the tables that take writes to InnoDB; keep MEMORY tables only for data "
+                "that may be lost (they are empty after a restart on every server).",
+            )
+        )
+    return out
+
+
+def _is_on_value(value: Any) -> bool:
+    return str(value).strip().upper() in ("ON", "1", "YES", "TRUE")
+
+
 def review_schema(
     tables: Sequence[dict[str, Any]],
     pk_less: Sequence[dict[str, Any]],
@@ -295,8 +407,14 @@ def review_schema(
         for r in tables
         if r.get("TABLE_COLLATION") and not str(r["TABLE_COLLATION"]).lower().startswith("utf8mb4")
     ]
+    by_engine: dict[str, int] = defaultdict(int)
+    for r in pk_less:
+        by_engine[str(r.get("ENGINE") or "unknown")] += 1
     return {
-        "tables_without_primary_key": section(no_pk),
+        "tables_without_primary_key": {
+            **section(no_pk),
+            "by_engine": dict(sorted(by_engine.items())),
+        },
         "non_innodb_tables": section(non_innodb),
         "redundant_indexes": _redundant_section(find_redundant_indexes(stats), limit, info),
         "non_utf8mb4_tables": {**section(charset), "severity": "info"},

@@ -198,8 +198,9 @@ def health_check(
     counts_by_severity and overall keep covering all of them. sections limits the run to the
     named timings keys (status, variables, replication, backup, innodb, long_transactions,
     lock_waits, ddl_progress, deadlock, cluster, users, access, user_data_size, error_log,
-    query_review, schema_columns, clients, slow_log); the rest are skipped as 'not requested'.
-    slow_log is optional: it runs only when named (it reads mysql.slow_log).
+    query_review, schema_columns, clients, slow_log, capacity, engine_review); the rest are
+    skipped as 'not requested'. slow_log, capacity and engine_review are optional: they run only
+    when named (slow_log reads mysql.slow_log, engine_review scans information_schema.TABLES).
     since_last=true adds a changes block against the previous health_check of the same target in
     this server process: new, resolved and worsened (severity up) findings (matched by code and
     subject) and previous_run_at. A first run returns it empty with a note. The previous finding
@@ -503,6 +504,35 @@ def ddl_progress(target: str | None = None) -> dict[str, Any]:
     listed in skipped_checks, never changed), MariaDB the processlist STAGE/MAX_STAGE/PROGRESS
     columns, 5.7 falls back to processlist state. Advice is text only; nothing is killed."""
     return run(tools.ddl_progress, target=target)
+
+
+@_tool
+def ddl_advice(
+    schema: str,
+    table: str,
+    operation: Literal[
+        "add_column",
+        "add_column_not_null_default",
+        "drop_column",
+        "rename_column",
+        "change_column_type",
+        "add_index",
+        "drop_index",
+        "add_fk",
+        "change_charset",
+        "optimize",
+    ],
+    target: str | None = None,
+) -> dict[str, Any]:
+    """Advice before an ALTER on one table: the best ALGORITHM and LOCK (INSTANT, INPLACE or
+    COPY) for this server version (MySQL 5.7, 8.0, 8.4, MariaDB 10.6+, 11.8), whether the table
+    is rebuilt, and three risks: rebuild cost by table size, replica lag (table size and
+    binlog_format) and metadata-lock queueing (count of long transactions). Reads only what
+    table_detail reads plus binlog_format and long_transactions. It never emits or runs DDL:
+    the answer is advice text, including how to check with ALGORITHM=INSTANT, LOCK=NONE on a
+    replica first. schema and table are bind parameters checked against information_schema.TABLES;
+    an unknown table returns {found: false}. operation selects the change to assess."""
+    return run(tools.ddl_advice, target=target, schema=schema, table=table, operation=operation)
 
 
 @_tool
@@ -969,6 +999,7 @@ TOOL_BLURBS: dict[str, str] = {
     "schema_review": "design, partition, fragmentation, statistics, stored-object definers",
     "table_detail": "one-table drill-down",
     "ddl_progress": "running ALTER/CREATE INDEX with ETA and queued sessions",
+    "ddl_advice": "best ALGORITHM and LOCK for an ALTER, with rebuild, lag and lock risks",
     "innodb_status": "InnoDB engine status sections",
     "replication_status": "lag, GTIDs, errant transactions, binary log use",
     "backup_readiness": "point-in-time recovery, binlog retention, durability, backup source",
@@ -1031,6 +1062,7 @@ INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "unused_indexes",
             "schema_review",
             "table_detail",
+            "ddl_advice",
             "ddl_progress",
             "innodb_status",
         ),

@@ -142,6 +142,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `index_sizes` | Largest InnoDB indexes. |
 | `unused_indexes` | Secondary indexes with zero reads since start. |
 | `schema_review` | Design review: keys, types, fragmentation, stale statistics, partitions. |
+| `ddl_advice` | Before an ALTER: best ALGORITHM and LOCK for the server version, rebuild, replica-lag and metadata-lock risks. Advice only; no DDL is run. |
 | `table_detail` | One table in depth: columns, indexes, size, usage. |
 | `explain_digest` | `EXPLAIN FORMAT=JSON` for a captured digest sample (never caller SQL). |
 | `variables` | Global variables, optionally filtered by pattern. |

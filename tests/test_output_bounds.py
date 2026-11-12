@@ -69,6 +69,7 @@ ARGS: dict[str, Any] = {
     "table": "t",
     "schema": "db",
     "digest": "a" * 32,
+    "operation": "add_index",
 }
 
 # A few columns so rows passed through unchanged are not empty; every other column the code

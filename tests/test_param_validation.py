@@ -42,6 +42,7 @@ BENIGN: dict[str, Any] = {
     "table": "t",
     "schema": "db",
     "digest": "a" * 32,
+    "operation": "add_index",
     "schema_a": "db",
     "schema_b": "db2",
 }

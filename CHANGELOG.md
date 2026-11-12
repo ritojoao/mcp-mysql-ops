@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-12
+
 ### Added
 
 - `health_check(since_last=true)`: a `changes` block (`new`, `resolved`, `worsened`,
@@ -21,6 +23,42 @@ All notable changes to this project are documented here. The format follows
   (executions, share and latency by statement type, read/write ratio), repeated in
   `health_check`.
 - Integration tests for round 22 (doctor, capacity, range partitions) and `binlog_events`.
+- `ddl_advice(schema, table, operation)` tool (collector `collectors/ddl_advice.py`, rules in
+  `rules/ddl.py`): best ALGORITHM and LOCK (INSTANT, INPLACE, COPY) per operation for MySQL 5.7,
+  8.0 (8.0.12, 8.0.28 and 8.0.29 differences), 8.4 and MariaDB 10.6+ and 11.8, table-rebuild
+  risk, replica-lag risk (table size and `binlog_format`) and metadata-lock queue risk (count of
+  long transactions). Reads only what `table_detail` reads plus `binlog_format` and
+  `long_transactions`; it never emits or runs DDL, and the advice says to check with
+  `ALGORITHM=INSTANT, LOCK=NONE` on a replica first.
+- Engine and row-format review: findings `schema_non_innodb_user_tables`,
+  `schema_old_row_format` and `schema_myisam_with_replication` in `schema_review` and in an
+  opt-in `health_check` section `engine_review`. `tables_without_primary_key` gains `by_engine`.
+  No new statement kinds; the tables query also selects `ROW_FORMAT`.
+- Connection saturation: findings `conn_headroom_low`, `conn_max_used_ratio_high`,
+  `thread_cache_miss_high` and `conn_errors_max_connections` in `health_check` and
+  `server_status` (new `connection_saturation` block with thread cache hit %, aborted
+  connects %, `Threads_running` against `innodb_thread_concurrency`). Flavor-safe hints, catalog
+  and `explain_finding` entries.
+- `scripts/record-fixtures.sh` and `scripts/record_fixtures.py`: record real-server traffic
+  (mysql:8.4, then mariadb:11.8, one throwaway container at a time, `--rm`, tmpfs datadir, trap
+  cleanup, preflight on disk and cached images) through a recording `Session` and scrub secrets,
+  hostnames, IPs and SQL literals. `tests/real_fixtures.py` holds `RecordingSession`, `scrub` and
+  `ReplaySession`; `tests/test_real_fixtures.py` replays `health_check`, `schema_review`,
+  `binlog_events`, `table_detail` and `innodb_metrics` from `tests/fixtures/real/<flavor>/`.
+  No fixtures are committed yet: C: had 2.8 GB free (preflight needs 3 GB), so the fixture
+  tests skip when the directory is empty and the recorder, scrubber and replay are tested with
+  a scripted session. Run `scripts/record-fixtures.sh` once disk allows and commit the JSON.
+
+### Verified
+
+- Unit suite `pytest -q`: 1380 passed, 85 skipped (fixture replay tests skip, no fixtures).
+  `ruff check`, `ruff format --check` and `mypy src` clean; wheel builds as 0.8.0 and holds
+  `ddl_advice`; release, doc-links and packaging tests pass. No Docker used.
+- NOT run on MariaDB 11.8: the round 22 and round 23 integration tests (doctor, `table_sizes`
+  capacity, `partition_list`, `binlog_events`). C: had 2.8 GB free, below the 3 GB preflight of
+  `scripts/test-docker.sh`, so no container was started. Only mysql:8.4 ran them (round 22:
+  75 passed, 6 skipped, 1 failed that is fixed in the tests).
+- Real-server fixtures were not recorded for the same reason (see Added).
 
 ## [0.7.0] - 2026-11-12
 
@@ -47,18 +85,6 @@ All notable changes to this project are documented here. The format follows
 
 - Unit suite (`pytest -q`): 1327 passed, 82 skipped (integration tests need Docker).
 - Integration matrix (mysql 5.7/8.0/8.4, mariadb 10.6/11.4) runs in CI on push.
-
-### Verified
-
-- `mypy src`: 0 errors. `ruff check` clean.
-- Unit suite (`pytest -q`): 1329 passed, 82 skipped (final, includes the items above that the
-  0.7.0 section does not cover).
-- Round 22 integration (`scripts/test-docker.sh`, `WITH_REPLICA=0`, `-k integration`):
-  mysql:8.4 75 passed, 6 skipped, 1 failed (the round 22 test left `r22_ranged` behind and
-  `test_schema_review_storage_sections` saw it; the tests now drop their tables).
-  mariadb:11.8 and the final mysql:8.4 re-run were not run: free space on C: measured
-  2.76 GB, below the preflight limit of 3 GB, and `docker image prune -f` plus the builder
-  prune reclaimed 0 B.
 
 ## [0.6.0] - 2026-11-12
 
@@ -378,7 +404,8 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.4.0...v0.5.0

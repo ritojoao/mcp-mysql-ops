@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..compat import detect_platform
+from ..compat import ServerInfo, detect_platform
 from ._core import (
     _RANK,
     Finding,
@@ -35,7 +35,9 @@ from .schema import capacity_findings, fk_mismatch_findings, stored_object_findi
 # Status findings (turns SHOW GLOBAL STATUS counters into structured findings)
 
 
-def status_findings(status: dict[str, Any], variables: dict[str, Any]) -> list[Finding]:
+def status_findings(
+    status: dict[str, Any], variables: dict[str, Any], info: ServerInfo | None = None
+) -> list[Finding]:
     """Structured version of the findings list in tools.summarize_status."""
 
     def g(key: str) -> float:
@@ -124,6 +126,7 @@ def status_findings(status: dict[str, Any], variables: dict[str, Any]) -> list[F
             )
         )
     out += status_counter_findings(status, variables)
+    out += conn_saturation_findings(status, variables, info)
     return out
 
 
@@ -226,6 +229,157 @@ def status_counter_findings(status: dict[str, Any], variables: dict[str, Any]) -
         found = rule(status, variables)
         if found:
             out.append(found)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Connection saturation and thread-cache forecast (counters already in SHOW GLOBAL STATUS)
+
+CONN_HEADROOM_WARN_PCT = 80.0  # Threads_connected / max_connections now
+CONN_HEADROOM_CRIT_PCT = 95.0
+CONN_MAX_USED_INFO_PCT = 70.0  # Max_used_connections / max_connections; from 85% on
+CONN_MAX_USED_PEAK_PCT = 85.0  # status_connections_peak already reports the peak
+THREAD_CACHE_MISS_WARN_PCT = 10.0  # Threads_created / Connections (config_review warns at 1%)
+THREAD_CACHE_MIN_CONNECTIONS = 1000
+CONN_ERRORS_CRIT_COUNT = 100
+CONN_ERRORS_CRIT_PCT = 1.0  # of all connection attempts
+
+
+def _pool_hint(info: ServerInfo | None) -> str:
+    """Thread-pool advice that is valid on the flavor (a pool is not on every server)."""
+    if info is None:
+        return (
+            "MariaDB: thread_handling = pool-of-threads. MySQL 8: the thread pool exists only in "
+            "Enterprise Edition and Percona Server."
+        )
+    if info.is_mariadb:
+        return "Consider thread_handling = pool-of-threads (set in the config, restart required)."
+    return (
+        "A server-side thread pool exists only in MySQL Enterprise Edition and Percona Server; "
+        "on Community use an application or proxy connection pool."
+    )
+
+
+def conn_saturation_summary(status: dict[str, Any], variables: dict[str, Any]) -> dict[str, Any]:
+    """Ratios behind the connection saturation rules; a missing counter yields None. Pure."""
+
+    def g(key: str) -> float | None:
+        return _to_float(status.get(key))
+
+    max_conn = _to_float(variables.get("max_connections"))
+    conns = g("Connections")
+    created = g("Threads_created")
+
+    def pct(num: float | None, den: float | None) -> float | None:
+        return round(num / den * 100, 2) if num is not None and den else None
+
+    tc = _to_float(variables.get("innodb_thread_concurrency"))
+    running = g("Threads_running")
+    miss = pct(created, conns)
+    return {
+        "max_connections": int(max_conn) if max_conn else None,
+        "threads_connected": g("Threads_connected"),
+        "threads_running": running,
+        "headroom_pct": pct(g("Threads_connected"), max_conn),
+        "max_used_pct": pct(g("Max_used_connections"), max_conn),
+        "max_used_connections_time": status.get("Max_used_connections_time"),
+        "innodb_thread_concurrency": int(tc) if tc is not None else None,
+        "threads_running_vs_concurrency": (
+            f"{int(running)} running vs innodb_thread_concurrency {int(tc)}"
+            if running is not None and tc
+            else None
+        ),
+        "aborted_connects_pct": pct(g("Aborted_connects"), conns),
+        "aborted_clients_pct": pct(g("Aborted_clients"), conns),
+        "connection_errors_max_connections": g("Connection_errors_max_connections"),
+        "thread_cache_size": variables.get("thread_cache_size"),
+        "thread_cache_miss_pct": miss,
+        "thread_cache_hit_pct": round(100 - miss, 2) if miss is not None else None,
+        "cpu_hint": "Threads_running well above the CPU core count means queueing on CPU; "
+        "compare with nproc on the host (not readable through SQL).",
+    }
+
+
+def conn_saturation_findings(
+    status: dict[str, Any], variables: dict[str, Any], info: ServerInfo | None = None
+) -> list[Finding]:
+    """Connection headroom, historic peak, thread-cache misses and refused connections. Pure.
+
+    A counter or variable the server lacks skips its rule.
+    """
+    sm = conn_saturation_summary(status, variables)
+    out: list[Finding] = []
+    head = sm["headroom_pct"]
+    if head is not None and head >= CONN_HEADROOM_WARN_PCT:
+        out.append(
+            make_finding(
+                "conn_headroom_low",
+                "critical" if head >= CONN_HEADROOM_CRIT_PCT else "warning",
+                "connections",
+                "Few free connection slots left",
+                f"Threads_connected is {head:.0f}% of max_connections ({sm['max_connections']}); "
+                f"Threads_running = {sm['threads_running']}.",
+                "Find idle or leaking clients with connection_summary and shorten wait_timeout "
+                "or pool sizes before raising max_connections (each connection costs memory). "
+                + _pool_hint(info),
+            )
+        )
+    used = sm["max_used_pct"]
+    if used is not None and CONN_MAX_USED_INFO_PCT <= used < CONN_MAX_USED_PEAK_PCT:
+        when = sm["max_used_connections_time"]
+        out.append(
+            make_finding(
+                "conn_max_used_ratio_high",
+                "info",
+                "connections",
+                "Connection peak has used most of max_connections",
+                f"Max_used_connections is {used:.0f}% of max_connections"
+                + (f", reached at {when}" if when else "")
+                + ".",
+                "Check whether the peak is a recurring burst (pool warm-up, deploys) with "
+                "connection_summary; size max_connections for the real peak plus headroom.",
+            )
+        )
+    miss = sm["thread_cache_miss_pct"]
+    conns = _to_float(status.get("Connections")) or 0.0
+    pooled = str(variables.get("thread_handling", "")).lower() == "pool-of-threads"
+    if (
+        miss is not None
+        and not pooled
+        and conns >= THREAD_CACHE_MIN_CONNECTIONS
+        and miss >= THREAD_CACHE_MISS_WARN_PCT
+    ):
+        out.append(
+            make_finding(
+                "thread_cache_miss_high",
+                "warning",
+                "connections",
+                "Most new connections need a freshly created thread",
+                f"Thread cache hit ratio is {sm['thread_cache_hit_pct']:.1f}% "
+                f"(Threads_created / Connections = {miss:.1f}% over {int(conns)} connections, "
+                f"thread_cache_size = {variables.get('thread_cache_size', 'unknown')}).",
+                "Raise thread_cache_size toward the usual concurrent client count (up to about "
+                "100) or reuse connections with a pool. " + _pool_hint(info),
+            )
+        )
+    refused = sm["connection_errors_max_connections"]
+    if refused:
+        share = refused / conns * 100 if conns else 0.0
+        out.append(
+            make_finding(
+                "conn_errors_max_connections",
+                "critical"
+                if refused >= CONN_ERRORS_CRIT_COUNT or share >= CONN_ERRORS_CRIT_PCT
+                else "warning",
+                "connections",
+                "Connections were refused because max_connections was reached",
+                f"Connection_errors_max_connections = {int(refused)} "
+                f"({share:.2f}% of {int(conns)} attempts).",
+                "Clients got 'Too many connections'. Find the heaviest clients with "
+                "client_activity, cap pool sizes, then raise max_connections only with memory "
+                "headroom. " + _pool_hint(info),
+            )
+        )
     return out
 
 
@@ -337,7 +491,7 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
     platform = inputs.get("platform") or detect_platform(variables)
 
     if inputs.get("status") is not None:
-        findings += status_findings(inputs["status"], variables)
+        findings += status_findings(inputs["status"], variables, inputs.get("info"))
     if inputs.get("info") is not None and variables:
         role = inputs.get("role")
         if role is None and inputs.get("replication") is not None:
@@ -416,6 +570,12 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         findings += stored_object_findings(inputs["schema_objects"], skipped)
     if inputs.get("capacity") is not None:
         findings += capacity_findings(inputs["capacity"], skipped)
+    if inputs.get("engine_review") is not None:
+        reason = _unavailable_reason(inputs["engine_review"])
+        if reason:
+            skipped.append(_skipped("engine_review", reason))
+        else:
+            findings += inputs["engine_review"].get("findings") or []
     if inputs.get("clients") is not None:
         findings += client_findings(inputs["clients"], skipped)
     if inputs.get("slow_log") is not None:

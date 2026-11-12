@@ -1319,6 +1319,88 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "Read the startup error log for the initialisation failure, or remove the plugin from "
         "the configuration if it is not needed.",
     ),
+    # connection saturation and thread cache (health_check, server_status)
+    "conn_headroom_low": (
+        "warning",
+        "connections",
+        "Few free connection slots left",
+        "Threads_connected is at least 80% of max_connections (critical from 95%), so a burst "
+        "of new clients is refused with 'Too many connections'.",
+        "SHOW GLOBAL STATUS LIKE 'Threads_connected'; SELECT @@max_connections; server_status "
+        "reports the ratio under connection_saturation.",
+        "Find idle or leaking clients with connection_summary, shorten wait_timeout or pool "
+        "sizes, then raise max_connections only with memory headroom. A server-side thread pool "
+        "is thread_handling = pool-of-threads on MariaDB; on MySQL 8 it exists only in "
+        "Enterprise Edition and Percona Server.",
+    ),
+    "conn_max_used_ratio_high": (
+        "info",
+        "connections",
+        "Connection peak has used most of max_connections",
+        "Max_used_connections reached 70% to 85% of max_connections since the last restart "
+        "(from 85% status_connections_peak reports it). MySQL 8.0+ also records when in "
+        "Max_used_connections_time.",
+        "SHOW GLOBAL STATUS LIKE 'Max_used_connections%'; SELECT @@max_connections.",
+        "Check whether the peak is a recurring burst (pool warm-up, deploys) and size "
+        "max_connections for the real peak plus headroom.",
+    ),
+    "thread_cache_miss_high": (
+        "warning",
+        "connections",
+        "Most new connections need a freshly created thread",
+        "Threads_created is at least 10% of Connections over 1000 or more connections, so the "
+        "thread cache hit ratio is under 90% (config_review thread_cache_small warns from 1%). "
+        "Not raised with MariaDB thread_handling = pool-of-threads.",
+        "SHOW GLOBAL STATUS LIKE 'Threads_created'; SHOW GLOBAL STATUS LIKE 'Connections'; "
+        "SELECT @@thread_cache_size.",
+        "Raise thread_cache_size toward the usual concurrent client count (up to about 100) or "
+        "reuse connections with a pool.",
+    ),
+    "conn_errors_max_connections": (
+        "warning",
+        "connections",
+        "Connections were refused because max_connections was reached",
+        "Connection_errors_max_connections is above 0: clients received 'Too many "
+        "connections'. Critical from 100 refusals or 1% of attempts.",
+        "SHOW GLOBAL STATUS LIKE 'Connection_errors%'.",
+        "Find the heaviest clients with client_activity, cap pool sizes, then raise "
+        "max_connections only with memory headroom.",
+    ),
+    # engine and row-format review (schema_review, health_check sections=['engine_review'])
+    "schema_non_innodb_user_tables": (
+        "warning",
+        "schema",
+        "User tables use a non-transactional engine",
+        "MyISAM, Aria, MEMORY, ARCHIVE or CSV tables exist outside the system schemas. They "
+        "have no crash recovery and MyISAM and Aria lock the whole table on writes (warning; "
+        "MEMORY, ARCHIVE and CSV alone are info). Aria in system schemas is not reported.",
+        "SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE ENGINE "
+        "IN ('MyISAM','Aria','MEMORY','ARCHIVE','CSV'); schema_review lists them all.",
+        "Plan a move to InnoDB per table with ALTER TABLE ... ENGINE=InnoDB, rehearsed on a "
+        "replica (ddl_advice operation optimize explains the rebuild cost).",
+    ),
+    "schema_old_row_format": (
+        "info",
+        "schema",
+        "InnoDB tables use the REDUNDANT or COMPACT row format",
+        "Both are legacy formats (MySQL 8.0+ and MariaDB 10.2+ default to DYNAMIC). They keep "
+        "long column prefixes on the page and limit index key length.",
+        "SELECT TABLE_SCHEMA, TABLE_NAME, ROW_FORMAT FROM information_schema.TABLES WHERE "
+        "ENGINE = 'InnoDB' AND ROW_FORMAT IN ('Redundant','Compact').",
+        "Switch with ALTER TABLE ... ROW_FORMAT=DYNAMIC as a planned operator change; it "
+        "rebuilds the table, so rehearse it on a replica first.",
+    ),
+    "schema_myisam_with_replication": (
+        "warning",
+        "schema",
+        "Non-transactional tables are written through the binary log",
+        "The binary log is on and non-transactional tables exist. Their changes are not rolled "
+        "back with a failed transaction and are not crash-safe, so a replica can diverge. "
+        "read_only on suggests this server is a replica.",
+        "SELECT @@log_bin, @@binlog_format; schema_review lists the tables.",
+        "Move tables that take writes to InnoDB; keep MEMORY tables only for data that may be "
+        "lost.",
+    ),
 }
 
 CATALOG: dict[str, dict[str, str]] = {}

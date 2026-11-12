@@ -69,6 +69,7 @@ from .collectors.activity import (
 )
 from .collectors.backup import backup_signals as backup_signals
 from .collectors.clients import client_activity as client_activity
+from .collectors.ddl_advice import ddl_advice as ddl_advice
 from .collectors.histograms import (
     histograms_by_column as histograms_by_column,
     parse_timestamp as parse_timestamp,
@@ -192,6 +193,7 @@ from .collectors.schema import (
     _storage_report as _storage_report,
     capacity_overview as capacity_overview,
     column_collation_report as column_collation_report,
+    engine_review as engine_review,
     fk_type_mismatch_report as fk_type_mismatch_report,
     index_sizes as index_sizes,
     schema_review as schema_review,
@@ -292,7 +294,10 @@ def _human_duration(seconds: int) -> str:
 
 
 def summarize_status(
-    status: dict[str, Any], variables: dict[str, Any], deadlocks: int | None = None
+    status: dict[str, Any],
+    variables: dict[str, Any],
+    deadlocks: int | None = None,
+    info: Any = None,
 ) -> dict[str, Any]:
     """Turn raw SHOW GLOBAL STATUS counters into ratios plus findings. Pure function.
 
@@ -359,15 +364,29 @@ def summarize_status(
         },
     }
 
-    findings = [f["detail"] for f in advisor.status_findings(status, variables)]
+    findings = [f["detail"] for f in advisor.status_findings(status, variables, info)]
     summary["findings"] = findings
+    saturation = advisor.conn_saturation_summary(status, variables)
+    saturation["findings"] = [
+        {k: f[k] for k in ("id", "severity", "title", "detail", "recommendation")}
+        for f in advisor.conn_saturation_findings(status, variables, info)
+    ]
+    summary["connection_saturation"] = saturation
     return summary
 
 
 def server_status(s: Session, pattern: str | None = None) -> dict[str, Any]:
     status = s.status()
-    variables = s.variables(["max_connections", "table_open_cache"])
-    result = summarize_status(status, variables, deadlocks=_deadlock_count(s, status))
+    variables = s.variables(
+        [
+            "max_connections",
+            "table_open_cache",
+            "thread_cache_size",
+            "thread_handling",
+            "innodb_thread_concurrency",
+        ]
+    )
+    result = summarize_status(status, variables, deadlocks=_deadlock_count(s, status), info=s.info)
     if pattern:
         rows = s.all("SHOW GLOBAL STATUS LIKE %s", [pattern])
         result["matching_counters"] = {r["Variable_name"]: r["Value"] for r in rows}
@@ -1221,12 +1240,16 @@ HEALTH_SECTIONS = (
     "clients",
     "slow_log",
     "capacity",
+    "engine_review",
 )
-OPT_IN_HEALTH_SECTIONS = frozenset({"slow_log", "capacity"})  # run only when named in ``sections``
+OPT_IN_HEALTH_SECTIONS = frozenset(
+    {"slow_log", "capacity", "engine_review"}
+)  # run only when named in ``sections``
 NOT_REQUESTED_REASON = "not requested"
 OPT_IN_REASONS = {
     "slow_log": "optional: request it with sections=['slow_log']",
     "capacity": "optional: request it with sections=['capacity']",
+    "engine_review": "optional: request it with sections=['engine_review']",
 }
 
 
@@ -1305,7 +1328,7 @@ def health_check(
         "variables",
         lambda: s.variables(
             tuple(advisor.CONFIG_VARIABLES)
-            + ("table_open_cache", "innodb_max_dirty_pages_pct")
+            + ("table_open_cache", "innodb_max_dirty_pages_pct", "innodb_thread_concurrency")
             + PLATFORM_VARIABLES
         ),
         as_input=False,
@@ -1357,6 +1380,7 @@ def health_check(
     inputs["clients"] = gather("clients", lambda: client_activity(s, 20))
     inputs["slow_log"] = gather("slow_log", lambda: slow_log(s, 20, 60, 0.0))
     inputs["capacity"] = gather("capacity", lambda: capacity_overview(s))
+    inputs["engine_review"] = gather("engine_review", lambda: engine_review(s))
     inputs["heartbeat_warn_seconds"] = getattr(s, "heartbeat_warn_seconds", 30.0)
     inputs["skipped_checks"] = skipped
     report = advisor.evaluate_health(inputs)
