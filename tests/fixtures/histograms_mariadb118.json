@@ -1,0 +1,9 @@
+{
+  "comment": "Row shape of the MariaDB 11.8 query on mysql.column_stats (hist_type, hist_size).",
+  "rows": [
+    {"table_schema": "app", "table_name": "orders", "column_name": "status",
+     "histogram_type": "JSON_HB", "buckets": 254},
+    {"table_schema": "app", "table_name": "orders", "column_name": "amount",
+     "histogram_type": "DOUBLE_PREC_HB", "buckets": 64}
+  ]
+}

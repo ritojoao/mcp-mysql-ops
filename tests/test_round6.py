@@ -665,6 +665,7 @@ def td_session(info=MYSQL84, head=(HEAD,), perf=1, extra=()):
         info,
         [
             *extra,
+            ("COLUMN_STATISTICS|mysql.column_stats", []),
             ("information_schema.TABLES", list(head)),
             (
                 "information_schema.COLUMNS",

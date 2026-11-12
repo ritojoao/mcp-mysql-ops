@@ -146,6 +146,15 @@ def connection_summary() -> dict[str, Any]:
 
 
 @_tool
+def client_activity(limit: int = 20) -> dict[str, Any]:
+    """Connections per account (performance_schema.accounts), connect errors per client host
+    (host_cache: blocked hosts, distance to max_connect_errors), per-account status counters
+    (MySQL) and global Aborted_connects / Connection_errors_*. Sources that are missing or
+    disabled are listed in skipped_checks. Host names are sensitive."""
+    return run(tools.client_activity, limit=limit)
+
+
+@_tool
 def long_transactions(min_seconds: int = 60, limit: int = 50) -> dict[str, Any]:
     """Open InnoDB transactions older than min_seconds, with their session and InnoDB
     history list length (purge lag)."""
@@ -510,7 +519,14 @@ def build_auth(token: str) -> StaticTokenVerifier:
 
 
 TOOL_GROUPS = {
-    "sensitive": ("users", "session_detail", "processlist", "error_log", "explain_digest"),
+    "sensitive": (
+        "users",
+        "session_detail",
+        "processlist",
+        "error_log",
+        "explain_digest",
+        "client_activity",
+    ),
 }
 
 

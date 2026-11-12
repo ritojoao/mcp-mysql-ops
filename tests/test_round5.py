@@ -269,6 +269,7 @@ def advice_session(sample="SELECT * FROM opsdb.ia_t WHERE a = 5", stats=()):
         MYSQL84,
         [
             PS_ON,
+            ("COLUMN_STATISTICS|mysql.column_stats", []),
             (
                 "SUM_NO_INDEX_USED > 0",
                 [

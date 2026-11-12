@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Round 10
+
+- `unused_indexes`, `schema_review` (redundant indexes) and `table_detail` (`unused_candidate` indexes) carry a text-only `safer_step`: `ALTER INDEX ... INVISIBLE` on MySQL 8.0+, `IGNORED` on MariaDB 10.6+, a drop-only note on 5.7 and MariaDB 10.5. Never executed.
+- Optimizer histograms: `table_detail` (`histograms`, per-column `histogram`), `index_advice` (`histogram_notes`) and `schema_review` (`stale_histograms`, info, 30 days). Source is `information_schema.COLUMN_STATISTICS` (MySQL 8.0+) or `mysql.column_stats` (MariaDB); bind parameters only, fail-soft into `skipped_checks`; MySQL 5.7 issues no query. JSON fixtures in `tests/fixtures/histograms_*.json`.
+- `client_activity` tool (sensitive group) and a `clients` section in `health_check`: connections per account and host, connect errors versus `max_connect_errors`, global `Aborted_connects` / `Connection_errors_*`.
+- InnoDB, lock and deadlock collectors moved from `tools.py` to `collectors/innodb.py` (names re-exported from `tools`, no behavior change); the static SQL audit now globs `collectors/*.py`.
+- `scripts/test-docker.sh`: disk preflight (aborts below the free-space threshold), tmpfs data directory, no container log driver, and cleanup of only the volumes the run created.
+- `tests/integration/test_round10_integration.py` (histograms on a real server) runs only in CI. It was collected locally but not executed here, so no integration result is claimed for this round.
+
 ### Added
 
 - Read-only enforcement in the `Session` layer: statement allow-list (`SELECT`, `SHOW`, `EXPLAIN FORMAT=JSON`, `WITH`; no `;` outside quotes, no executable comments, no `INTO OUTFILE/DUMPFILE`, `FOR UPDATE`, `LOCK IN SHARE MODE`, `GET_LOCK`) raising `ReadOnlyViolation` before the cursor; setup statements accept only `SET SESSION`. Session `lock_wait_timeout` from `MYSQL_LOCK_WAIT_TIMEOUT` (default 5). `tests/test_readonly_guard.py` includes a static audit of every SQL literal in `tools.py` and `advisor.py`, and `FakeSession` uses the same guard.

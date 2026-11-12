@@ -1,0 +1,11 @@
+{
+  "comment": "Row shape of the MySQL 8.4 histogram query: JSON_EXTRACT values arrive as JSON text.",
+  "rows": [
+    {"table_schema": "app", "table_name": "orders", "column_name": "status",
+     "histogram_type": "singleton", "buckets": "4",
+     "last_updated": "2026-11-01 08:00:00.123456", "sampling_rate": "1.0"},
+    {"table_schema": "app", "table_name": "orders", "column_name": "created_at",
+     "histogram_type": "equi-height", "buckets": "100",
+     "last_updated": "2026-08-01 08:00:00.000000", "sampling_rate": "0.25"}
+  ]
+}

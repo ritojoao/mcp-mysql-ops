@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
+from datetime import datetime
 from typing import Any
 
 from .compat import ServerInfo
@@ -873,6 +874,55 @@ def _is_left_prefix(a: list[tuple[str, int | None]], b: list[tuple[str, int | No
     return True
 
 
+def _bq(name: Any) -> str:
+    """Backtick-quote an identifier (doubling embedded backticks). Advice text only."""
+    return "`" + str(name).replace("`", "``") + "`"
+
+
+def index_removal_advice(info: ServerInfo | None) -> tuple[str | None, str | None]:
+    """(verb, note) for removing an index safely, by server version. Pure.
+
+    verb is ``INVISIBLE`` (MySQL 8.0+), ``IGNORED`` (MariaDB 10.6+) or None (drop-only: MySQL 5.7,
+    MariaDB before 10.6, unknown). note explains the drop-only case.
+    """
+    if info is None:
+        return None, None
+    if info.is_mariadb:
+        if info.at_least(10, 6, 0):
+            return "IGNORED", None
+        return None, (
+            f"MariaDB {info.version_str} has no IGNORED indexes (added in 10.6): removal is "
+            "drop-only, so keep the index definition from SHOW CREATE TABLE to recreate it."
+        )
+    if info.at_least(8, 0, 0):
+        return "INVISIBLE", None
+    return None, (
+        f"MySQL {info.version_str} has no invisible indexes (added in 8.0): removal is "
+        "drop-only, so keep the index definition from SHOW CREATE TABLE to recreate it."
+    )
+
+
+def safer_step(info: ServerInfo | None, schema: Any, table: Any, index: Any) -> str | None:
+    """Advice text for hiding an index before dropping it (never executed). Pure."""
+    verb, _ = index_removal_advice(info)
+    if verb is None:
+        return None
+    return (
+        f"ALTER TABLE {_bq(schema)}.{_bq(table)} ALTER INDEX {_bq(index)} {verb}; "
+        "watch for a week; then DROP"
+    )
+
+
+def with_safer_step(info: ServerInfo | None, item: dict[str, Any]) -> dict[str, Any]:
+    """Add ``safer_step`` to an index finding that carries table_schema/table_name/index_name."""
+    step = safer_step(
+        info, item.get("table_schema"), item.get("table_name"), item.get("index_name")
+    )
+    if step:
+        item["safer_step"] = step
+    return item
+
+
 def find_redundant_indexes(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """Duplicate and left-prefix-redundant secondary indexes.
 
@@ -951,12 +1001,23 @@ def tables_with_unique_not_null(rows: Iterable[dict[str, Any]]) -> set[tuple[str
     return found
 
 
+def _redundant_section(
+    items: list[dict[str, Any]], limit: int, info: ServerInfo | None
+) -> dict[str, Any]:
+    out = _section([with_safer_step(info, dict(i)) for i in items], limit)
+    note = index_removal_advice(info)[1]
+    if note and items:
+        out["safer_step_note"] = note
+    return out
+
+
 def review_schema(
     tables: Sequence[dict[str, Any]],
     pk_less: Sequence[dict[str, Any]],
     stats: Sequence[dict[str, Any]],
     autoinc: Sequence[dict[str, Any]],
     limit: int = 200,
+    info: ServerInfo | None = None,
 ) -> dict[str, Any]:
     """Assemble the schema_review report from catalog rows. Pure.
 
@@ -998,7 +1059,7 @@ def review_schema(
     return {
         "tables_without_primary_key": section(no_pk),
         "non_innodb_tables": section(non_innodb),
-        "redundant_indexes": section(find_redundant_indexes(stats)),
+        "redundant_indexes": _redundant_section(find_redundant_indexes(stats), limit, info),
         "non_utf8mb4_tables": {**section(charset), "severity": "info"},
         "auto_increment_near_limit": {
             **section(auto_increment_risks(autoinc)),
@@ -2759,13 +2820,87 @@ def instrumentation_findings(instr: dict[str, Any]) -> list[Finding]:
     return out
 
 
+CLIENT_ERRORS_WARNING_PCT = 80.0  # a host this close to max_connect_errors gets blocked soon
+CLIENT_DOMINANT_SHARE_PCT = 50.0  # one account holding more than this share of connections ...
+CLIENT_DOMINANT_MIN_CONNECTIONS = 10  # ... when at least this many are open
+
+
+def client_findings(ca: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """Findings from client_activity(): blocked hosts, hosts near max_connect_errors, a
+    single account holding most connections. Pure. Missing sources go to ``skipped``."""
+    reason = _unavailable_reason(ca)
+    if reason:
+        skipped.append(_skipped("clients", reason))
+        return []
+    for item in ca.get("skipped_checks") or []:
+        skipped.append(_skipped(f"clients.{item.get('check')}", str(item.get("reason"))))
+    out: list[Finding] = []
+    max_errors = _to_float(ca.get("max_connect_errors"))
+    blocked: list[str] = []
+    near: list[str] = []
+    for h in ca.get("hosts") or []:
+        label = str(h.get("ip") or h.get("host") or "?")
+        errors = _to_float(h.get("connect_errors")) or 0
+        if h.get("blocked"):
+            blocked.append(f"{label} ({int(errors)} connect errors)")
+        elif max_errors and errors >= max_errors * CLIENT_ERRORS_WARNING_PCT / 100.0:
+            near.append(f"{label} ({int(errors)} of {int(max_errors)})")
+    if blocked:
+        out.append(
+            make_finding(
+                "client_host_blocked",
+                "critical",
+                "connections",
+                f"{len(blocked)} client host(s) blocked by max_connect_errors",
+                "Blocked: " + ", ".join(blocked[:10]) + ".",
+                "Find why connections from these hosts fail (network checks, bad credentials, "
+                "load balancer health probes). An operator can run FLUSH HOSTS or raise "
+                "max_connect_errors; this server never does either.",
+            )
+        )
+    if near:
+        out.append(
+            make_finding(
+                "client_host_near_block",
+                "warning",
+                "connections",
+                f"{len(near)} client host(s) within {100 - int(CLIENT_ERRORS_WARNING_PCT)}% of "
+                "max_connect_errors",
+                "Near the limit: " + ", ".join(near[:10]) + ".",
+                "Find the failing connection attempts before the host is blocked "
+                "(Connection_errors_*, Aborted_connects, the error log).",
+            )
+        )
+    total = _to_float(ca.get("total_current_connections")) or 0
+    if total >= CLIENT_DOMINANT_MIN_CONNECTIONS:
+        top = max(
+            ca.get("accounts") or [{}], key=lambda a: _to_float(a.get("current_connections")) or 0
+        )
+        cur = _to_float(top.get("current_connections")) or 0
+        if cur / total * 100.0 > CLIENT_DOMINANT_SHARE_PCT:
+            out.append(
+                make_finding(
+                    "client_account_dominant",
+                    "info",
+                    "connections",
+                    f"Account {top.get('user')}@{top.get('host')} holds "
+                    f"{cur / total * 100:.0f}% of the connections",
+                    f"{int(cur)} of {int(total)} open connections belong to one account.",
+                    "Check that this application uses a connection pool of a sensible size and "
+                    "that other clients are not starved of max_connections.",
+                )
+            )
+    return out
+
+
 def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
     """Build the ranked health report from gathered inputs. Pure.
 
     Every key is optional; a missing key means that check was not run. A value shaped
     ``{"available": False, "reason": ...}`` moves the check to ``skipped_checks``.
     Keys: server, info, variables, status, user_data_bytes, replication, innodb, long_transactions,
-    lock_waits, ddl, deadlock, users, cluster, access, error_log, query_review, skipped_checks.
+    lock_waits, ddl, deadlock, users, cluster, access, error_log, query_review, clients,
+    skipped_checks.
     """
     skipped: list[dict[str, str]] = list(inputs.get("skipped_checks") or [])
     findings: list[Finding] = []
@@ -2818,6 +2953,8 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         findings += _error_log_findings(inputs["error_log"], skipped)
     if inputs.get("query_review") is not None:
         findings += _query_review_health(inputs["query_review"], findings, skipped)
+    if inputs.get("clients") is not None:
+        findings += client_findings(inputs["clients"], skipped)
     if variables.get("performance_schema") is not None and not _is_on(
         variables["performance_schema"]
     ):
@@ -3438,14 +3575,75 @@ def suggest_for_table(
     }
 
 
+HISTOGRAM_STALE_DAYS = 30
+
+
+def stale_histograms(
+    histograms: list[dict[str, Any]],
+    now: datetime | None,
+    days: int = HISTOGRAM_STALE_DAYS,
+    parse: Callable[[Any], datetime | None] | None = None,
+) -> list[dict[str, Any]]:
+    """Histograms last built more than ``days`` days before ``now`` (pure). Histograms without a
+    build time (MariaDB) are never reported: their age is unknown, not old."""
+    out: list[dict[str, Any]] = []
+    if now is None:
+        return out
+    for h in histograms:
+        raw = h.get("last_updated")
+        built = parse(raw) if parse else None
+        if built is None:
+            continue
+        age = (now - built).total_seconds() / 86400
+        if age > days:
+            out.append(
+                {
+                    "table_schema": h.get("table_schema"),
+                    "table_name": h.get("table_name"),
+                    "column_name": h.get("column_name"),
+                    "histogram_type": h.get("histogram_type"),
+                    "last_updated": raw,
+                    "age_days": round(age, 1),
+                    "severity": "info",
+                    "advice": "Rebuild with ANALYZE TABLE ... UPDATE HISTOGRAM ON <column> "
+                    "if the data distribution changed (this server never runs it).",
+                }
+            )
+    out.sort(key=lambda r: -r["age_days"])
+    return out
+
+
+def histogram_notes(columns: list[str], histograms: dict[str, dict[str, Any]]) -> list[str]:
+    """What the optimizer histograms say about the suggested index columns (pure)."""
+    notes: list[str] = []
+    for col in columns:
+        h = histograms.get(col.lower())
+        if not h:
+            continue
+        kind, buckets = h.get("histogram_type"), h.get("buckets")
+        if h.get("low_selectivity"):
+            notes.append(
+                f"Column {col} has a singleton histogram ({buckets} buckets): few distinct "
+                "values, so an index on it alone is unlikely to be selective"
+            )
+        else:
+            notes.append(
+                f"Column {col} already has a {kind} histogram ({buckets} buckets): the optimizer "
+                "knows its value distribution, so a scan here is not a missing-statistics problem"
+            )
+    return notes
+
+
 def index_advice_for_plan(
     digest: str,
     schema: str | None,
     query_text: str | None,
     plan: Any,
     indexes_of: Callable[[str, str], dict[str, dict[str, Any]]],
+    histogram_of: Callable[[str, str], dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Advice for every scanned table of one plan (pure; ``indexes_of`` reads STATISTICS).
+    """Advice for every scanned table of one plan (pure; ``indexes_of`` reads STATISTICS,
+    ``histogram_of`` returns the lower-cased column to histogram info of one table).
 
     Returns ``advice`` (new index suggested), ``already_indexed`` (an existing index starts with
     the suggested columns) and ``skipped`` (nothing indexable, or table not resolvable).
@@ -3466,7 +3664,7 @@ def index_advice_for_plan(
         scanned = True
         alias = str(node["table_name"])
         rows = node.get("rows_examined_per_scan", node.get("rows"))
-        base = {
+        base: dict[str, Any] = {
             "digest": digest,
             "table": alias,
             "access_type": access,
@@ -3495,6 +3693,9 @@ def index_advice_for_plan(
         cols = suggestion["columns"]
         full, partial = _index_covering(cols, indexes_of(t_schema, real))
         base["suggested_columns"] = cols
+        base["histogram_notes"] = (
+            histogram_notes(cols, histogram_of(t_schema, real)) if histogram_of else []
+        )
         if full:
             out["already_indexed"].append(
                 {

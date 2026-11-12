@@ -5,7 +5,14 @@
 #   DB_IMAGE=mariadb:11.8 scripts/test-docker.sh
 #
 # DOCKER overrides the docker command (e.g. DOCKER="wsl -d Ubuntu -e docker").
-# Containers use --rm and tmpfs datadirs; everything is removed on exit, even on failure.
+# Containers use --rm, tmpfs datadirs (/var/lib/mysql and /tmp) and --log-driver none;
+# everything is removed on exit, even on failure.
+#
+# Preflight (before any container starts, exit 3 on failure):
+#   MIN_FREE_GB (default 5)  free space required on FREE_PATH (default /c)
+#   image must already be cached; PULL_OK=1 allows a pull. Only mysql:8.4 and mariadb:11.8
+#   are supported without PULL_OK=1.
+# On exit only the anonymous volumes of this run's own containers are removed (never a prune).
 set -euo pipefail
 
 DOCKER=${DOCKER:-docker}
@@ -21,9 +28,44 @@ REP=$PREFIX-rep
 
 d() { $DOCKER "$@"; }
 
+# Preflight: disk first, then image. Nothing below starts a container.
+MIN_FREE_GB=${MIN_FREE_GB:-5}
+FREE_PATH=${FREE_PATH:-/c}
+[ -d "$FREE_PATH" ] || FREE_PATH=/mnt/c
+if [ "$MIN_FREE_GB" != 0 ] && command -v df >/dev/null 2>&1; then
+  FREE_KB=$(df -Pk "$FREE_PATH" 2>/dev/null | awk 'NR==2{print $4}' || true)
+  if [ -n "${FREE_KB:-}" ] && [ "$FREE_KB" -lt $((MIN_FREE_GB * 1024 * 1024)) ]; then
+    echo "only $((FREE_KB / 1024 / 1024)) GB free on $FREE_PATH; need MIN_FREE_GB=$MIN_FREE_GB" >&2
+    exit 3
+  fi
+fi
+PULL_OK=${PULL_OK:-0}
+if ! d image inspect "$DB_IMAGE" >/dev/null 2>&1; then
+  if [ "$PULL_OK" != 1 ]; then
+    case "$DB_IMAGE" in
+      mysql:8.4|mariadb:11.8) hint="pull it manually or set PULL_OK=1" ;;
+      *) hint="only mysql:8.4 and mariadb:11.8 are supported; set PULL_OK=1 to pull anyway" ;;
+    esac
+    echo "image $DB_IMAGE is not cached locally; refusing to pull ($hint)" >&2
+    exit 3
+  fi
+  echo "PULL_OK=1: pulling $DB_IMAGE" >&2
+  d pull "$DB_IMAGE" >&2
+fi
+
+# Anonymous volumes (64 hex chars) mounted by this run's own containers, read before removal.
+own_volumes() {
+  d inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"
+"}}{{end}}{{end}}'     "$SRC" "$REP" 2>/dev/null | grep -E '^[0-9a-f]{64}$' || true
+}
+
 cleanup() {
+  local vols
+  vols=$(own_volumes)
   d rm -f "$SRC" "$REP" >/dev/null 2>&1 || true
   d network rm "$NET" >/dev/null 2>&1 || true
+  # shellcheck disable=SC2086
+  [ -z "$vols" ] || d volume rm $vols >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 cleanup
@@ -57,7 +99,7 @@ start() {
   local name=$1 port=$2 id=$3
   # shellcheck disable=SC2046
   d run -d --rm --pull never --name "$name" --network "$NET" \
-    -p "127.0.0.1:$port:3306" --tmpfs /var/lib/mysql:rw \
+    -p "127.0.0.1:$port:3306" --log-driver none \n    --tmpfs /var/lib/mysql:rw --tmpfs /tmp:rw \
     -e "$PW_ENV=$ROOT_PW" "$DB_IMAGE" $(server_args "$id") >/dev/null
 }
 
@@ -76,20 +118,6 @@ wait_ready() {
   d logs "$name" 2>&1 | tail -30 >&2
   return 1
 }
-
-# Preflight: image must be cached (no pulls) and the Windows drive must have room.
-if ! d image inspect "$DB_IMAGE" >/dev/null 2>&1; then
-  echo "image $DB_IMAGE not present locally; pull it manually (this script never pulls)" >&2
-  exit 3
-fi
-MIN_FREE_GB=${MIN_FREE_GB:-2}
-if [ "$MIN_FREE_GB" != 0 ] && command -v df >/dev/null 2>&1; then
-  FREE_KB=$(df -Pk "${FREE_PATH:-/c}" 2>/dev/null | awk 'NR==2{print $4}' || true)
-  if [ -n "${FREE_KB:-}" ] && [ "$FREE_KB" -lt $((MIN_FREE_GB * 1024 * 1024)) ]; then
-    echo "only $((FREE_KB / 1024 / 1024)) GB free on ${FREE_PATH:-/c}; need MIN_FREE_GB=$MIN_FREE_GB" >&2
-    exit 4
-  fi
-fi
 
 d network create "$NET" >/dev/null
 start "$SRC" "$SRC_PORT" 1

@@ -51,6 +51,7 @@ def session(info, tables, spaces, stats, vars_answer=None):
         info,
         [
             ("NOT EXISTS", []),
+            ("COLUMN_STATISTICS|mysql.column_stats", []),
             ("information_schema.STATISTICS", []),
             ("information_schema.COLUMNS", []),
             ("information_schema.PARTITIONS", []),

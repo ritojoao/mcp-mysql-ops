@@ -103,9 +103,11 @@ _START = re.compile(r"\s*(SELECT|SHOW|WITH|EXPLAIN\s+FORMAT\s*=\s*JSON)\s", re.I
 
 
 def _sql_literals() -> list[tuple[str, str]]:
-    """Every string constant (f-string placeholders blanked) that looks like a statement."""
     found: list[tuple[str, str]] = []
-    for name in ("tools.py", "advisor.py", "collectors/_common.py", "collectors/replication.py"):
+    """Every string constant (f-string placeholders blanked) that looks like a statement."""
+    files = ["tools.py", "advisor.py"]
+    files += sorted(f"collectors/{p.name}" for p in (_SRC / "collectors").glob("*.py"))
+    for name in files:
         tree = ast.parse((_SRC / name).read_text(encoding="utf-8"))
         docstrings = set()
         for node in ast.walk(tree):
