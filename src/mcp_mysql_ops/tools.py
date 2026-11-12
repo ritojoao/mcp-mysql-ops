@@ -189,6 +189,7 @@ from .collectors.schema import (
     _partitions_detail as _partitions_detail,
     _stale_histogram_report as _stale_histogram_report,
     _storage_report as _storage_report,
+    capacity_overview as capacity_overview,
     column_collation_report as column_collation_report,
     fk_type_mismatch_report as fk_type_mismatch_report,
     index_sizes as index_sizes,
@@ -1218,10 +1219,14 @@ HEALTH_SECTIONS = (
     "schema_objects",
     "clients",
     "slow_log",
+    "capacity",
 )
-OPT_IN_HEALTH_SECTIONS = frozenset({"slow_log"})  # run only when named in ``sections``
+OPT_IN_HEALTH_SECTIONS = frozenset({"slow_log", "capacity"})  # run only when named in ``sections``
 NOT_REQUESTED_REASON = "not requested"
-OPT_IN_REASON = "optional: request it with sections=['slow_log']"
+OPT_IN_REASONS = {
+    "slow_log": "optional: request it with sections=['slow_log']",
+    "capacity": "optional: request it with sections=['capacity']",
+}
 
 
 def health_check(
@@ -1269,7 +1274,7 @@ def health_check(
             skipped.append({"check": name, "reason": NOT_REQUESTED_REASON})
             return None
         if selected is None and name in OPT_IN_HEALTH_SECTIONS:
-            skipped.append({"check": name, "reason": OPT_IN_REASON})
+            skipped.append({"check": name, "reason": OPT_IN_REASONS[name]})
             return None
         t0 = clock()
         if budget > 0 and t0 - started >= budget:
@@ -1343,6 +1348,7 @@ def health_check(
     )
     inputs["clients"] = gather("clients", lambda: client_activity(s, 20))
     inputs["slow_log"] = gather("slow_log", lambda: slow_log(s, 20, 60, 0.0))
+    inputs["capacity"] = gather("capacity", lambda: capacity_overview(s))
     inputs["heartbeat_warn_seconds"] = getattr(s, "heartbeat_warn_seconds", 30.0)
     inputs["skipped_checks"] = skipped
     report = advisor.evaluate_health(inputs)

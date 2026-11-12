@@ -31,6 +31,7 @@ git clone https://github.com/Riquinho/mcp-mysql-ops && cd mcp-mysql-ops
 uv sync
 uv run mcp-mysql-ops                                          # stdio
 uv run mcp-mysql-ops --transport http --port 8000             # http://127.0.0.1:8000/mcp
+uv run mcp-mysql-ops --doctor                                 # pre-flight: connect, grants, TLS; exit 0/1
 ```
 
 ## Quickstart: client configuration
@@ -136,7 +137,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `deadlock_analysis` | Structured latest detected deadlock. |
 | `innodb_metrics` | Structured InnoDB metrics with findings. |
 | `io_hotspots` | Where the server spends I/O time. |
-| `table_sizes` | Largest user tables. |
+| `table_sizes` | Largest user tables; `capacity=true` adds share of data, reclaimable space, auto-increment headroom and `days_to_full` when the datadir free space is readable. |
 | `index_sizes` | Largest InnoDB indexes. |
 | `unused_indexes` | Secondary indexes with zero reads since start. |
 | `schema_review` | Design review: keys, types, fragmentation, stale statistics, partitions. |

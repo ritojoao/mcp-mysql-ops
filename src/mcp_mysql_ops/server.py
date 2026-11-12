@@ -132,8 +132,33 @@ def run(
         raise ToolError(str(exc)) from exc
 
 
+# Parameter descriptions that apply the same way on every tool that takes the parameter. Tool
+# docstrings carry the tool-specific meaning; this fills the schema for the rest.
+PARAM_DOCS = {
+    "target": "Named target from list_targets (default: the default target).",
+    "limit": "Maximum rows returned; values above the cap are clamped (see Output limits).",
+    "schema": "Restrict to one schema (default: all non-system schemas).",
+    "target_a": "First target name from list_targets.",
+    "target_b": "Second target name from list_targets.",
+    "include_sleeping": "Also list sleeping and daemon threads.",
+    "min_time_seconds": "Only sessions running at least this many seconds.",
+    "order_by": "Ranking column; one of the listed values.",
+    "min_priority": "Lowest severity to include.",
+    "subsystem": "Only entries from this server subsystem, for example InnoDB.",
+    "include_raw": "Also return the raw SHOW REPLICA STATUS row.",
+}
+
+
 def _tool(fn: Callable[..., Any]) -> Any:
-    return mcp.tool(annotations=READ_ONLY)(fn)
+    registered = mcp.tool(annotations=READ_ONLY)(fn)
+    for component in mcp.local_provider._components.values():
+        if getattr(component, "name", None) != fn.__name__:
+            continue
+        props = component.parameters.get("properties", {})  # type: ignore[attr-defined]
+        for name, doc in PARAM_DOCS.items():
+            if name in props and "description" not in props[name]:
+                props[name]["description"] = doc
+    return registered
 
 
 @_tool
@@ -569,12 +594,24 @@ def io_hotspots(
 
 @_tool
 def table_sizes(
-    schema: str | None = None, limit: int = 20, fresh_stats: bool = False, target: str | None = None
+    schema: str | None = None,
+    limit: int = 20,
+    fresh_stats: bool = False,
+    capacity: bool = False,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Largest user tables: data, index and free bytes, row estimate.
-    fresh_stats=true bypasses MySQL 8 statistics cache."""
+    fresh_stats=true bypasses MySQL 8 statistics cache. capacity=true adds a capacity block for
+    the top 20 tables: share of all data, reclaimable free bytes, auto-increment headroom, stats
+    age and InnoDB tablespace free extents (MySQL 8), plus days_to_full only when the datadir
+    free space is readable (MariaDB DISKS plugin); otherwise it says why it is not computed."""
     return run(
-        tools.table_sizes, target=target, schema=schema, limit=limit, fresh_stats=fresh_stats
+        tools.table_sizes,
+        target=target,
+        schema=schema,
+        limit=limit,
+        fresh_stats=fresh_stats,
+        capacity=capacity,
     )
 
 
@@ -615,8 +652,10 @@ def table_detail(schema: str, table: str, target: str | None = None) -> dict[str
     """One table in depth: engine, row format, collation, size and fragmentation, columns
     (AUTO_INCREMENT usage), indexes (cardinality, selectivity, size, reads/writes, unused
     candidates; UNIQUE and PRIMARY never flagged), foreign keys both ways, triggers,
-    partitions, InnoDB statistics age, table I/O and lock waits, the top 5 digests that
-    mention the table, and table-scoped schema findings. Names are bind parameters checked
+    partitions (per-partition rows and bytes, and for RANGE tables whether the highest date
+    boundary is already in the past: next_range_boundary_gap), InnoDB statistics age, table I/O
+    and lock waits, the top 5 digests that mention the table, and table-scoped schema findings.
+    Names are bind parameters checked
     against information_schema.TABLES; an unknown table returns {found: false}."""
     return run(tools.table_detail, target=target, schema=schema, table=table)
 
@@ -1031,6 +1070,67 @@ def apply_tool_filter(enabled: str | None, disabled: str | None) -> list[str]:
     return drop
 
 
+def _doctor_target(name: str, settings: Settings, out: Any) -> bool:
+    """Connect to one target and print the pre-flight report. True when it is usable."""
+    from .compat import support_status
+
+    where = _where(settings)
+    print(f"[{name}] {settings.user}@{where}", file=out)
+    try:
+        with open_session(settings) as s:
+            info = s.info
+            status = support_status(info)
+            access = tools.access_check(s)
+    except pymysql.err.MySQLError as exc:
+        print(f"[{name}] FAIL: {map_error(exc, settings)}", file=out)
+        return False
+    except (ConnectionError, TimeoutError, OSError) as exc:
+        print(f"[{name}] FAIL: {map_error(exc, settings)}", file=out)
+        return False
+    print(
+        f"[{name}] server: {info.flavor} {info.raw} "
+        f"(support: {status['status']}, series {status['series']})",
+        file=out,
+    )
+    print(f"[{name}] tls: {settings.tls_mode()}", file=out)
+    missing = [
+        str(m.get("grant", m)) if isinstance(m, dict) else str(m)
+        for m in access.get("missing_grants") or []
+    ]
+    detail = ": " + "; ".join(missing[:8]) if missing else ""
+    print(f"[{name}] privileges: {len(missing)} missing{detail}", file=out)
+    ps = access.get("performance_schema") or {}
+    ready = bool(ps.get("performance_schema"))
+    print(
+        f"[{name}] instrumentation: performance_schema {'ON' if ready else 'OFF or not visible'}",
+        file=out,
+    )
+    for finding in access.get("findings") or []:
+        if isinstance(finding, dict) and finding.get("severity") in ("critical", "warning"):
+            print(
+                f"[{name}] {finding['severity']}: {finding.get('title') or finding.get('id')}",
+                file=out,
+            )
+    return True
+
+
+def run_doctor(out: Any = None) -> int:
+    """Pre-flight check (--doctor): read-only, never prints the password. Exit code 0 or 1."""
+    out = out or sys.stdout
+    try:
+        settings = get_settings()
+        response_budget_kb()
+    except (ConfigError, ValueError) as exc:
+        print(f"mcp-mysql-ops: configuration error: {exc}", file=sys.stderr)
+        return 1
+    ok = True
+    for name in settings.target_names():
+        ok = _doctor_target(name, settings.for_target(name), out) and ok
+    print(f"tools enabled: {len(tool_names())}", file=out)
+    print("doctor: " + ("OK" if ok else "FAILED"), file=out)
+    return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="mcp-mysql-ops", description=__doc__)
     parser.add_argument(
@@ -1057,8 +1157,22 @@ def main(argv: list[str] | None = None) -> None:
         help="comma list of tools (or groups: sensitive) to remove",
     )
     parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="check configuration, connectivity and privileges, print a report and exit "
+        "(0 ok, 1 failed); does not start the server",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=args.log_level.upper())
+
+    if args.doctor:
+        try:
+            apply_tool_filter(args.enable_tools, args.disable_tools)
+        except ValueError as exc:
+            print(f"mcp-mysql-ops: {exc}", file=sys.stderr)
+            raise SystemExit(2) from None
+        raise SystemExit(run_doctor())
 
     try:
         get_settings()

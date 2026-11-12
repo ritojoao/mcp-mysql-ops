@@ -1109,6 +1109,27 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "Pass schema to scan one schema at a time, or raise MYSQL_SCHEMA_SCAN_LIMIT (1000 to "
         "1000000) in the server environment.",
     ),
+    "capacity_top_table_dominates": (
+        "info",
+        "schema",
+        "One table holds most of the data",
+        "A single user table holds more than 60% of all user data bytes (and the instance holds "
+        "at least 100 MiB), so its growth decides disk, backup and restore time.",
+        "Run table_sizes with capacity=true and read capacity.tables[].share_of_data_pct.",
+        "Set a retention policy for that table (archive or purge in small batches) or partition "
+        "it by date so old data can be dropped cheaply.",
+    ),
+    "capacity_free_space_reclaimable": (
+        "info",
+        "schema",
+        "Large tables hold reclaimable free space",
+        "The largest tables hold at least 1 GiB (and 20%) of free space inside their files, "
+        "left by deletes and updates.",
+        "Run table_sizes with capacity=true (fresh_stats=true on MySQL 8) and read "
+        "capacity.reclaimable_bytes and each table's free_bytes.",
+        "In a quiet window run OPTIMIZE TABLE on the largest of them; it needs about the table "
+        "size in free disk, and space returns to the filesystem only with file-per-table.",
+    ),
     "optimizer_flag_disabled": (
         "warning",
         "performance",

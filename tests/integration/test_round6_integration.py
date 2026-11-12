@@ -124,3 +124,8 @@ def test_schema_review_partition_finding(root, monitor_settings):
     assert [i["issue"] for i in hit] == ["range_without_maxvalue"], part
     assert "2021-01-01" in hit[0]["last_bound"]
     assert detail["partitions"]["partitioned"] is True and detail["partitions"]["partitions"] == 2
+    names = [p["name"] for p in detail["partitions"]["partition_list"]]
+    assert names == ["p0", "p1"]
+    gap = detail["partitions"]["next_range_boundary_gap"]
+    assert gap["exhausted"] is True and gap["boundary_kind"] == "date", gap
+    assert any(i["issue"] == "range_window_exhausted" for i in detail["partitions"]["findings"])

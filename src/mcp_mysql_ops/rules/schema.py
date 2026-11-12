@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from ..compat import ServerInfo
-from ._core import GIB, Finding, _skipped, _to_float, _unavailable_reason, make_finding
+from ._core import GIB, MIB, Finding, _skipped, _to_float, _unavailable_reason, make_finding
 
 # ---------------------------------------------------------------------------
 # Schema review
@@ -1050,3 +1051,244 @@ def diff_schema_snapshots(
         if hidden:
             out[f"{name}_not_shown"] = hidden
     return out
+
+
+# ---------------------------------------------------------------------------
+# Capacity (table_sizes capacity=true, health_check section "capacity")
+
+CAPACITY_DOMINANCE_PCT = 60.0
+CAPACITY_MIN_TOTAL_BYTES = 100 * MIB  # below this a dominant table is not a capacity problem
+CAPACITY_RECLAIM_MIN_BYTES = GIB
+CAPACITY_RECLAIM_MIN_PCT = 20.0
+
+
+def capacity_findings(section: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """Findings from the capacity block of table_sizes. Pure; hints fit every flavor."""
+    reason = _unavailable_reason(section)
+    if reason:
+        skipped.append(_skipped("capacity", reason))
+        return []
+    out: list[Finding] = []
+    total = _to_float(section.get("total_data_bytes")) or 0.0
+    tables = section.get("tables") or []
+    if tables and total >= CAPACITY_MIN_TOTAL_BYTES:
+        top = max(tables, key=lambda t: _to_float(t.get("data_bytes")) or 0.0)
+        share = (_to_float(top.get("data_bytes")) or 0.0) / total * 100 if total else 0.0
+        if share > CAPACITY_DOMINANCE_PCT:
+            name = f"{top['table_schema']}.{top['table_name']}"
+            out.append(
+                make_finding(
+                    "capacity_top_table_dominates",
+                    "info",
+                    "schema",
+                    "One table holds most of the data",
+                    f"{name} holds {share:.0f}% of all user data "
+                    f"({_gib(top.get('data_bytes'))} of {_gib(total)}), so its growth sets the "
+                    "disk and backup budget of the whole instance.",
+                    f"Decide a retention policy for {name} (archive or purge old rows in small "
+                    "batches), or partition it by date so old data can be dropped cheaply.",
+                )
+            )
+    free = _to_float(section.get("reclaimable_bytes")) or 0.0
+    listed = sum(
+        (_to_float(t.get("total_bytes")) or 0.0) + (_to_float(t.get("free_bytes")) or 0.0)
+        for t in tables
+    )
+    if (
+        free >= CAPACITY_RECLAIM_MIN_BYTES
+        and listed
+        and free / listed * 100 >= CAPACITY_RECLAIM_MIN_PCT
+    ):
+        worst = sorted(tables, key=lambda t: -(_to_float(t.get("free_bytes")) or 0.0))[:3]
+        names = ", ".join(f"{t['table_schema']}.{t['table_name']}" for t in worst)
+        out.append(
+            make_finding(
+                "capacity_free_space_reclaimable",
+                "info",
+                "schema",
+                "Large tables hold reclaimable free space",
+                f"{_gib(free)} of free space ({free / listed * 100:.0f}% of the listed tables) "
+                f"sits inside table files, mostly {names}.",
+                "In a quiet window run OPTIMIZE TABLE on the largest of them (InnoDB rebuilds the "
+                "table, so it needs about the table size in free disk and returns space to the "
+                "filesystem only with file-per-table); check fragmentation first with "
+                "schema_review.",
+            )
+        )
+    return out
+
+
+def _gib(value: Any) -> str:
+    return f"{(_to_float(value) or 0.0) / GIB:.1f} GiB"
+
+
+# ---------------------------------------------------------------------------
+# table_detail: per-partition detail and the range window
+
+PARTITION_DETAIL_LIMIT = 200  # partitions listed by table_detail; the rest is counted
+_TO_DAYS_OFFSET = 365  # TO_DAYS(d) == date.toordinal() + 365
+
+
+def _is_maxvalue(bound: Any) -> bool:
+    return all(x.strip().strip("`'\"").upper() == "MAXVALUE" for x in str(bound or "").split(","))
+
+
+def boundary_datetime(expression: Any, description: Any) -> tuple[datetime | None, str]:
+    """(boundary as a datetime or None, kind). kind: date, integer or unknown. Pure.
+
+    RANGE COLUMNS on a date column carries a quoted literal. RANGE over TO_DAYS, TO_SECONDS,
+    YEAR or UNIX_TIMESTAMP carries an integer in that function's unit. A plain integer (an id) is
+    ``integer``: it cannot be compared with the server clock.
+    """
+    text = str(description if description is not None else "").strip()
+    first = text.split(",")[0].strip()
+    quoted = first.strip("`'\"")
+    if first != quoted:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(quoted, fmt), "date"
+            except ValueError:
+                continue
+        return None, "unknown"
+    try:
+        n = int(first)
+    except ValueError:
+        return None, "unknown"
+    expr = str(expression or "").upper()
+    try:
+        if "TO_DAYS" in expr:
+            return datetime.combine(
+                date.fromordinal(n - _TO_DAYS_OFFSET), datetime.min.time()
+            ), "date"
+        if "TO_SECONDS" in expr:
+            return (
+                datetime.combine(date.fromordinal(1), datetime.min.time())
+                + timedelta(seconds=n - _TO_DAYS_OFFSET * 86400),
+                "date",
+            )
+        if "UNIX_TIMESTAMP" in expr:
+            return datetime(1970, 1, 1) + timedelta(seconds=n), "date"
+        if re.search(r"\bYEAR\s*\(", expr) and 1 <= n <= 9999:
+            return datetime(n, 1, 1), "date"
+    except (ValueError, OverflowError):
+        return None, "unknown"
+    return None, "integer"
+
+
+def partition_list(
+    rows: Sequence[dict[str, Any]], limit: int = PARTITION_DETAIL_LIMIT
+) -> dict[str, Any]:
+    """Per-partition detail from PARTITIONS rows of one table (subpartitions summed). Pure."""
+    parts: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        name = r.get("PARTITION_NAME")
+        if name is None:
+            continue
+        part = parts.setdefault(
+            str(name),
+            {
+                "name": str(name),
+                "position": r.get("PARTITION_ORDINAL_POSITION"),
+                "method": r.get("PARTITION_METHOD"),
+                "expression": r.get("PARTITION_EXPRESSION"),
+                "description": r.get("PARTITION_DESCRIPTION"),
+                "rows": 0,
+                "data_bytes": 0,
+                "index_bytes": 0,
+                "subpartitions": 0,
+            },
+        )
+        part["rows"] += int(_to_float(r.get("TABLE_ROWS")) or 0)
+        part["data_bytes"] += int(_to_float(r.get("DATA_LENGTH")) or 0)
+        part["index_bytes"] += int(_to_float(r.get("INDEX_LENGTH")) or 0)
+        if r.get("SUBPARTITION_NAME") is not None:
+            part["subpartitions"] += 1
+    ordered = sorted(parts.values(), key=lambda p: _to_float(p["position"]) or 0)
+    out: dict[str, Any] = {"partition_list": ordered[:limit]}
+    if len(ordered) > limit:
+        out["partition_list_truncated"] = True
+        out["partition_list_note"] = (
+            f"{len(ordered)} partitions; the first {limit} are listed (ordered by position)"
+        )
+    return out
+
+
+def next_range_boundary_gap(
+    rows: Sequence[dict[str, Any]], now: datetime | None
+) -> dict[str, Any] | None:
+    """Range-window check for a RANGE / RANGE COLUMNS table; None for other methods. Pure.
+
+    ``exhausted`` is true when the highest non-MAXVALUE boundary is not after the server clock, so
+    no partition exists for current rows (error 1526 without a MAXVALUE partition, one ever-growing
+    catch-all with it). Integer boundaries that are not dates are reported without a verdict.
+    """
+    ranged = [r for r in rows if str(r.get("PARTITION_METHOD") or "").upper().startswith("RANGE")]
+    if not ranged:
+        return None
+    seen: dict[str, dict[str, Any]] = {}
+    for r in ranged:
+        seen.setdefault(str(r.get("PARTITION_NAME")), r)
+    ordered = sorted(
+        seen.values(), key=lambda r: _to_float(r.get("PARTITION_ORDINAL_POSITION")) or 0
+    )
+    has_max = any(_is_maxvalue(r.get("PARTITION_DESCRIPTION")) for r in ordered)
+    bounded = [r for r in ordered if not _is_maxvalue(r.get("PARTITION_DESCRIPTION"))]
+    out: dict[str, Any] = {
+        "method": ranged[0].get("PARTITION_METHOD"),
+        "expression": ranged[0].get("PARTITION_EXPRESSION"),
+        "has_maxvalue_partition": has_max,
+        "exhausted": None,
+    }
+    if not bounded:
+        out["reason"] = "only a MAXVALUE partition"
+        return out
+    last = bounded[-1]
+    when, kind = boundary_datetime(
+        last.get("PARTITION_EXPRESSION"), last.get("PARTITION_DESCRIPTION")
+    )
+    out.update(
+        highest_boundary=last.get("PARTITION_DESCRIPTION"),
+        highest_partition=last.get("PARTITION_NAME"),
+        boundary_kind=kind,
+    )
+    if when is None or now is None:
+        out["reason"] = (
+            "the boundary is an integer that is not a date, so it cannot be compared with the "
+            "server clock"
+            if kind == "integer"
+            else "the boundary or the server clock could not be read as a date"
+        )
+        return out
+    gap = (when - now).total_seconds() / 86400
+    out.update(
+        boundary_date=when.isoformat(sep=" "),
+        server_now=now.isoformat(sep=" "),
+        days_until_boundary=round(gap, 1),
+        exhausted=gap <= 0,
+    )
+    return out
+
+
+def range_window_item(schema: str, table: str, gap: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Partition item when the range window is exhausted. Pure; DDL is a comment, never run."""
+    if not gap or not gap.get("exhausted"):
+        return None
+    has_max = bool(gap.get("has_maxvalue_partition"))
+    return _partition_item(
+        schema,
+        table,
+        str(gap.get("method")),
+        "range_window_exhausted",
+        "info" if has_max else "warning",
+        f"The highest bounded partition `{gap.get('highest_partition')}` ended at "
+        f"{gap.get('boundary_date')}, already before the server time {gap.get('server_now')}. "
+        + (
+            "Current rows all land in the MAXVALUE partition, so pruning and cheap DROP PARTITION "
+            "retention no longer work. "
+            if has_max
+            else "An INSERT for a current row fails with error 1526. "
+        )
+        + "Add the next partitions (comment only): ALTER TABLE ... REORGANIZE PARTITION or "
+        "ADD PARTITION.",
+        boundary_date=gap.get("boundary_date"),
+    )

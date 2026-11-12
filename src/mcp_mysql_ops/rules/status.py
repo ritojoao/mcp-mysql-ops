@@ -29,7 +29,7 @@ from .innodb import (
 )
 from .queries import _query_review_health, slow_log_findings
 from .replication import _replication_findings, cluster_findings, role_from_replication
-from .schema import fk_mismatch_findings, stored_object_findings
+from .schema import capacity_findings, fk_mismatch_findings, stored_object_findings
 
 # ---------------------------------------------------------------------------
 # Status findings (turns SHOW GLOBAL STATUS counters into structured findings)
@@ -414,6 +414,8 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         findings += fk_mismatch_findings(inputs["schema_columns"], skipped)
     if inputs.get("schema_objects") is not None:
         findings += stored_object_findings(inputs["schema_objects"], skipped)
+    if inputs.get("capacity") is not None:
+        findings += capacity_findings(inputs["capacity"], skipped)
     if inputs.get("clients") is not None:
         findings += client_findings(inputs["clients"], skipped)
     if inputs.get("slow_log") is not None:

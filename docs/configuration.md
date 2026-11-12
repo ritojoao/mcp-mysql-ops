@@ -71,6 +71,15 @@ failures only: client errors 2002, 2003, 2006, 2013 and socket errors. Authentic
 text with a hint and never include a password: 1045, 1040/1203, 2002/2003 (unreachable after N attempts), 3024 and 1969
 (statement timeout). Read-only guard violations pass through unchanged.
 
+## Pre-flight check (doctor)
+
+`mcp-mysql-ops --doctor` loads the settings (and `MYSQL_TARGETS_FILE`, checking every target), connects with the same
+error mapping the tools use, and prints the server flavor, version and support status, the TLS mode, the number of
+missing recommended grants, whether performance_schema is on, any critical or warning access finding, and the number
+of enabled tools. It exits 0 when every target connected and 1 otherwise (2 for an invalid tool filter); a bad
+configuration prints the error and exits 1. It is read-only, runs only the `access_check` queries, never prints the
+password and does not start the server. `mcp-mysql-ops --version` prints the package version.
+
 ## Response size budget
 
 A tool result above `MCP_MAX_RESPONSE_KB` (default 256) is trimmed: the longest list anywhere in the result is halved,

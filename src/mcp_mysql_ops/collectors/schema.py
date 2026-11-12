@@ -31,7 +31,11 @@ from .innodb import _server_now
 
 
 def table_sizes(
-    s: Session, schema: str | None = None, limit: int = 20, fresh_stats: bool = False
+    s: Session,
+    schema: str | None = None,
+    limit: int = 20,
+    fresh_stats: bool = False,
+    capacity: bool = False,
 ) -> dict[str, Any]:
     if fresh_stats and s.info.has_stats_expiry:
         s.try_set("SET SESSION information_schema_stats_expiry = 0")
@@ -48,7 +52,10 @@ def table_sizes(
         if not is_timeout(exc):
             raise
         return _unavailable(timeout_reason(exc))
-    return _table_sizes_result(s, rows, schema, limit, fresh_stats)
+    out = _table_sizes_result(s, rows, schema, limit, fresh_stats)
+    if capacity:
+        out["capacity"] = capacity_report(s, rows, schema)
+    return out
 
 
 def _table_sizes_rows(s: Session, where: list[str], args: list[Any]) -> list[dict[str, Any]]:
@@ -85,6 +92,211 @@ def _table_sizes_result(
         out["truncated"] = True
         out["truncation"] = trunc
     return out
+
+
+CAPACITY_TOP = 20  # tables in the capacity block, whatever ``limit`` says
+CAPACITY_TABLESPACES = 10
+
+
+def _pairs(rows: list[dict[str, Any]]) -> tuple[str, list[Any]]:
+    marks = ",".join(["(%s,%s)"] * len(rows))
+    args: list[Any] = []
+    for r in rows:
+        args += [r["table_schema"], r["table_name"]]
+    return marks, args
+
+
+def _age_days(then: Any, now: datetime | None) -> float | None:
+    when = parse_timestamp(then) if then is not None else None
+    if when is None or now is None:
+        return None
+    return max((now - when).total_seconds() / 86400, 0.0)
+
+
+def _datadir_free(s: Session) -> tuple[float | None, str]:
+    """(free bytes of the datadir volume, reason when unknown). Only MariaDB's DISKS plugin."""
+    if not s.info.is_mariadb:
+        return None, (
+            "MySQL exposes no SQL view of free space on the datadir volume (performance_schema "
+            "has none), so days_to_full is not guessed; check the volume with the OS"
+        )
+    try:
+        datadir = str(s.variables(["datadir"]).get("datadir") or "")
+        disks = s.all("SELECT Path, Total, Used, Available FROM information_schema.DISKS")
+    except pymysql.err.MySQLError as exc:
+        return None, (
+            f"information_schema.DISKS is not readable ({exc.args[-1] if exc.args else exc}); "
+            "days_to_full is not guessed"
+        )
+    best: dict[str, Any] | None = None
+    for d in disks:
+        path = str(d.get("Path") or "")
+        if datadir.startswith(path) and (best is None or len(path) > len(str(best["Path"]))):
+            best = d
+    if best is None:
+        return None, "no information_schema.DISKS row covers @@datadir; days_to_full is not guessed"
+    return _num(best.get("Available")) * 1024, ""
+
+
+def capacity_report(s: Session, tables: list[dict[str, Any]], schema: str | None) -> dict[str, Any]:
+    """Capacity block for the largest tables: sizes, headroom, stats age, tablespaces, days_to_full.
+
+    No history is stored: growth is the lifetime average (size / age since CREATE_TIME), and
+    ``days_to_full`` is reported only when the datadir free space can be read.
+    """
+    top = tables[:CAPACITY_TOP]
+    skipped: list[dict[str, str]] = []
+    where = ["TABLE_TYPE = 'BASE TABLE'", f"TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS})"]
+    args: list[Any] = list(SYSTEM_SCHEMAS)
+    if schema:
+        where.append("TABLE_SCHEMA = %s")
+        args.append(schema)
+    try:
+        totals = (
+            s.one(
+                f"""SELECT SUM(DATA_LENGTH) AS data_bytes, SUM(INDEX_LENGTH) AS index_bytes,
+                           SUM(DATA_FREE) AS free_bytes, COUNT(*) AS table_count
+                    FROM information_schema.TABLES WHERE {" AND ".join(where)}""",
+                args,
+            )
+            or {}
+        )
+    except pymysql.err.MySQLError as exc:
+        if not is_timeout(exc):
+            raise
+        return _unavailable(timeout_reason(exc))
+    total_data = _num(totals.get("data_bytes"))
+    now = _server_now(s)
+    extra: dict[tuple[str, str], dict[str, Any]] = {}
+    stats_age: dict[tuple[str, str], Any] = {}
+    if top:
+        marks, pargs = _pairs(top)
+        try:
+            for r in s.all(
+                f"""SELECT t.TABLE_SCHEMA AS table_schema, t.TABLE_NAME AS table_name,
+                           t.AUTO_INCREMENT AS next_value, t.CREATE_TIME AS create_time,
+                           c.COLUMN_NAME AS column_name, c.COLUMN_TYPE AS column_type
+                    FROM information_schema.TABLES t
+                    LEFT JOIN information_schema.COLUMNS c
+                      ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
+                     AND c.EXTRA LIKE '%%auto_increment%%'
+                    WHERE (t.TABLE_SCHEMA, t.TABLE_NAME) IN ({marks})""",
+                pargs,
+            ):
+                extra[(str(r["table_schema"]), str(r["table_name"]))] = r
+        except pymysql.err.MySQLError as exc:
+            skipped.append({"check": "auto_increment", "reason": str(exc.args[-1])})
+        if not s.info.is_mariadb and s.info.at_least(8, 0, 0):
+            try:
+                for r in s.all(
+                    f"""SELECT database_name, table_name, last_update
+                        FROM mysql.innodb_table_stats
+                        WHERE (database_name, table_name) IN ({marks})""",
+                    pargs,
+                ):
+                    stats_age[(str(r["database_name"]), str(r["table_name"]))] = r["last_update"]
+            except pymysql.err.MySQLError as exc:
+                skipped.append({"check": "stats_age", "reason": str(exc.args[-1])})
+        else:
+            skipped.append(
+                {"check": "stats_age", "reason": "mysql.innodb_table_stats age is MySQL 8.0+ only"}
+            )
+    rows_out: list[dict[str, Any]] = []
+    growth_total = 0.0
+    for t in top:
+        key = (str(t["table_schema"]), str(t["table_name"]))
+        info = extra.get(key, {})
+        data = _num(t.get("data_bytes"))
+        entry: dict[str, Any] = {
+            "table_schema": key[0],
+            "table_name": key[1],
+            "data_bytes": int(data),
+            "index_bytes": int(_num(t.get("index_bytes"))),
+            "free_bytes": int(_num(t.get("free_bytes"))),
+            "total_bytes": int(_num(t.get("total_bytes"))),
+            "rows_estimate": t.get("rows_estimate"),
+            "share_of_data_pct": round(data / total_data * 100, 1) if total_data else 0.0,
+        }
+        if info.get("column_name"):
+            pct = advisor.auto_increment_usage_pct(info["column_type"], info.get("next_value"))
+            entry["auto_increment"] = {
+                "column": info["column_name"],
+                "column_type": info["column_type"],
+                "next_value": info.get("next_value"),
+                "max_value": advisor.auto_increment_max(info["column_type"]),
+                "headroom_pct": round(100 - pct, 1) if pct is not None else None,
+            }
+        if key in stats_age:
+            age = _age_days(stats_age[key], now)
+            entry["stats_last_update"] = stats_age[key]
+            entry["stats_age_days"] = round(age, 1) if age is not None else None
+        age = _age_days(info.get("create_time"), now)
+        if age is not None:
+            per_day = entry["total_bytes"] / max(age, 1.0)
+            entry["avg_growth_bytes_per_day"] = int(per_day)
+            growth_total += per_day
+        rows_out.append(entry)
+    tablespaces: Any
+    if not s.info.is_mariadb and s.info.at_least(8, 0, 0):
+        try:
+            tablespaces = [
+                {
+                    "tablespace": r["tablespace"],
+                    "file": r["file_name"],
+                    "free_bytes": int(_num(r["free_extents"]) * _num(r["extent_size"])),
+                    "total_bytes": int(_num(r["total_extents"]) * _num(r["extent_size"])),
+                }
+                for r in s.all(
+                    f"""SELECT TABLESPACE_NAME AS tablespace, FILE_NAME AS file_name,
+                               TOTAL_EXTENTS AS total_extents, FREE_EXTENTS AS free_extents,
+                               EXTENT_SIZE AS extent_size
+                        FROM information_schema.FILES
+                        WHERE ENGINE = 'InnoDB' AND FILE_TYPE = 'TABLESPACE'
+                        ORDER BY FREE_EXTENTS * EXTENT_SIZE DESC LIMIT {CAPACITY_TABLESPACES}"""
+                )
+            ]
+        except pymysql.err.MySQLError as exc:
+            tablespaces = _unavailable(f"information_schema.FILES: {exc.args[-1]}")
+    else:
+        tablespaces = _unavailable(
+            "information_schema.FILES does not list InnoDB tablespaces on this server"
+        )
+    free_disk, why = _datadir_free(s)
+    days: float | None = None
+    days_reason = why
+    if free_disk is not None:
+        if growth_total > 0:
+            days = round(free_disk / growth_total, 1)
+            days_reason = "lifetime average growth of the listed tables, not a forecast"
+        else:
+            days_reason = "no growth could be derived (CREATE_TIME unknown)"
+    out: dict[str, Any] = {
+        "available": True,
+        "tables": rows_out,
+        "table_count": int(_num(totals.get("table_count"))),
+        "total_data_bytes": int(total_data),
+        "total_index_bytes": int(_num(totals.get("index_bytes"))),
+        "reclaimable_bytes": int(sum(r["free_bytes"] for r in rows_out)),
+        "tablespaces": tablespaces,
+        "datadir_free_bytes": int(free_disk) if free_disk is not None else None,
+        "days_to_full": days,
+        "days_to_full_note": days_reason,
+    }
+    if skipped:
+        out["skipped_checks"] = skipped
+    return out
+
+
+def capacity_overview(s: Session) -> dict[str, Any]:
+    """health_check capacity section: the capacity block over the largest tables of the server."""
+    where = ["TABLE_TYPE = 'BASE TABLE'", f"TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS})"]
+    try:
+        rows = _table_sizes_rows(s, where, [*SYSTEM_SCHEMAS, CAPACITY_TOP])
+    except pymysql.err.MySQLError as exc:
+        if not is_timeout(exc):
+            raise
+        return _unavailable(timeout_reason(exc))
+    return capacity_report(s, rows, None)
 
 
 def index_sizes(s: Session, schema: str | None = None, limit: int = 30) -> dict[str, Any]:
@@ -594,7 +806,7 @@ def _partitions_detail(s: Session, schema: str, table: str) -> dict[str, Any]:
     rows = s.all(
         """SELECT TABLE_SCHEMA, TABLE_NAME, PARTITION_NAME, SUBPARTITION_NAME, PARTITION_METHOD,
                   PARTITION_EXPRESSION, PARTITION_ORDINAL_POSITION, PARTITION_DESCRIPTION,
-                  TABLE_ROWS
+                  TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH
            FROM information_schema.PARTITIONS
            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND PARTITION_NAME IS NOT NULL
            ORDER BY PARTITION_ORDINAL_POSITION LIMIT 8192""",
@@ -603,13 +815,24 @@ def _partitions_detail(s: Session, schema: str, table: str) -> dict[str, Any]:
     if not rows:
         return {"partitioned": False}
     names = {r["PARTITION_NAME"] for r in rows}
-    return {
+    findings = advisor.partition_items(rows)
+    out: dict[str, Any] = {
         "partitioned": True,
         "method": rows[0]["PARTITION_METHOD"],
         "expression": rows[0].get("PARTITION_EXPRESSION"),
         "partitions": len(names),
-        "findings": advisor.partition_items(rows),
+        **advisor.partition_list(rows),
     }
+    if len(rows) >= 8192:
+        out["partition_list_truncated"] = True
+    if str(rows[0]["PARTITION_METHOD"] or "").upper().startswith("RANGE"):
+        gap = advisor.next_range_boundary_gap(rows, _server_now(s))
+        out["next_range_boundary_gap"] = gap
+        item = advisor.range_window_item(schema, table, gap)
+        if item:
+            findings.append(item)
+    out["findings"] = findings
+    return out
 
 
 def _table_digests(s: Session, schema: str, table: str) -> dict[str, Any]:

@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `mcp-mysql-ops --doctor`: pre-flight check of every target (connect, version, grants, TLS) that
+  prints a report and exits non-zero on failure. `--version` already existed.
+- `table_sizes(capacity=true)` and an opt-in `capacity` section in `health_check`: share of data,
+  reclaimable free bytes, auto-increment headroom, stats age, InnoDB tablespace free extents and
+  `days_to_full` only when the datadir free space is readable (MariaDB DISKS). Findings
+  `capacity_top_table_dominates` and `capacity_free_space_reclaimable`.
+- `table_detail` partitions: `partition_list` (per partition rows and bytes),
+  `next_range_boundary_gap` and the `range_window_exhausted` finding. `partitions` stays a count.
+- `tests/test_tool_contract.py`: read-only annotations, parameter docs, row bound or stated reason,
+  README and docs/tools.md names.
+
+### Changed
+
+- Tool schemas now describe `limit`, `schema`, `target` and other shared parameters.
+- `scripts/test-docker.sh` always cleans up on exit (trap), prunes untagged images and skips fstrim
+  when the binary is missing in the WSL distro.
+
 ## [0.6.0] - 2026-11-12
 
 ### Added
