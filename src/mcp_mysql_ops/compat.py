@@ -93,6 +93,21 @@ class ServerInfo:
             return "performance_schema"
         return "information_schema"
 
+    @property
+    def has_error_log_table(self) -> bool:
+        """performance_schema.error_log: MySQL 8.0.22+ only (MariaDB has no SQL error log)."""
+        return not self.is_mariadb and self.at_least(8, 0, 22)
+
+    @property
+    def processlist_source(self) -> str:
+        """information_schema.PROCESSLIST is deprecated in MySQL 8.0.22+ and takes the global
+        LOCK_thd_list mutex; performance_schema.processlist does not (it needs
+        performance_schema ON, which the caller checks). MariaDB and 5.7 only have the
+        information_schema view."""
+        if not self.is_mariadb and self.at_least(8, 0, 22):
+            return "performance_schema.processlist"
+        return "information_schema.PROCESSLIST"
+
     # --- session guards --------------------------------------------------
 
     def statement_timeout_sql(self, seconds: int) -> str | None:

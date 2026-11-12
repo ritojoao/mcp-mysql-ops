@@ -48,6 +48,14 @@ def _perf_schema_on(s: Session) -> bool:
     return str(s.scalar("SELECT @@performance_schema")) in ("1", "ON")
 
 
+def _processlist_table(s: Session) -> str:
+    """performance_schema.processlist on MySQL 8.0.22+ when performance_schema is ON."""
+    source = s.info.processlist_source
+    if source.startswith("performance_schema") and not _perf_schema_on(s):
+        return "information_schema.PROCESSLIST"
+    return source
+
+
 def _unavailable(reason: str) -> dict[str, Any]:
     return {"available": False, "reason": reason}
 
@@ -236,6 +244,7 @@ def processlist(
     db: str | None = None,
     command: str | None = None,
 ) -> dict[str, Any]:
+    table = _processlist_table(s)
     where = ["ID <> CONNECTION_ID()", "TIME >= %s"]
     args: list[Any] = [int(min_time_seconds)]
     for column, value in (("USER", user), ("DB", db), ("COMMAND", command)):
@@ -248,7 +257,7 @@ def processlist(
     rows = s.all(
         f"""SELECT ID AS id, USER AS user, HOST AS host, DB AS db, COMMAND AS command,
                    TIME AS time_seconds, STATE AS state, LEFT(INFO, {QUERY_TEXT_MAX}) AS query
-            FROM information_schema.PROCESSLIST
+            FROM {table}
             WHERE {" AND ".join(where)}
             ORDER BY TIME DESC
             LIMIT %s""",
@@ -259,9 +268,9 @@ def processlist(
 
 def connection_summary(s: Session) -> dict[str, Any]:
     by = s.all(
-        """SELECT USER AS user, SUBSTRING_INDEX(HOST, ':', 1) AS client_host, DB AS db,
+        f"""SELECT USER AS user, SUBSTRING_INDEX(HOST, ':', 1) AS client_host, DB AS db,
                   COMMAND AS command, COUNT(*) AS sessions, MAX(TIME) AS max_time_seconds
-           FROM information_schema.PROCESSLIST
+           FROM {_processlist_table(s)}
            GROUP BY USER, SUBSTRING_INDEX(HOST, ':', 1), DB, COMMAND
            ORDER BY sessions DESC"""
     )
@@ -279,6 +288,7 @@ def connection_summary(s: Session) -> dict[str, Any]:
 
 
 def long_transactions(s: Session, min_seconds: int = 60, limit: int = 50) -> dict[str, Any]:
+    table = _processlist_table(s)
     rows = s.all(
         f"""SELECT t.trx_id, t.trx_mysql_thread_id AS pid, t.trx_state AS state,
                    t.trx_started AS started,
@@ -288,7 +298,7 @@ def long_transactions(s: Session, min_seconds: int = 60, limit: int = 50) -> dic
                    p.USER AS user, p.HOST AS host, p.DB AS db, p.COMMAND AS command,
                    LEFT(t.trx_query, {QUERY_TEXT_MAX}) AS query
             FROM information_schema.INNODB_TRX t
-            LEFT JOIN information_schema.PROCESSLIST p ON p.ID = t.trx_mysql_thread_id
+            LEFT JOIN {table} p ON p.ID = t.trx_mysql_thread_id
             WHERE t.trx_started <= NOW() - INTERVAL %s SECOND
             ORDER BY t.trx_started
             LIMIT %s""",
@@ -1288,6 +1298,216 @@ def users(s: Session) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Error log, memory, workload review
+
+ERROR_LOG_PRIORITIES = ("System", "Error", "Warning", "Note")  # most to least severe
+_ERROR_LOG_MISSING = (*_ACCESS_DENIED, 1146, 1109, 1054)
+
+
+def error_log(
+    s: Session,
+    since_minutes: int = 60,
+    min_priority: str = "Warning",
+    subsystem: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Recent MySQL error log entries from performance_schema.error_log (MySQL 8.0.22+)."""
+    wanted = {p.lower(): p for p in ERROR_LOG_PRIORITIES}
+    prio = wanted.get(str(min_priority).strip().lower())
+    if prio is None:
+        raise ValueError(f"min_priority must be one of {', '.join(ERROR_LOG_PRIORITIES)}")
+    if not s.info.has_error_log_table:
+        return _unavailable(
+            "performance_schema.error_log exists only on MySQL 8.0.22+; this server "
+            f"({s.info.flavor} {s.info.version_str}) has no SQL-accessible error log"
+        )
+    minutes = clamp(since_minutes, 1, 10080)
+    limit = clamp(limit, 1, 500)
+    prios = list(ERROR_LOG_PRIORITIES[: ERROR_LOG_PRIORITIES.index(prio) + 1])
+    where = ["LOGGED >= NOW() - INTERVAL %s MINUTE", f"PRIO IN ({','.join(['%s'] * len(prios))})"]
+    args: list[Any] = [minutes, *prios]
+    if subsystem:
+        where.append("SUBSYSTEM = %s")
+        args.append(subsystem)
+    args.append(limit)
+    try:
+        rows = s.all(
+            f"""SELECT LOGGED AS logged, PRIO AS prio, ERROR_CODE AS error_code,
+                       SUBSYSTEM AS subsystem, LEFT(DATA, {QUERY_TEXT_MAX}) AS message
+                FROM performance_schema.error_log
+                WHERE {" AND ".join(where)}
+                ORDER BY LOGGED DESC
+                LIMIT %s""",
+            args,
+        )
+    except pymysql.err.MySQLError as exc:
+        if exc.args and exc.args[0] in _ERROR_LOG_MISSING:
+            return _unavailable(str(exc.args[-1]))
+        raise
+    by_prio: dict[str, int] = {}
+    by_code: dict[str, int] = {}
+    for r in rows:
+        by_prio[str(r.get("prio"))] = by_prio.get(str(r.get("prio")), 0) + 1
+        code = str(r.get("error_code"))
+        by_code[code] = by_code.get(code, 0) + 1
+    top_codes = sorted(by_code.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    return {
+        "available": True,
+        "since_minutes": minutes,
+        "min_priority": prio,
+        "subsystem": subsystem,
+        "count": len(rows),
+        "truncated": len(rows) >= limit,
+        "counts_by_prio": by_prio,
+        "top_error_codes": [{"error_code": c, "count": n} for c, n in top_codes],
+        "entries": rows,
+    }
+
+
+def _memory_section(s: Session, sql: str, args: list[Any], shape: Any) -> dict[str, Any]:
+    section = _io_section(s, sql, args, shape)
+    if section.get("available"):
+        section = {"available": True, "rows": section["rows"]}
+    return section
+
+
+def _bytes_row(r: dict[str, Any], *names: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in r.items():
+        out[key] = int(_num(value)) if key.endswith("_bytes") else value
+    for name in names:
+        out[f"fmt_{name}"] = fmt_bytes(out.get(name))
+    return out
+
+
+def memory_usage(s: Session, limit: int = 20) -> dict[str, Any]:
+    """Allocated memory from performance_schema instrumentation plus a worst-case estimate."""
+    limit = clamp(limit, 1, 200)
+    estimate: dict[str, Any] | None = None
+    try:
+        estimate = advisor.memory_estimate(s.variables(advisor.MEMORY_VARIABLES))
+    except pymysql.err.MySQLError:
+        estimate = None
+    if s.info.is_mariadb and not s.info.at_least(10, 5, 0):
+        return {
+            **_unavailable("memory instrumentation in performance_schema needs MariaDB 10.5+"),
+            "estimate": estimate,
+        }
+    if not _perf_schema_on(s):
+        return {
+            **_unavailable("performance_schema is OFF (set performance_schema = ON and restart)"),
+            "estimate": estimate,
+        }
+
+    total_sec = _memory_section(
+        s,
+        """SELECT COALESCE(SUM(CURRENT_NUMBER_OF_BYTES_USED), 0) AS current_bytes
+           FROM performance_schema.memory_summary_global_by_event_name""",
+        [],
+        lambda r: _bytes_row(r, "current_bytes"),
+    )
+    total: dict[str, Any] = (
+        {"available": True, **total_sec["rows"][0]} if total_sec.get("available") else total_sec
+    )
+    top_events = _memory_section(
+        s,
+        """SELECT EVENT_NAME AS event_name, CURRENT_NUMBER_OF_BYTES_USED AS current_bytes,
+                  HIGH_NUMBER_OF_BYTES_USED AS high_water_bytes
+           FROM performance_schema.memory_summary_global_by_event_name
+           WHERE CURRENT_NUMBER_OF_BYTES_USED > 0
+           ORDER BY CURRENT_NUMBER_OF_BYTES_USED DESC LIMIT %s""",
+        [limit],
+        lambda r: _bytes_row(r, "current_bytes", "high_water_bytes"),
+    )
+    by_thread = _memory_section(
+        s,
+        """SELECT t.PROCESSLIST_ID AS processlist_id, t.PROCESSLIST_USER AS user,
+                  t.PROCESSLIST_HOST AS host, t.NAME AS thread_name,
+                  SUM(m.CURRENT_NUMBER_OF_BYTES_USED) AS current_bytes
+           FROM performance_schema.memory_summary_by_thread_by_event_name m
+           JOIN performance_schema.threads t ON t.THREAD_ID = m.THREAD_ID
+           GROUP BY t.THREAD_ID, t.PROCESSLIST_ID, t.PROCESSLIST_USER, t.PROCESSLIST_HOST, t.NAME
+           HAVING SUM(m.CURRENT_NUMBER_OF_BYTES_USED) > 0
+           ORDER BY current_bytes DESC LIMIT %s""",
+        [limit],
+        lambda r: _bytes_row(r, "current_bytes"),
+    )
+    by_user = _memory_section(
+        s,
+        """SELECT COALESCE(USER, 'background') AS user,
+                  SUM(CURRENT_NUMBER_OF_BYTES_USED) AS current_bytes
+           FROM performance_schema.memory_summary_by_user_by_event_name
+           GROUP BY USER
+           HAVING SUM(CURRENT_NUMBER_OF_BYTES_USED) > 0
+           ORDER BY current_bytes DESC LIMIT %s""",
+        [limit],
+        lambda r: _bytes_row(r, "current_bytes"),
+    )
+    if estimate is not None:
+        estimate = {
+            **estimate,
+            "fmt_total_upper_bound": fmt_bytes(estimate["total_upper_bound_bytes"]),
+        }
+    return {
+        "available": True,
+        "total": total,
+        "top_events": top_events,
+        "by_thread": by_thread,
+        "by_user": by_user,
+        "estimate": estimate,
+    }
+
+
+_REVIEW_FETCH = 1000
+
+
+def query_review(s: Session, schema: str | None = None, limit: int = 20) -> dict[str, Any]:
+    """Ranked workload findings per statement digest (rules in advisor.review_digests)."""
+    if not _perf_schema_on(s):
+        return _unavailable(
+            "performance_schema is OFF (MariaDB default). Enable with performance_schema=ON "
+            "in the server config and restart."
+        )
+    limit = clamp(limit, 1, 200)
+    where = [
+        "DIGEST_TEXT IS NOT NULL",
+        f"(SCHEMA_NAME IS NULL OR SCHEMA_NAME NOT IN ({_SYS_PLACEHOLDERS}))",
+    ]
+    args: list[Any] = list(SYSTEM_SCHEMAS)
+    if schema:
+        where.append("SCHEMA_NAME = %s")
+        args.append(schema)
+    args.append(_REVIEW_FETCH)
+    rows = s.all(
+        f"""SELECT SCHEMA_NAME AS db, DIGEST AS digest,
+                   LEFT(DIGEST_TEXT, {QUERY_TEXT_MAX}) AS query,
+                   COUNT_STAR AS exec_count,
+                   ROUND(SUM_TIMER_WAIT / 1e12, 6) AS total_latency_s,
+                   ROUND(AVG_TIMER_WAIT / 1e12, 6) AS avg_latency_s,
+                   ROUND(MAX_TIMER_WAIT / 1e12, 6) AS max_latency_s,
+                   ROUND(SUM_LOCK_TIME / 1e12, 6) AS lock_latency_s,
+                   SUM_ROWS_EXAMINED AS rows_examined, SUM_ROWS_SENT AS rows_sent,
+                   SUM_ROWS_AFFECTED AS rows_affected, SUM_NO_INDEX_USED AS no_index_used,
+                   SUM_CREATED_TMP_DISK_TABLES AS tmp_disk_tables,
+                   SUM_SORT_MERGE_PASSES AS sort_merge_passes, SUM_ERRORS AS errors,
+                   FIRST_SEEN AS first_seen, LAST_SEEN AS last_seen
+            FROM performance_schema.events_statements_summary_by_digest
+            WHERE {" AND ".join(where)}
+            ORDER BY SUM_TIMER_WAIT DESC
+            LIMIT %s""",
+        args,
+    )
+    findings = advisor.review_digests(rows, limit)
+    return {
+        "available": True,
+        "digests_examined": len(rows),
+        "note": "Computed over the heaviest digests by total latency since the last reset.",
+        "thresholds": advisor.query_review_thresholds(),
+        "findings": findings,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Advisors: config_review, health_check, schema_review, explain_digest
 
 
@@ -1358,6 +1578,11 @@ def health_check(s: Session) -> dict[str, Any]:
         "long_transactions": gather("long_transactions", lambda: long_transactions(s, 300, 20)),
         "lock_waits": gather("lock_waits", lambda: lock_waits(s, 20)),
         "users": gather("users", lambda: users(s)),
+        "error_log": gather(
+            "error_log",
+            lambda: error_log(s, advisor.ERROR_LOG_WINDOW_MINUTES, "Error", limit=200),
+        ),
+        "query_review": gather("query_review", lambda: query_review(s, limit=5)),
         "skipped_checks": skipped,
     }
     return advisor.evaluate_health(inputs)

@@ -27,6 +27,12 @@ GOOD = {
     "max_connections": "200",
     "wait_timeout": "600",
     "innodb_redo_log_capacity": str(2 * GIB),
+    "sort_buffer_size": "262144",
+    "join_buffer_size": "262144",
+    "read_buffer_size": "131072",
+    "read_rnd_buffer_size": "262144",
+    "thread_stack": "1048576",
+    "binlog_cache_size": "32768",
 }
 
 DATA = 100 * 1024**2

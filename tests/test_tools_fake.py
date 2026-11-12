@@ -203,9 +203,9 @@ def test_users_never_selects_password_columns():
 
 
 def test_processlist_filters_are_bound_not_interpolated():
-    s = FakeSession(MYSQL84, [("information_schema.PROCESSLIST", [])])
+    s = FakeSession(MYSQL84, [("@@performance_schema", [{"v": 1}]), ("processlist", [])])
     tools.processlist(s, user="app'; DROP TABLE x", db="opsdb", command="Query")
-    sql, args = s.queries[0]
+    sql, args = s.queries[-1]
     assert "USER = %s" in sql and "DB = %s" in sql and "COMMAND = %s" in sql
     assert "DROP" not in sql
     assert args == [0, "app'; DROP TABLE x", "opsdb", "Query", 50]
@@ -213,9 +213,9 @@ def test_processlist_filters_are_bound_not_interpolated():
 
 
 def test_processlist_default_hides_sleeping_and_has_no_filters():
-    s = FakeSession(MYSQL84, [("information_schema.PROCESSLIST", [])])
+    s = FakeSession(MYSQL84, [("@@performance_schema", [{"v": 1}]), ("processlist", [])])
     tools.processlist(s)
-    sql, args = s.queries[0]
+    sql, args = s.queries[-1]
     assert "NOT IN ('Sleep'" in sql
     assert "USER = %s" not in sql
     assert args == [0, 50]
@@ -771,3 +771,49 @@ def test_io_hotspots_reports_disabled_instruments_and_consumers():
     assert d["consumers_disabled"] == ["global_instrumentation"]
     assert res["waits"]["rows"] == []
     assert len(d["hints"]) == 2
+
+
+# --- processlist source ---------------------------------------------------------------------
+
+
+def ps_state(on):
+    return ("@@performance_schema", [{"v": 1 if on else 0}])
+
+
+@pytest.mark.parametrize(
+    "info, ps_on, expected",
+    [
+        (MYSQL84, True, "performance_schema.processlist"),
+        (MYSQL84, False, "information_schema.PROCESSLIST"),
+        (MARIADB118, True, "information_schema.PROCESSLIST"),
+        (MYSQL57, True, "information_schema.PROCESSLIST"),
+    ],
+)
+def test_processlist_from_clause_follows_version_and_performance_schema(info, ps_on, expected):
+    s = FakeSession(info, [ps_state(ps_on), ("PROCESSLIST|processlist", [])])
+    tools.processlist(s)
+    sql = s.queries[-1][0]
+    assert f"FROM {expected}" in sql
+    # same output columns on both sources
+    for col in ("AS id", "AS user", "AS host", "AS db", "AS command", "AS time_seconds"):
+        assert col in sql
+
+
+def test_connection_summary_and_long_transactions_use_processlist_source():
+    s = FakeSession(
+        MYSQL84,
+        [
+            ps_state(True),
+            ("INNODB_TRX", []),
+            ("FROM performance_schema.processlist", []),
+            ("SHOW GLOBAL STATUS", []),
+            ("SHOW GLOBAL VARIABLES", []),
+            ("SHOW ENGINE INNODB STATUS", [{"Status": ""}]),
+            ("innodb_metrics|INNODB_METRICS", []),
+        ],
+    )
+    tools.connection_summary(s)
+    tools.long_transactions(s)
+    assert s.sql_seen("FROM performance_schema.processlist")
+    assert s.sql_seen("JOIN performance_schema.processlist p")
+    assert not s.sql_seen("information_schema.PROCESSLIST")

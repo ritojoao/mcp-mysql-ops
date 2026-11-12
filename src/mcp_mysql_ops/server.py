@@ -6,6 +6,7 @@ import argparse
 import ipaddress
 import logging
 import os
+import sys
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -15,7 +16,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 
 from . import __version__, tools
-from .db import Session, Settings, open_session
+from .db import ConfigError, Session, Settings, open_session
 
 log = logging.getLogger("mcp_mysql_ops")
 
@@ -29,7 +30,9 @@ mcp = FastMCP(
         "configuration, replication, transactions, locks and accounts; checks the account "
         "cannot run are listed in skipped_checks. Then drill down: server_info, server_status, "
         "config_review; processlist, lock_waits and long_transactions for incidents; "
-        "top_queries and explain_digest for slow workload; "
+        "top_queries, query_review (ranked digest-level findings) and explain_digest for slow "
+        "workload; error_log for recent server errors (MySQL 8.0.22+); memory_usage for "
+        "allocated memory and a worst-case estimate; "
         "innodb_metrics for buffer pool, redo and purge; "
         "io_hotspots for table and file I/O; table_sizes, index_sizes, "
         "unused_indexes and schema_review for storage and design; replication_status for replicas."
@@ -162,6 +165,42 @@ def top_queries(
 
 
 @_tool
+def query_review(schema: str | None = None, limit: int = 20) -> dict[str, Any]:
+    """Ranked workload findings per statement digest from performance_schema: full scans,
+    rows examined per row sent, on-disk temp tables, sort merge passes, error rate and a
+    dominant statement. Each finding names a digest to pass to explain_digest."""
+    return run(tools.query_review, schema=schema, limit=limit)
+
+
+@_tool
+def error_log(
+    since_minutes: int = 60,
+    min_priority: Literal["System", "Error", "Warning", "Note"] = "Warning",
+    subsystem: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Recent server error log entries from performance_schema.error_log (MySQL 8.0.22+),
+    newest first, with counts by priority and the top error codes. since_minutes 1-10080,
+    limit 1-500. MariaDB and MySQL 5.7 report unavailable (no SQL-accessible error log)."""
+    return run(
+        tools.error_log,
+        since_minutes=since_minutes,
+        min_priority=min_priority,
+        subsystem=subsystem,
+        limit=limit,
+    )
+
+
+@_tool
+def memory_usage(limit: int = 20) -> dict[str, Any]:
+    """Memory allocated now from performance_schema instrumentation: total, top event names with
+    high-water marks, top threads and users; plus an 'estimate' block, a worst-case upper bound
+    computed from global variables (buffer pool + per-connection buffers x max_connections +
+    tmp_table_size). Sections the server or account cannot provide are reported unavailable."""
+    return run(tools.memory_usage, limit=limit)
+
+
+@_tool
 def replication_status(include_raw: bool = False) -> dict[str, Any]:
     """Replica side (IO/SQL threads, lag, errors, GTID) and source side (binlog position,
     connected replicas). Column names normalized to Source/Replica on every version."""
@@ -276,6 +315,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
     logging.basicConfig(level=args.log_level.upper())
+
+    try:
+        get_settings()
+    except ConfigError as exc:
+        print(f"mcp-mysql-ops: configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
 
     if args.transport == "http":
         token = os.environ.get("MCP_AUTH_TOKEN", "")

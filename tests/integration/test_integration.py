@@ -353,3 +353,50 @@ def test_io_hotspots_sections_and_limit(monitor_settings):
             assert len(section["rows"]) <= 3
     assert "wait_instruments" in res["diagnostics"] or "setup" in res["diagnostics"]
     assert all(r["table_schema"] == "opsdb" for r in scoped["table_io"].get("rows", []))
+
+
+def test_error_log_as_monitor(monitor_settings):
+    with open_session(monitor_settings) as s:
+        res = tools.error_log(s, since_minutes=10080, min_priority="Note", limit=20)
+        flavor = s.info.flavor
+    if flavor == "mariadb":
+        assert res["available"] is False
+        return
+    assert res["available"] is True, res
+    assert isinstance(res["entries"], list)
+    assert isinstance(res["counts_by_prio"], dict)
+
+
+def test_memory_usage_as_monitor(monitor_settings):
+    with open_session(monitor_settings) as s:
+        res = tools.memory_usage(s, limit=5)
+    assert res["estimate"] is None or res["estimate"]["total_upper_bound_bytes"] > 0
+    if not res["available"]:
+        assert res["reason"]
+        return
+    for name in ("total", "top_events", "by_thread", "by_user"):
+        assert "available" in res[name], (name, res[name])
+    if res["total"]["available"]:
+        assert res["total"]["current_bytes"] >= 0
+
+
+def test_query_review_finds_full_scan_and_explain_accepts_digest(monitor_settings):
+    conn = root_connect(database="opsdb")
+    with conn.cursor() as c:
+        for _ in range(120):
+            c.execute("SELECT * FROM orders WHERE created = '2000-01-01 00:00:00'")
+            c.fetchall()
+    conn.close()
+    with open_session(monitor_settings) as s:
+        res = tools.query_review(s, schema="opsdb", limit=50)
+        if not res["available"]:
+            assert tools.explain_digest(s, "0" * 64)["available"] is False
+            return
+        hits = [
+            f
+            for f in res["findings"]
+            if f["rule"] == "no_index_used" and "orders" in f["query"].lower()
+        ]
+        assert hits, res["findings"]
+        explained = tools.explain_digest(s, hits[0]["digest"])
+    assert explained["available"], explained

@@ -136,3 +136,18 @@ def test_stats_expiry_only_mysql8():
 )
 def test_normalize_replication_key(old, new):
     assert normalize_replication_key(old) == new
+
+
+@pytest.mark.parametrize(
+    "raw, comment, source",
+    [
+        ("8.4.3", "", "performance_schema.processlist"),
+        ("8.0.22", "", "performance_schema.processlist"),
+        ("8.0.21", "", "information_schema.PROCESSLIST"),
+        ("5.7.44", "", "information_schema.PROCESSLIST"),
+        ("11.8.2-MariaDB", "", "information_schema.PROCESSLIST"),
+        ("10.6.18-MariaDB", "", "information_schema.PROCESSLIST"),
+    ],
+)
+def test_processlist_source(raw, comment, source):
+    assert parse_version(raw, comment).processlist_source == source

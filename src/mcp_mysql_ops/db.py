@@ -5,9 +5,9 @@ from __future__ import annotations
 import datetime as dt
 import decimal
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import pymysql
@@ -19,32 +19,133 @@ from .compat import ServerInfo, parse_version
 _SYNTAX_ERRORS = {1064}
 
 
+SSL_MODES = ("DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY")
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
+
+
+class ConfigError(ValueError):
+    """Invalid connection settings; the message names the variable, never a secret."""
+
+
+def _env_int(e: Mapping[str, str], name: str, default: int) -> int:
+    raw = e.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer (got {raw!r})") from None
+
+
+def _env_bool(e: Mapping[str, str], name: str) -> bool | None:
+    raw = e.get(name)
+    if raw is None or raw.strip() == "":
+        return None
+    v = raw.strip().lower()
+    if v in _TRUE:
+        return True
+    if v in _FALSE:
+        return False
+    raise ConfigError(f"{name} must be true or false (got {raw!r})")
+
+
+def _read_password_file(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", newline="") as fh:
+            text = fh.read()
+    except OSError as exc:
+        raise ConfigError(
+            f"MYSQL_PASSWORD_FILE could not be read ({type(exc).__name__}: {exc.strerror})"
+        ) from None
+    if text.endswith("\r\n"):
+        return text[:-2]
+    if text.endswith("\n"):
+        return text[:-1]
+    return text
+
+
 @dataclass(frozen=True)
 class Settings:
     host: str = "127.0.0.1"
     port: int = 3306
     user: str = "root"
-    password: str = ""
+    password: str = field(default="", repr=False)
     database: str | None = None
     unix_socket: str | None = None
     ssl_ca: str | None = None
+    ssl_cert: str | None = None
+    ssl_key: str | None = None
+    ssl_verify_identity: bool | None = None  # None: true when a CA is set
+    ssl_mode: str | None = None
     connect_timeout: int = 10
     query_timeout: int = 30
 
     @classmethod
-    def from_env(cls, env: dict[str, str] | None = None) -> Settings:
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         e = os.environ if env is None else env
+        password = e.get("MYSQL_PASSWORD", "")
+        pw_file = e.get("MYSQL_PASSWORD_FILE") or None
+        if pw_file:
+            if password:
+                raise ConfigError("set only one of MYSQL_PASSWORD and MYSQL_PASSWORD_FILE")
+            password = _read_password_file(pw_file)
+        mode_raw = (e.get("MYSQL_SSL_MODE") or "").strip().upper()
+        if mode_raw and mode_raw not in SSL_MODES:
+            raise ConfigError(f"MYSQL_SSL_MODE must be one of {', '.join(SSL_MODES)}")
+        ssl_ca = e.get("MYSQL_SSL_CA") or None
+        if mode_raw in ("VERIFY_CA", "VERIFY_IDENTITY") and not ssl_ca:
+            raise ConfigError(f"MYSQL_SSL_MODE={mode_raw} requires MYSQL_SSL_CA")
+        ssl_cert = e.get("MYSQL_SSL_CERT") or None
+        ssl_key = e.get("MYSQL_SSL_KEY") or None
+        if bool(ssl_cert) != bool(ssl_key):
+            raise ConfigError("MYSQL_SSL_CERT and MYSQL_SSL_KEY must be set together")
         return cls(
             host=e.get("MYSQL_HOST", "127.0.0.1"),
-            port=int(e.get("MYSQL_PORT", "3306")),
+            port=_env_int(e, "MYSQL_PORT", 3306),
             user=e.get("MYSQL_USER", "root"),
-            password=e.get("MYSQL_PASSWORD", ""),
+            password=password,
             database=e.get("MYSQL_DATABASE") or None,
             unix_socket=e.get("MYSQL_SOCKET") or None,
-            ssl_ca=e.get("MYSQL_SSL_CA") or None,
-            connect_timeout=int(e.get("MYSQL_CONNECT_TIMEOUT", "10")),
-            query_timeout=int(e.get("MYSQL_QUERY_TIMEOUT", "30")),
+            ssl_ca=ssl_ca,
+            ssl_cert=ssl_cert,
+            ssl_key=ssl_key,
+            ssl_verify_identity=_env_bool(e, "MYSQL_SSL_VERIFY_IDENTITY"),
+            ssl_mode=mode_raw or None,
+            connect_timeout=_env_int(e, "MYSQL_CONNECT_TIMEOUT", 10),
+            query_timeout=_env_int(e, "MYSQL_QUERY_TIMEOUT", 30),
         )
+
+    def ssl_kwargs(self) -> dict[str, Any]:
+        """PyMySQL ``ssl``/``ssl_verify_*`` kwargs for these settings (empty: no TLS)."""
+        mode = self.ssl_mode
+        if mode == "DISABLED":
+            return {}
+        have_files = bool(self.ssl_ca or self.ssl_cert)
+        if mode is None and not have_files:
+            return {}
+        if mode == "PREFERRED" and not have_files:
+            return {}  # PyMySQL cannot fall back from TLS; PREFERRED without material is plain
+        verify_identity = self.ssl_verify_identity
+        if verify_identity is None:
+            verify_identity = mode == "VERIFY_IDENTITY" or (mode is None and bool(self.ssl_ca))
+        if mode == "VERIFY_IDENTITY":
+            verify_identity = True
+        ssl: dict[str, Any] = {}
+        for key, value in (("ca", self.ssl_ca), ("cert", self.ssl_cert), ("key", self.ssl_key)):
+            if value:
+                ssl[key] = value
+        out: dict[str, Any] = {}
+        if self.ssl_ca and mode not in ("PREFERRED", "REQUIRED"):
+            ssl["check_hostname"] = bool(verify_identity)
+        else:
+            # Encrypt without validating the server certificate: REQUIRED/PREFERRED semantics,
+            # or client certificate only (no CA to validate against).
+            ssl["check_hostname"] = False
+            ssl["verify_mode"] = False
+            out["ssl_verify_cert"] = False
+        out["ssl"] = ssl
+        return out
 
 
 def to_jsonable(value: Any) -> Any:
@@ -143,8 +244,7 @@ def connect(settings: Settings) -> pymysql.connections.Connection:
     else:
         kwargs["host"] = settings.host
         kwargs["port"] = settings.port
-    if settings.ssl_ca:
-        kwargs["ssl"] = {"ca": settings.ssl_ca}
+    kwargs.update(settings.ssl_kwargs())
     return pymysql.connect(**kwargs)
 
 

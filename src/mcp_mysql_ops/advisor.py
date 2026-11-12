@@ -117,8 +117,8 @@ def status_findings(status: dict[str, Any], variables: dict[str, Any]) -> list[F
                 "queries",
                 "Many implicit temp tables spill to disk",
                 f"{tmp_disk_pct:.0f}% of implicit temp tables went to disk.",
-                "Check top_queries ordered by tmp_disk_tables; review "
-                "tmp_table_size/max_heap_table_size.",
+                "Run query_review to find the statements responsible (or top_queries ordered "
+                "by tmp_disk_tables); review tmp_table_size/max_heap_table_size.",
             )
         )
     if aborted_pct > 5 and g("Connections") > 100:
@@ -141,7 +141,8 @@ def status_findings(status: dict[str, Any], variables: dict[str, Any]) -> list[F
                 "queries",
                 "Joins without a usable index",
                 f"Select_full_join = {int(g('Select_full_join'))} (joins without usable index).",
-                "Use top_queries ordered by no_index_used to find them.",
+                "Run query_review to find the statements responsible (or top_queries ordered "
+                "by no_index_used).",
             )
         )
     if dirty_pct > 75:
@@ -179,6 +180,12 @@ CONFIG_VARIABLES = (
     "innodb_redo_log_capacity",
     "innodb_log_file_size",
     "innodb_log_files_in_group",
+    "sort_buffer_size",
+    "join_buffer_size",
+    "read_buffer_size",
+    "read_rnd_buffer_size",
+    "thread_stack",
+    "binlog_cache_size",
 )
 
 _SKIP = object()  # rule cannot be evaluated on this server (variable does not exist)
@@ -464,6 +471,29 @@ def _redo_capacity(c: _Ctx) -> Any:
     )
 
 
+def _per_connection_memory(c: _Ctx) -> Any:
+    if not c.has("innodb_buffer_pool_size", "max_connections"):
+        return _SKIP
+    if not any(c.has(n) for n in PER_CONNECTION_BUFFERS):
+        return _SKIP
+    est = memory_estimate(c.v)
+    bp = c.num("innodb_buffer_pool_size") or 0.0
+    if est is None or bp <= 0 or est["per_connection_total_bytes"] <= 2 * bp:
+        return None
+    return make_finding(
+        "per_connection_memory_high",
+        "info",
+        "memory",
+        "Per-connection buffers could add up to more than twice the buffer pool",
+        f"max_connections ({est['max_connections']}) x per-connection buffers "
+        f"({_mib(est['per_connection_bytes'])}) = {_mib(est['per_connection_total_bytes'])} "
+        f"worst case, against a {_mib(bp)} buffer pool. This is an upper bound (buffers are "
+        "allocated on demand), not a prediction, and it says nothing about installed RAM.",
+        "Run memory_usage to see actual allocation; keep sort/join/read buffers small "
+        "globally and raise them per session for the few queries that need it.",
+    )
+
+
 CONFIG_RULES: tuple[tuple[str, Rule], ...] = (
     ("sync_binlog_not_durable", _sync_binlog),
     ("innodb_flush_log_not_durable", _flush_log),
@@ -479,6 +509,7 @@ CONFIG_RULES: tuple[tuple[str, Rule], ...] = (
     ("max_connections_high", _max_connections),
     ("wait_timeout_high", _wait_timeout),
     ("redo_log_small", _redo_capacity),
+    ("per_connection_memory_high", _per_connection_memory),
 )
 
 
@@ -1056,7 +1087,7 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
     Every key is optional; a missing key means that check was not run. A value shaped
     ``{"available": False, "reason": ...}`` moves the check to ``skipped_checks``.
     Keys: server, info, variables, status, user_data_bytes, replication, innodb, long_transactions,
-    lock_waits, users, skipped_checks.
+    lock_waits, users, error_log, query_review, skipped_checks.
     """
     skipped: list[dict[str, str]] = list(inputs.get("skipped_checks") or [])
     findings: list[Finding] = []
@@ -1078,6 +1109,10 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         findings += _lock_findings(inputs["lock_waits"], skipped)
     if inputs.get("users") is not None:
         findings += _account_findings(inputs["users"], skipped)
+    if inputs.get("error_log") is not None:
+        findings += _error_log_findings(inputs["error_log"], skipped)
+    if inputs.get("query_review") is not None:
+        findings += _query_review_health(inputs["query_review"], findings, skipped)
     if variables.get("performance_schema") is not None and not _is_on(
         variables["performance_schema"]
     ):
@@ -1107,4 +1142,284 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         "findings": ranked,
         "skipped_checks": skipped,
         "server": inputs.get("server") or {},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Memory estimate (worst case from global variables)
+
+PER_CONNECTION_BUFFERS = (
+    "sort_buffer_size",
+    "join_buffer_size",
+    "read_buffer_size",
+    "read_rnd_buffer_size",
+    "thread_stack",
+    "binlog_cache_size",
+)
+GLOBAL_BUFFERS = ("innodb_buffer_pool_size", "key_buffer_size", "innodb_log_buffer_size")
+MEMORY_VARIABLES = (
+    *GLOBAL_BUFFERS,
+    "max_connections",
+    *PER_CONNECTION_BUFFERS,
+    "tmp_table_size",
+)
+MEMORY_FORMULA = (
+    "innodb_buffer_pool_size + key_buffer_size + innodb_log_buffer_size + max_connections * "
+    "(sort_buffer_size + join_buffer_size + read_buffer_size + read_rnd_buffer_size + "
+    "thread_stack + binlog_cache_size) + tmp_table_size"
+)
+
+
+def memory_estimate(variables: dict[str, Any]) -> dict[str, Any] | None:
+    """Worst-case memory from global variables. Pure. None when nothing could be computed.
+
+    An upper bound: per-connection buffers are allocated on demand and the formula counts one
+    tmp_table_size only. Variables the server does not have count as 0 and are listed in
+    ``missing_variables``.
+    """
+    values = {n: _to_float(variables.get(n)) for n in MEMORY_VARIABLES}
+    missing = [n for n, v in values.items() if v is None]
+    if len(missing) == len(MEMORY_VARIABLES):
+        return None
+
+    def v(name: str) -> int:
+        return int(values[name] or 0)
+
+    buffers = sum(v(n) for n in GLOBAL_BUFFERS)
+    per_conn = sum(v(n) for n in PER_CONNECTION_BUFFERS)
+    max_conn = v("max_connections")
+    total = buffers + max_conn * per_conn + v("tmp_table_size")
+    return {
+        "kind": "upper bound (worst case, not a prediction; installed RAM is unknown)",
+        "formula": MEMORY_FORMULA,
+        "global_buffers_bytes": buffers,
+        "max_connections": max_conn,
+        "per_connection_bytes": per_conn,
+        "per_connection_total_bytes": max_conn * per_conn,
+        "tmp_table_size_bytes": v("tmp_table_size"),
+        "total_upper_bound_bytes": total,
+        "missing_variables": missing,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Error log findings (feeds health_check)
+
+CRITICAL_ERROR_CODES = {
+    "MY-013183": "InnoDB assertion failure",
+    "MY-012574": "InnoDB corruption",
+}
+ERROR_LOG_WINDOW_MINUTES = 60
+_ERROR_PRIORITIES = {"System", "Error"}
+
+
+def _error_log_findings(el: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    reason = _unavailable_reason(el)
+    if reason:
+        skipped.append(_skipped("error_log", reason))
+        return []
+    entries = [e for e in el.get("entries") or [] if e.get("prio") in _ERROR_PRIORITIES]
+    if not entries:
+        return []
+    codes: dict[str, int] = defaultdict(int)
+    for e in entries:
+        codes[str(e.get("error_code") or "unknown")] += 1
+    top = sorted(codes.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    top_text = ", ".join(f"{code} x{n}" for code, n in top)
+    out: list[Finding] = []
+    critical = sorted(c for c in codes if c in CRITICAL_ERROR_CODES)
+    if critical:
+        what = ", ".join(f"{c} ({CRITICAL_ERROR_CODES[c]})" for c in critical)
+        out.append(
+            make_finding(
+                "error_log_critical",
+                "critical",
+                "errors",
+                "Serious errors in the MySQL error log",
+                f"Seen in the last {ERROR_LOG_WINDOW_MINUTES} minutes: {what}.",
+                "Run error_log with min_priority='Error' and check the host and storage; "
+                "plan a restore or failover if corruption is confirmed.",
+            )
+        )
+    out.append(
+        make_finding(
+            "error_log_errors",
+            "warning",
+            "errors",
+            f"{len(entries)} error-priority entries in the error log in the last "
+            f"{ERROR_LOG_WINDOW_MINUTES} minutes",
+            f"Top error codes: {top_text}.",
+            "Run error_log to read the messages.",
+        )
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Query review: digest-level workload findings
+
+NO_INDEX_MIN_EXEC = 100
+NO_INDEX_RATIO = 0.5
+ROWS_PER_SENT_LIMIT = 1000
+ROWS_PER_SENT_MIN_EXEC = 50
+TMP_DISK_RATIO = 0.5
+RATIO_MIN_EXEC = 10  # tmp-disk and error ratios need a few executions to mean anything
+SORT_MERGE_MIN_EXEC = 100  # "hot digest"
+ERROR_RATIO = 0.01
+DOMINANT_SHARE = 0.4
+QUERY_REVIEW_SKIP_SCHEMAS = frozenset({"performance_schema", "mysql", "sys", "information_schema"})
+QUERY_REVIEW_TEXT_MAX = 300
+
+
+def _digest_finding(
+    row: dict[str, Any], rule: str, severity: str, title: str, detail: str
+) -> dict[str, Any]:
+    digest = str(row.get("digest") or "")
+    text = str(row.get("query") or "")
+    if len(text) > QUERY_REVIEW_TEXT_MAX:
+        text = text[:QUERY_REVIEW_TEXT_MAX] + "..."
+    return {
+        "id": f"query_{rule}",
+        "rule": rule,
+        "severity": severity,
+        "area": "queries",
+        "title": title,
+        "detail": detail,
+        "digest": digest,
+        "db": row.get("db"),
+        "query": text,
+        "recommendation": f"Run explain_digest('{digest}') to see the plan.",
+    }
+
+
+def review_digests(rows: Sequence[dict[str, Any]], limit: int = 20) -> list[dict[str, Any]]:
+    """Rank workload findings over events_statements_summary_by_digest rows. Pure.
+
+    ``rows`` use the keys top_queries returns (db, digest, query, exec_count, total_latency_s,
+    rows_examined, rows_sent, no_index_used, tmp_disk_tables, sort_merge_passes, errors).
+    Digests of system schemas are ignored. Sorted by severity, then by total latency.
+    """
+    user_rows = [r for r in rows if str(r.get("db") or "").lower() not in QUERY_REVIEW_SKIP_SCHEMAS]
+    total = sum(_to_float(r.get("total_latency_s")) or 0.0 for r in user_rows)
+    found: list[tuple[float, dict[str, Any]]] = []
+    for r in user_rows:
+        n = _to_float(r.get("exec_count")) or 0.0
+        latency = _to_float(r.get("total_latency_s")) or 0.0
+        no_index = _to_float(r.get("no_index_used")) or 0.0
+        examined = _to_float(r.get("rows_examined")) or 0.0
+        sent = _to_float(r.get("rows_sent")) or 0.0
+        tmp_disk = _to_float(r.get("tmp_disk_tables")) or 0.0
+        merge = _to_float(r.get("sort_merge_passes")) or 0.0
+        errors = _to_float(r.get("errors")) or 0.0
+        hits: list[dict[str, Any]] = []
+        if n >= NO_INDEX_MIN_EXEC and no_index / n > NO_INDEX_RATIO:
+            hits.append(
+                _digest_finding(
+                    r,
+                    "no_index_used",
+                    "warning",
+                    "Statement runs without a usable index",
+                    f"{no_index / n:.0%} of {int(n)} executions used no index.",
+                )
+            )
+        if n >= ROWS_PER_SENT_MIN_EXEC and sent > 0 and examined / sent > ROWS_PER_SENT_LIMIT:
+            hits.append(
+                _digest_finding(
+                    r,
+                    "rows_examined_per_sent",
+                    "warning",
+                    "Statement examines far more rows than it returns",
+                    f"{examined / sent:.0f} rows examined per row sent over {int(n)} executions.",
+                )
+            )
+        if n >= RATIO_MIN_EXEC and tmp_disk / n > TMP_DISK_RATIO:
+            hits.append(
+                _digest_finding(
+                    r,
+                    "tmp_disk_tables",
+                    "warning",
+                    "Statement spills temporary tables to disk",
+                    f"{tmp_disk / n:.1f} on-disk temporary tables per execution "
+                    f"({int(n)} executions).",
+                )
+            )
+        if n >= SORT_MERGE_MIN_EXEC and merge > 0:
+            hits.append(
+                _digest_finding(
+                    r,
+                    "sort_merge_passes",
+                    "info",
+                    "Statement sorts need merge passes",
+                    f"{int(merge)} sort merge passes over {int(n)} executions.",
+                )
+            )
+        if n >= RATIO_MIN_EXEC and errors / n > ERROR_RATIO:
+            hits.append(
+                _digest_finding(
+                    r,
+                    "errors",
+                    "warning",
+                    "Statement fails often",
+                    f"{errors / n:.1%} of {int(n)} executions returned an error.",
+                )
+            )
+        if total > 0 and latency / total > DOMINANT_SHARE:
+            hits.append(
+                _digest_finding(
+                    r,
+                    "dominant_statement",
+                    "info",
+                    "Dominant statement",
+                    f"{latency / total:.0%} of total statement time ({latency:.1f}s of "
+                    f"{total:.1f}s).",
+                )
+            )
+        found += [(latency, h) for h in hits]
+    found.sort(key=lambda t: (_RANK[t[1]["severity"]], -t[0]))
+    return [f for _, f in found[: max(0, int(limit))]]
+
+
+_STATUS_DUPLICATES = {
+    "tmp_disk_tables": "status_tmp_disk_tables",
+    "no_index_used": "status_select_full_join",
+}
+
+
+def _query_review_health(
+    qr: dict[str, Any], findings: list[Finding], skipped: list[dict[str, str]]
+) -> list[Finding]:
+    """Top digest findings for health_check; they replace the generic status counter findings."""
+    reason = _unavailable_reason(qr)
+    if reason:
+        skipped.append(_skipped("query_review", reason))
+        return []
+    out: list[Finding] = []
+    covered: set[str] = set()
+    for f in (qr.get("findings") or [])[:5]:
+        covered.add(str(f.get("rule")))
+        digest = str(f.get("digest") or "")
+        out.append(
+            make_finding(
+                f"{f['id']}:{digest[:16]}",
+                str(f["severity"]),
+                "queries",
+                f"{f['title']} (digest {digest[:8]})",
+                f"{f.get('detail', '')} {f.get('query', '')}".strip(),
+                str(f.get("recommendation", "")),
+            )
+        )
+    dupes = {_STATUS_DUPLICATES[r] for r in covered if r in _STATUS_DUPLICATES}
+    if dupes:
+        findings[:] = [f for f in findings if f["id"] not in dupes]
+    return out
+
+
+def query_review_thresholds() -> dict[str, Any]:
+    return {
+        "no_index_used": f">{NO_INDEX_RATIO:.0%} of executions, exec_count >= {NO_INDEX_MIN_EXEC}",
+        "rows_examined_per_sent": f">{ROWS_PER_SENT_LIMIT}, exec_count >= {ROWS_PER_SENT_MIN_EXEC}",
+        "tmp_disk_tables": f">{TMP_DISK_RATIO} per execution, exec_count >= {RATIO_MIN_EXEC}",
+        "sort_merge_passes": f">0, exec_count >= {SORT_MERGE_MIN_EXEC}",
+        "errors": f">{ERROR_RATIO:.0%} of executions, exec_count >= {RATIO_MIN_EXEC}",
+        "dominant_statement": f">{DOMINANT_SHARE:.0%} of total latency",
     }

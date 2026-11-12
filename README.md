@@ -20,6 +20,9 @@ Supported servers: MySQL 5.7, 8.0, 8.4 and MariaDB 10.6+ (tested in CI against
 | `long_transactions` | Open InnoDB transactions older than `min_seconds` |
 | `lock_waits` | Row lock waits (blocking / waiting pid and query) and metadata lock waits |
 | `top_queries` | Statement digests from `performance_schema`, ordered by total/avg latency, exec count, rows examined... |
+| `query_review` | Ranked workload findings per statement digest (no index, rows examined per row sent, disk temp tables, sort merges, error rate, dominant statement); each finding carries a digest for `explain_digest`. Needs `performance_schema` |
+| `error_log` | Recent entries from `performance_schema.error_log` (MySQL 8.0.22+) with counts by priority and top error codes; unavailable on MariaDB and 5.7 |
+| `memory_usage` | Allocated memory from `performance_schema` (total, top events, by thread, by user) plus an upper-bound estimate from global variables |
 | `replication_status` | Replica channels (`SHOW REPLICA STATUS`, falls back to `SHOW SLAVE STATUS`; MariaDB uses `SHOW ALL REPLICAS STATUS` so every multi-source `Connection_name` channel is listed), binlog position, connected replicas. On MySQL 8.0+ an `appliers` block adds per-channel coordinator and per-worker state, errors, lag and queue from `performance_schema`. The advisor raises a critical finding for a worker error and a lag warning per channel |
 | `innodb_status` | `SHOW ENGINE INNODB STATUS` split into sections, history list length, deadlock section |
 | `innodb_metrics` | Buffer pool hit ratio and dirty pages, redo log capacity and checkpoint age (parsed from `SHOW ENGINE INNODB STATUS`), purge and history list length, row lock counters, pending I/O, and the enabled `INNODB_METRICS` counters. Without `PROCESS` the redo section is `_unavailable` and `health_check` lists it in `skipped_checks` |
@@ -33,7 +36,7 @@ Supported servers: MySQL 5.7, 8.0, 8.4 and MariaDB 10.6+ (tested in CI against
 | `users` | Accounts with auth plugin, lock/expiry state and risk flags. Password hashes are never returned |
 
 Every tool is annotated `readOnlyHint`. Version differences are handled in `compat.py`, for example
-`SHOW REPLICA STATUS` vs `SHOW SLAVE STATUS`, `SHOW BINARY LOG STATUS` vs `SHOW MASTER STATUS`,
+`performance_schema.processlist` (MySQL 8.0.22+ with `performance_schema` ON, otherwise `information_schema.PROCESSLIST`; both need the `PROCESS` privilege to see other users' sessions), `SHOW REPLICA STATUS` vs `SHOW SLAVE STATUS`, `SHOW BINARY LOG STATUS` vs `SHOW MASTER STATUS`,
 `performance_schema.data_locks` vs `information_schema.INNODB_LOCKS`, and `max_execution_time` vs
 `max_statement_time`. When a view or privilege is missing, the affected section comes back as
 `{"available": false, "reason": ...}` and the rest of the answer still works.
@@ -100,15 +103,22 @@ Loopback hosts (`127.0.0.1`, `localhost`, `::1`) do not require a token. stdio i
 | `MYSQL_PORT` | `3306` | Server port |
 | `MYSQL_USER` | `root` | Account (use the monitoring account) |
 | `MYSQL_PASSWORD` | empty | Password |
+| `MYSQL_PASSWORD_FILE` | none | File holding the password (one trailing newline is stripped). Setting it together with `MYSQL_PASSWORD` is an error |
 | `MYSQL_DATABASE` | none | Default schema |
 | `MYSQL_SOCKET` | none | Unix socket instead of TCP |
-| `MYSQL_SSL_CA` | none | CA file; enables TLS |
+| `MYSQL_SSL_CA` | none | CA file; enables TLS and certificate verification |
+| `MYSQL_SSL_CERT` / `MYSQL_SSL_KEY` | none | Client certificate and key (must be set together) |
+| `MYSQL_SSL_VERIFY_IDENTITY` | `true` with a CA | Check the server hostname against its certificate |
+| `MYSQL_SSL_MODE` | derived | `DISABLED`, `PREFERRED`, `REQUIRED` (encrypts, no verification, works without a CA), `VERIFY_CA` or `VERIFY_IDENTITY` (both need `MYSQL_SSL_CA`) |
 | `MYSQL_CONNECT_TIMEOUT` | `10` | Seconds |
 | `MYSQL_QUERY_TIMEOUT` | `30` | Per-statement limit in seconds |
 | `MCP_TRANSPORT` | `stdio` | `stdio` or `http` |
 | `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8000` | HTTP bind address |
 | `MCP_AUTH_TOKEN` | none | Bearer token for the HTTP transport |
 | `MCP_LOG_LEVEL` | `WARNING` | Python log level |
+
+A bad number or inconsistent TLS/password settings stop the server at startup with a one-line message on
+stderr and exit code 2. Secrets are never logged or echoed.
 
 ### Client configuration
 
