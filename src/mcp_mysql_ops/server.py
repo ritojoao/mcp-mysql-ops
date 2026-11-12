@@ -168,10 +168,10 @@ def health_check(
     Checks that need privileges or views the account lacks are listed in skipped_checks.
     min_severity (info, warning or critical) drops lower findings from the list while
     counts_by_severity and overall keep covering all of them. sections limits the run to the
-    named timings keys (status, variables, replication, innodb, long_transactions, lock_waits,
-    ddl_progress, deadlock, cluster, users, access, user_data_size, error_log, query_review,
-    schema_columns, clients, slow_log); the rest are skipped as 'not requested'. slow_log is
-    optional: it runs only when named (it reads mysql.slow_log)."""
+    named timings keys (status, variables, replication, backup, innodb, long_transactions,
+    lock_waits, ddl_progress, deadlock, cluster, users, access, user_data_size, error_log,
+    query_review, schema_columns, clients, slow_log); the rest are skipped as 'not requested'.
+    slow_log is optional: it runs only when named (it reads mysql.slow_log)."""
     return run(tools.health_check, target=target, min_severity=min_severity, sections=sections)
 
 
@@ -474,6 +474,21 @@ def cluster_status(target: str | None = None) -> dict[str, Any]:
 
 
 @_tool
+def backup_readiness(target: str | None = None) -> dict[str, Any]:
+    """Can this server be recovered? Read-only signals: log_bin (point-in-time recovery),
+    binary log retention against 3 days (binlog_expire_logs_seconds / expire_logs_days),
+    sync_binlog and innodb_flush_log_at_trx_commit durability, gtid_mode, binlog_format, binary
+    log count and size (SHOW BINARY LOGS; file times are not visible from SQL, so the span is
+    bounded by retention only), whether this server is a replica (a good backup source) and which
+    backup lock the version offers (LOCK INSTANCE FOR BACKUP and performance_schema.log_status on
+    MySQL 8.0+, BACKUP STAGE on MariaDB, Percona backup locks). Findings: backup_no_pitr,
+    backup_retention_short, backup_binlog_format_not_row, backup_gtid_off,
+    backup_lock_unavailable and the durability codes. Unreadable parts go to skipped_checks.
+    Nothing is locked, flushed or purged."""
+    return run(tools.backup_readiness, target=target)
+
+
+@_tool
 def access_check(target: str | None = None) -> dict[str, Any]:
     """What the connected account can do: parsed SHOW GRANTS, privileges beyond monitoring
     (high severity), recommended grants it lacks mapped to the tools that degrade,
@@ -735,6 +750,32 @@ def lock_contention() -> str:
     )
 
 
+@mcp.prompt
+def backup_and_capacity() -> str:
+    """Check that the server can be recovered and how soon disk, memory or schema limits bite."""
+    return (
+        "Review backup readiness and capacity for this MySQL/MariaDB server, in this order.\n"
+        "1. Call health_check first and note every finding and skipped_checks entry; the later "
+        "steps explain the ones in the backup, innodb, replication and schema areas.\n"
+        "2. Call backup_readiness: binary log on or off, retention in days, binlog_format, "
+        "durability settings, GTID mode, lock options for a consistent copy, and whether this "
+        "node is a replica that could serve as the backup source. It cannot see the backup "
+        "files or their age, so ask the operator when the last restore was tested.\n"
+        "3. Call table_sizes for the largest tables and the data, index and free space they "
+        "hold; compare the total with the binary log size reported in step 2 and the disk the "
+        "operator says is available.\n"
+        "4. Call schema_review for tables without a primary key (slow and risky to restore or "
+        "replicate), fragmentation, partitions near their limit and AUTO_INCREMENT columns "
+        "close to overflow.\n"
+        "5. Call memory_usage to see what the instance holds against the host memory the "
+        "operator gives you, and whether the buffer pool is sized for the data in step 3.\n"
+        "6. Report: can this server be restored to a point in time, how much headroom there is "
+        "(disk, memory, key space), and the first three things the operator should do, with "
+        "the evidence from each tool.\n"
+        f"{_note()}"
+    )
+
+
 def is_loopback(host: str) -> bool:
     if host == "localhost":
         return True
@@ -808,6 +849,7 @@ TOOL_BLURBS: dict[str, str] = {
     "ddl_progress": "running ALTER/CREATE INDEX with ETA and queued sessions",
     "innodb_status": "InnoDB engine status sections",
     "replication_status": "lag, GTIDs, errant transactions, binary log use",
+    "backup_readiness": "point-in-time recovery, binlog retention, durability, backup source",
     "cluster_status": "Group Replication and Galera",
     "users": "accounts and risky grants",
     "access_check": "the monitoring account's own grants and session safety",
@@ -870,7 +912,7 @@ INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "innodb_status",
         ),
     ),
-    ("Replication/HA", ("replication_status", "cluster_status")),
+    ("Replication/HA", ("replication_status", "backup_readiness", "cluster_status")),
     ("Security", ("users", "access_check")),
     ("Reference", ("explain_finding",)),
 )

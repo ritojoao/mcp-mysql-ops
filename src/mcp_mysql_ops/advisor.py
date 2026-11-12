@@ -54,6 +54,7 @@ from .rules.accounts import (
     instrumentation_findings,
     parse_grants,
 )
+from .rules.backup import MIN_RETENTION_DAYS, backup_findings, backup_report
 from .rules.config import (
     CONFIG_RULES,
     CONFIG_VARIABLES,
@@ -248,6 +249,7 @@ from .rules.status import (
     SAMPLE_THREADS_RUNNING,
     SAMPLE_TMP_DISK_PER_S,
     evaluate_health,
+    status_counter_findings,
     status_findings,
     status_sample_findings,
 )
@@ -495,6 +497,10 @@ __all__ = [
     "split_conjuncts",
     "stale_histograms",
     "stale_stats_items",
+    "MIN_RETENTION_DAYS",
+    "backup_findings",
+    "backup_report",
+    "status_counter_findings",
     "status_findings",
     "status_sample_findings",
     "storage_thresholds",

@@ -90,7 +90,18 @@ def trim_to_budget(result: dict[str, Any], limit_kb: int) -> dict[str, Any]:
         return result
     work = copy.deepcopy(result)
     kept: dict[str, list[int]] = {}
-    while True:
+
+    def mark() -> None:
+        # The marker counts toward the budget: it is in the result the client receives.
+        work["response_truncated"] = {
+            "limit_kb": limit_kb,
+            "trimmed_paths": list(kept),
+            "items_kept": {k: {"kept": v[0], "of": v[1]} for k, v in kept.items()},
+            "hint": HINT,
+        }
+
+    mark()
+    while json_size(work) > limit:
         found = _longest_list(work)
         if found is None:
             break
@@ -101,12 +112,5 @@ def trim_to_budget(result: dict[str, Any], limit_kb: int) -> dict[str, Any]:
         key = _generic_path(path) or "(root)"
         before = kept[key][1] if key in kept else length
         kept[key] = [len(items), before]
-        if json_size(work) <= limit:
-            break
-    work["response_truncated"] = {
-        "limit_kb": limit_kb,
-        "trimmed_paths": list(kept),
-        "items_kept": {k: {"kept": v[0], "of": v[1]} for k, v in kept.items()},
-        "hint": HINT,
-    }
+        mark()
     return work

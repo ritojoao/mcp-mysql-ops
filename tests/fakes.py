@@ -23,6 +23,8 @@ _SEMI_SYNC_PROBE = re.compile(r"^\s*SHOW\s+GLOBAL\s+STATUS\s+LIKE\s+'Rpl_semi_sy
 _TX_PROBE = re.compile(r"performance_schema\.events_transactions_(summary|current)", re.I)
 
 # plugin_review runs inside config_review; empty (inventory unavailable) unless a test scripts it
+_LOG_STATUS_PROBE = re.compile(r"information_schema\.TABLES.*log_status", re.I | re.S)
+
 _PLUGIN_PROBE = re.compile(
     r"information_schema\.PLUGINS|mysql\.component|FROM mysql\.user WHERE Super_priv", re.I
 )
@@ -62,6 +64,8 @@ class FakeSession(Session):
             return []  # plugin not loaded unless a test scripts the counters
         if _TX_PROBE.search(sql):
             return []  # transaction instrumentation off unless a test scripts it
+        if _LOG_STATUS_PROBE.search(sql):
+            return []  # performance_schema.log_status absent unless a test scripts it
         if _PLUGIN_PROBE.search(sql):
             return []  # plugin inventory unavailable unless a test scripts it
         raise AssertionError(f"FakeSession: unexpected SQL: {sql!r}")

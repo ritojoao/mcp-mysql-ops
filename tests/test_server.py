@@ -51,6 +51,7 @@ EXPECTED = {
     "upgrade_check",
     "client_activity",
     "slow_log",
+    "backup_readiness",
 }
 
 
@@ -59,7 +60,7 @@ async def test_tools_registered_read_only():
         listed = await client.list_tools()
     names = {t.name for t in listed}
     assert names == EXPECTED
-    assert len(listed) == len(EXPECTED) == 40
+    assert len(listed) == len(EXPECTED) == 41
     for t in listed:
         assert (
             t.annotations is not None and getattr(t.annotations, "read_only_hint", None) is True

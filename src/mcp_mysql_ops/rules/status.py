@@ -17,6 +17,7 @@ from ._core import (
     sort_findings,
 )
 from .accounts import _account_findings, client_findings
+from .backup import backup_findings
 from .config import review_config
 from .innodb import (
     _ddl_findings,
@@ -122,6 +123,109 @@ def status_findings(status: dict[str, Any], variables: dict[str, Any]) -> list[F
                 "Check redo log size and innodb_io_capacity; flushing may be falling behind.",
             )
         )
+    out += status_counter_findings(status, variables)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Status-counter rule pack: redo log waits, binlog cache spill, temp-file churn
+
+BINLOG_CACHE_SPILL_MIN_DISK_USE = 100  # ignore a handful of spills
+BINLOG_CACHE_SPILL_PCT = 5.0  # Binlog_cache_disk_use / Binlog_cache_use
+BINLOG_CACHE_SPILL_WARN_PCT = 25.0
+TMP_FILES_PER_SECOND = 0.5  # sustained Created_tmp_files rate
+TMP_FILES_MIN_UPTIME_SECONDS = 600
+
+
+def _redo_hint(variables: dict[str, Any]) -> str:
+    """Name the redo log size variable the server has (MySQL 8.0.30+ vs 5.7/MariaDB)."""
+    if _to_float(variables.get("innodb_redo_log_capacity")):
+        return "innodb_redo_log_capacity"
+    return "innodb_log_file_size"
+
+
+def _log_waits_finding(status: dict[str, Any], variables: dict[str, Any]) -> Finding | None:
+    waits = _to_float(status.get("Innodb_log_waits"))
+    if waits is None or waits <= 0:
+        return None
+    buf = variables.get("innodb_log_buffer_size")
+    size_var = _redo_hint(variables)
+    return make_finding(
+        "status_innodb_log_waits",
+        "warning",
+        "innodb",
+        "Transactions waited for space in the InnoDB log buffer",
+        f"Innodb_log_waits = {int(waits)}"
+        + (f" with innodb_log_buffer_size = {buf}" if buf not in (None, "") else "")
+        + ": sessions had to wait for the log buffer to be flushed before they could write redo.",
+        f"Raise innodb_log_buffer_size and check that the redo log ({size_var}) is large enough "
+        "for the write rate; large BLOB or bulk writes need a bigger buffer.",
+    )
+
+
+def _binlog_cache_finding(status: dict[str, Any], variables: dict[str, Any]) -> Finding | None:
+    parts: list[str] = []
+    worst = 0.0
+    for use_name, disk_name, size_var in (
+        ("Binlog_cache_use", "Binlog_cache_disk_use", "binlog_cache_size"),
+        ("Binlog_stmt_cache_use", "Binlog_stmt_cache_disk_use", "binlog_stmt_cache_size"),
+    ):
+        use, disk = _to_float(status.get(use_name)), _to_float(status.get(disk_name))
+        if not use or disk is None or disk < BINLOG_CACHE_SPILL_MIN_DISK_USE:
+            continue
+        pct = disk / use * 100
+        if pct < BINLOG_CACHE_SPILL_PCT:
+            continue
+        worst = max(worst, pct)
+        size = variables.get(size_var)
+        parts.append(
+            f"{disk_name} / {use_name} = {pct:.0f}% ({int(disk)} of {int(use)})"
+            + (f", {size_var} = {size}" if size not in (None, "") else "")
+        )
+    if not parts:
+        return None
+    return make_finding(
+        "status_binlog_cache_spill",
+        "warning" if worst >= BINLOG_CACHE_SPILL_WARN_PCT else "info",
+        "replication",
+        "Transactions spill the binary log cache to temporary files",
+        "; ".join(parts)
+        + ". Transactions larger than the cache are written to a temp file before commit.",
+        "Raise binlog_cache_size (and binlog_stmt_cache_size for non-transactional work), "
+        "mindful that it is allocated per session; or break up very large transactions.",
+    )
+
+
+def _tmp_files_finding(status: dict[str, Any], variables: dict[str, Any]) -> Finding | None:
+    files, uptime = _to_float(status.get("Created_tmp_files")), _to_float(status.get("Uptime"))
+    if files is None or not uptime or uptime < TMP_FILES_MIN_UPTIME_SECONDS:
+        return None
+    rate = files / uptime
+    if rate <= TMP_FILES_PER_SECOND:
+        return None
+    return make_finding(
+        "status_tmp_files_growth",
+        "info",
+        "queries",
+        "Temporary files are created at a high rate",
+        f"Created_tmp_files = {int(files)} ({rate:.2f}/s over the uptime). Filesorts and merges "
+        "that outgrow sort_buffer_size, and binary log cache spills, create these files.",
+        "Run query_review to find the sorts responsible; compare sort_buffer_size and "
+        "tmpdir speed, and check Binlog_cache_disk_use before raising buffers.",
+    )
+
+
+def status_counter_findings(status: dict[str, Any], variables: dict[str, Any]) -> list[Finding]:
+    """Rules over counters of SHOW GLOBAL STATUS; a counter the server lacks skips its rule.
+
+    Table open churn (Table_open_cache_overflows, Opened_tables) is table_open_cache_small in
+    rules/config.py and is not repeated here.
+    """
+    out: list[Finding] = []
+    for rule in (_log_waits_finding, _binlog_cache_finding, _tmp_files_finding):
+        found = rule(status, variables)
+        if found:
+            out.append(found)
     return out
 
 
@@ -225,7 +329,7 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
     ``{"available": False, "reason": ...}`` moves the check to ``skipped_checks``.
     Keys: server, info, variables, status, user_data_bytes, replication, innodb, long_transactions,
     lock_waits, ddl, deadlock, users, cluster, access, error_log, query_review, clients,
-    slow_log (optional), skipped_checks.
+    slow_log (optional), backup, skipped_checks.
     """
     skipped: list[dict[str, str]] = list(inputs.get("skipped_checks") or [])
     findings: list[Finding] = []
@@ -255,6 +359,18 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
             platform,
             skipped,
         )
+    if inputs.get("backup") is not None:
+        reason = _unavailable_reason(inputs["backup"])
+        if reason:
+            skipped.append(_skipped("backup", reason))
+        else:
+            have = {f["id"] for f in findings}
+            findings += [
+                f
+                for f in backup_findings(inputs["backup"])
+                # config_review already reports a disabled binary log
+                if not (f["id"] == "backup_no_pitr" and "binlog_disabled" in have)
+            ]
     if inputs.get("replication") is not None:
         findings += _replication_findings(
             inputs["replication"],

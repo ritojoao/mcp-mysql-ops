@@ -125,6 +125,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `workload_sample` | What is hurting right now: statement and wait deltas over a short interval. |
 | `ddl_progress` | Running ALTER TABLE / CREATE INDEX / OPTIMIZE with stage progress and blockers. |
 | `cluster_status` | Group Replication / InnoDB Cluster or Galera state. |
+| `backup_readiness` | Read-only recoverability signals: binary log (point-in-time recovery), retention, durability, GTID, backup source and backup lock. |
 | `explain_finding` | Explains one finding code: meaning, how to verify, text-only fix. Resource `mysqlops://findings` lists all. |
 | `access_check` | What the connected account can do, missing and excess privileges. |
 | `memory_usage` | Memory allocated now by `performance_schema` instrumentation. |
@@ -142,7 +143,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `variables` | Global variables, optionally filtered by pattern. |
 | `users` | Accounts with auth plugin, lock/expiry state and risk flags. |
 
-Long descriptions, safety notes, thresholds, managed-service behaviour and the four investigation prompts
+Long descriptions, safety notes, thresholds, managed-service behaviour and the five investigation prompts
 are in [docs/tools.md](docs/tools.md).
 
 ## Documentation

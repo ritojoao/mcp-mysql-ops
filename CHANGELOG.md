@@ -6,6 +6,55 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-12
+
+### Added
+
+- `schema_diff` tool: compares two schemas (or two targets) and reports tables, columns and
+  indexes that exist on one side only or differ.
+- `config_review` plugin inventory (loaded plugins and their status) and a transaction-health
+  section fed by `information_schema.innodb_metrics` (counters only, read-only).
+- Optimizer rule pack over `optimizer_switch` (default-on flags that were turned off) and scale
+  guards: `MYSQL_SCHEMA_SCAN_LIMIT` bounds the schema-wide scans on servers with very many tables.
+- Status-counter rule pack: `status_innodb_log_waits`, `status_binlog_cache_spill` and
+  `status_tmp_files_growth`, wired into `health_check` and listed in `explain_finding`. Table open
+  churn is already `table_open_cache_small` and is not repeated.
+- `backup_readiness` tool and a `backup` section in `health_check`: log_bin, binary log retention
+  (`binlog_expire_logs_seconds` / `expire_logs_days`), binlog files, durability, `binlog_format`,
+  GTID, backup lock mechanism (`LOCK INSTANCE FOR BACKUP`, `BACKUP STAGE`, Percona backup locks)
+  and whether the server is a replica. Findings: `backup_no_pitr`, `backup_retention_short`,
+  `backup_binlog_format_not_row`, `backup_gtid_off`, `backup_lock_unavailable`. Only SHOW and
+  SELECT run. Limit: `SHOW BINARY LOGS` has no timestamps, so the age of the oldest log is not
+  reported (`span_days` is null with a note).
+- `backup_and_capacity` MCP prompt (health_check, backup_readiness, table_sizes, schema_review,
+  memory_usage, then a report); the server now has five prompts.
+- `tests/test_output_bounds.py`: every tool with a `limit` has a documented cap, each tool fits
+  `MCP_MAX_RESPONSE_KB` on a session full of wide rows, and a limit of 10**9 never reaches the
+  database. `docs/tools.md` has an "Output limits" table.
+
+### Changed
+
+- `tests/test_release.py` lets Unreleased hold notes before a bump; the top dated section must
+  still equal the package version and carry a `### Verified` section.
+
+### Fixed
+
+- `trim_to_budget` added its `response_truncated` marker after the final size check, so a
+  trimmed response could exceed `MCP_MAX_RESPONSE_KB` by about 200 bytes (seen on `index_sizes`:
+  16489 > 16384 bytes). The marker now counts toward the budget.
+
+### Verified
+
+- Unit suite: 1200 passed, 72 skipped (`pytest -q`, Python 3.13; skips are the integration tests).
+- Integration, run through `scripts/test-docker.sh` with the full suite
+  (`tests/integration/test_round18_integration.py` included):
+  - `mysql:8.4` with a replica (`WITH_REPLICA=1`): 1267 passed, 0 skipped.
+  - `mariadb:11.8`: 1262 passed, 5 skipped (the replica-only tests).
+  - The only failures in both runs were the release-hygiene tests, which were red because this
+    changelog section did not exist yet when those runs started.
+- `backup_readiness` and the status-counter rules are covered by unit tests on 5.7, 8.4 and
+  MariaDB fakes; they have no dedicated integration test yet.
+
 ## [0.4.0] - 2026-11-12
 
 ### Added
@@ -231,7 +280,8 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.1.0...v0.2.0

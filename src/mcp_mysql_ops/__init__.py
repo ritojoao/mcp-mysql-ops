@@ -1,3 +1,3 @@
 """Read-only MCP server for MySQL / MariaDB operations and monitoring."""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

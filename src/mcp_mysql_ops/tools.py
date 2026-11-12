@@ -67,6 +67,7 @@ from .collectors.activity import (
     processlist as processlist,
     session_detail as session_detail,
 )
+from .collectors.backup import backup_signals as backup_signals
 from .collectors.clients import client_activity as client_activity
 from .collectors.histograms import (
     histograms_by_column as histograms_by_column,
@@ -910,6 +911,32 @@ def detect_role(
     return role, skipped
 
 
+def backup_readiness(
+    s: Session,
+    variables: dict[str, Any] | None = None,
+    replication: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read-only recoverability signals and findings (binary log, retention, durability, GTID,
+    backup source, backup lock). ``variables`` and ``replication`` (the replication_status
+    result) are reused when health_check already has them."""
+    skipped: list[dict[str, str]] = []
+    role: dict[str, Any] | None = None
+    binlogs: dict[str, Any] | None = None
+    if replication is not None and advisor._unavailable_reason(replication) is None:
+        role = advisor.role_from_replication(replication, variables or {})
+        found = replication.get("binlog_files")
+        binlogs = found if isinstance(found, dict) else None
+    else:
+        have = variables if variables is not None else s.variables(("log_bin",))
+        role, skipped = detect_role(s, have)
+    report = advisor.backup_report(backup_signals(s, variables, role, binlogs))
+    report["skipped_checks"] = skipped + [
+        advisor._skipped(f"backup_readiness.{name}", reason)
+        for name, reason in report["errors"].items()
+    ]
+    return report
+
+
 _CONFIG_STATUS = (
     "Uptime",
     "Com_insert",
@@ -922,6 +949,12 @@ _CONFIG_STATUS = (
     "Table_open_cache_overflows",
     "Threads_created",
     "Connections",
+    "Innodb_log_waits",
+    "Binlog_cache_use",
+    "Binlog_cache_disk_use",
+    "Binlog_stmt_cache_use",
+    "Binlog_stmt_cache_disk_use",
+    "Created_tmp_files",
 )
 
 
@@ -936,6 +969,7 @@ def config_review(s: Session) -> dict[str, Any]:
         variables, status, s.info, _user_data_bytes(s), role, platform, rule_skips, plugins
     )
     skipped = skipped + rule_skips
+    findings = findings + advisor.status_counter_findings(status, variables)
     return {
         "role": {
             "replica": role["replica"],
@@ -1165,6 +1199,7 @@ HEALTH_SECTIONS = (
     "status",
     "variables",
     "replication",
+    "backup",
     "innodb",
     "long_transactions",
     "lock_waits",
@@ -1274,6 +1309,9 @@ def health_check(
     }
     # cheapest and most valuable first; scans of big catalogs and digest tables last
     inputs["replication"] = gather("replication", lambda: replication_status(s))
+    inputs["backup"] = gather(
+        "backup", lambda: backup_readiness(s, variables or None, inputs["replication"])
+    )
     inputs["innodb"] = gather(
         "innodb",
         lambda: innodb_metrics(s, status, variables) if status and variables else None,
