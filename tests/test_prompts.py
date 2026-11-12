@@ -8,7 +8,7 @@ from fastmcp import Client
 import mcp_mysql_ops
 from mcp_mysql_ops.server import mcp
 
-README = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+README = (Path(__file__).resolve().parent.parent / "docs" / "tools.md").read_text(encoding="utf-8")
 
 PROMPTS = {
     "triage_overview": [{}],

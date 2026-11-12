@@ -105,21 +105,28 @@ def test_platform_is_not_detected_on_local_containers(root_settings):
     assert cfg["platform"]["name"] is None and cfg["platform"]["managed"] is False
 
 
-def test_slow_log_fail_soft_when_nothing_is_configured(root_settings, monitor_settings, root):
-    """The containers keep the default log_output=FILE and slow_query_log=OFF: no SET is issued."""
+def test_slow_log_fail_soft_when_log_output_is_file(root_settings, monitor_settings, root):
+    """scripts/test-docker.sh logs to TABLE, so test setup (root, not the product) flips
+    log_output to FILE and restores it; the tool itself issues no SET."""
     with root.cursor() as c:
-        c.execute("SELECT @@global.log_output AS o, @@global.slow_query_log AS s")
-        row = c.fetchone()
-    if "TABLE" in str(row["o"]).upper() and str(row["s"]).upper() in ("1", "ON"):
-        pytest.skip("this server already logs slow queries to a table")
-    for settings in (root_settings, monitor_settings):
-        out = _run(settings, tools.slow_log, limit=5)
-        assert out["available"] is False
-        assert out["reason"] and out["advice"]
-        assert "slow_query_log" in out["advice"] and "log_output" in out["advice"]
-    with root.cursor() as c:  # nothing was changed by the tool
-        c.execute("SELECT @@global.log_output AS o, @@global.slow_query_log AS s")
-        assert c.fetchone() == row
+        c.execute("SELECT @@global.log_output AS o")
+        original = str(c.fetchone()["o"])
+    try:
+        with root.cursor() as c:
+            c.execute("SET GLOBAL log_output = 'FILE'")
+            c.execute("SELECT @@global.log_output AS o, @@global.slow_query_log AS s")
+            row = c.fetchone()
+        for settings in (root_settings, monitor_settings):
+            out = _run(settings, tools.slow_log, limit=5)
+            assert out["available"] is False
+            assert out["reason"] and out["advice"]
+            assert "slow_query_log" in out["advice"] and "log_output" in out["advice"]
+        with root.cursor() as c:  # nothing was changed by the tool
+            c.execute("SELECT @@global.log_output AS o, @@global.slow_query_log AS s")
+            assert c.fetchone() == row
+    finally:
+        with root.cursor() as c:
+            c.execute(f"SET GLOBAL log_output = '{original}'")
 
 
 def test_slow_log_health_check_section_fail_soft(root_settings):
@@ -132,7 +139,7 @@ def test_slow_log_health_check_section_fail_soft(root_settings):
 
 
 def test_slow_log_select_runs_on_the_real_table(root_settings):
-    """Executes the real SELECT on the (empty) mysql.slow_log without changing any variable:
+    """Executes the real SELECT on the real mysql.slow_log without changing any variable:
     only the variable probe is stubbed so the collector believes the log goes to TABLE."""
     from mcp_mysql_ops.collectors import queries as cq
     from mcp_mysql_ops.db import open_session
@@ -148,4 +155,4 @@ def test_slow_log_select_runs_on_the_real_table(root_settings):
         s.one = one  # type: ignore[method-assign]
         out = cq.slow_log(s, limit=5, since_minutes=5, min_seconds=0.5)
     assert out["available"] is True, out
-    assert out["entries"] == [] and out["statements"] == []
+    assert isinstance(out["entries"], list) and isinstance(out["statements"], list)

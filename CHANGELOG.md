@@ -6,6 +6,37 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-12
+
+### Added
+
+- `explain_finding(code)` tool and `mysqlops://findings` resource backed by `rules/catalog.py`
+  (title, severity, category, meaning, how to verify, text-only remediation); unknown codes return
+  the closest codes. `tests/test_finding_catalog.py` fails on drift in either direction.
+- Integration tests: `test_low_privilege.py` (every tool degrades for USAGE-only and
+  performance_schema-only accounts; error 1045 text carries no password) and
+  `test_slow_log_integration.py` (grouped, redacted entries; `available=false` with advice when
+  `log_output=FILE`). `scripts/test-docker.sh` starts the throwaway servers with
+  `slow_query_log=ON`, `log_output=TABLE`, `long_query_time=0` as server flags.
+- CI: Python 3.14 unit leg, coverage floor (`--cov-fail-under=89`, measured 93%) on the 3.13 leg
+  with pytest-cov (dev only), `pip-audit` job on the locked runtime requirements, Dependabot
+  (github-actions, pip, weekly).
+
+### Changed
+
+- README cut to quickstart, GRANT example and a one-line-per-tool table; per-tool details moved to
+  `docs/tools.md`, environment and security reference to `docs/configuration.md`; link-check test.
+
+### Verified
+
+- Full integration (`scripts/test-docker.sh`, `WITH_REPLICA=1`, unit plus integration):
+  mysql:8.4.13 1154 passed, 0 failed; mariadb:11.8 1153 passed, 1 skipped, 0 failed.
+  An earlier mysql:8.4 run (35 failed, 7 errors, "connection refused") was not a product bug: the
+  throwaway containers were SIGKILLed mid-run from outside (docker events showed kill/exit 137,
+  no OOM) while another session was stopping its own containers; the only real defect was the
+  integration all-tools loop calling `explain_finding` without its required `code` argument,
+  fixed in the tests. Re-runs with a container event watcher showed no restarts or OOM.
+
 ## [0.3.0] - 2026-11-12
 
 The server stays read-only: no tool accepts free-form SQL and nothing here runs `KILL`, DDL or
@@ -200,7 +231,8 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Riquinho/mcp-mysql-ops/releases/tag/v0.1.0

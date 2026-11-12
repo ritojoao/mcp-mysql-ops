@@ -11,6 +11,7 @@ from mcp_mysql_ops.db import ReadOnlyViolation, Settings
 from mcp_mysql_ops.server import mcp
 
 EXPECTED = {
+    "explain_finding",
     "server_info",
     "server_status",
     "processlist",
@@ -57,7 +58,7 @@ async def test_tools_registered_read_only():
         listed = await client.list_tools()
     names = {t.name for t in listed}
     assert names == EXPECTED
-    assert len(listed) == len(EXPECTED) == 38
+    assert len(listed) == len(EXPECTED) == 39
     for t in listed:
         assert (
             t.annotations is not None and getattr(t.annotations, "read_only_hint", None) is True
@@ -68,8 +69,11 @@ async def test_tools_registered_read_only():
 README = Path(__file__).resolve().parent.parent / "README.md"
 
 
-def _readme_tool_names() -> set[str]:
-    text = README.read_text(encoding="utf-8")
+DOCS_TOOLS = README.parent / "docs" / "tools.md"
+
+
+def _readme_tool_names(path: Path = README) -> set[str]:
+    text = path.read_text(encoding="utf-8")
     section = text.split("## Tools", 1)[1].split("\n## ", 1)[0].split("\n### ", 1)[0]
     names = re.findall(r"^\|\s*`([a-z_]+)`\s*\|", section, flags=re.M)
     assert len(names) == len(set(names)), "duplicate tool rows in README"
@@ -83,6 +87,15 @@ async def test_readme_tools_table_matches_registered_tools():
     documented = _readme_tool_names()
     assert registered - documented == set(), "tools missing from README"
     assert documented - registered == set(), "README lists tools that do not exist"
+
+
+async def test_docs_tools_table_matches_registered_tools():
+    async with Client(mcp) as client:
+        listed = await client.list_tools()
+    registered = {t.name for t in listed}
+    documented = _readme_tool_names(DOCS_TOOLS)
+    assert registered - documented == set(), "tools missing from docs/tools.md"
+    assert documented - registered == set(), "docs/tools.md lists tools that do not exist"
 
 
 async def test_every_tool_is_read_only_and_described():
@@ -273,7 +286,8 @@ def test_enable_list_instructions_only_name_kept_tools(restore_tools):
     assert "lock_waits" in text and "top_queries" not in text and "Storage:" not in text
 
 
-MULTI_TARGET_TOOLS = {"list_targets", "fleet_overview", "config_drift"}  # span targets themselves
+# span targets themselves, or never touch a database
+MULTI_TARGET_TOOLS = {"list_targets", "fleet_overview", "config_drift", "explain_finding"}
 
 
 async def test_every_tool_but_multi_target_ones_takes_target():

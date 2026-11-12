@@ -8,7 +8,7 @@ from pathlib import Path
 from mcp_mysql_ops.rules.accounts import assess_grants
 from tests.fakes import MARIADB118
 
-README = Path(__file__).resolve().parent.parent / "README.md"
+README = Path(__file__).resolve().parent.parent / "docs" / "configuration.md"
 
 
 def _grant_block() -> list[str]:
@@ -46,6 +46,6 @@ def test_readme_grants_match_access_check_expectations():
 
 
 def test_security_policy_has_no_personal_contact():
-    text = (README.parent / "SECURITY.md").read_text(encoding="utf-8")
+    text = (README.parent.parent / "SECURITY.md").read_text(encoding="utf-8")
     assert "private vulnerability reporting" in text.lower()
     assert not re.search(r"[\w.]+@[\w.]+\.\w+", text)

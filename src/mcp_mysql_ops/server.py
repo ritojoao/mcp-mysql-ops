@@ -19,6 +19,7 @@ from . import __version__, tools
 from .budget import response_budget_kb, trim_to_budget
 from .collectors import fleet
 from .db import ConfigError, Session, Settings, open_session
+from .rules import catalog
 
 log = logging.getLogger("mcp_mysql_ops")
 
@@ -92,6 +93,26 @@ def map_error(exc: BaseException, settings: Settings | None) -> str:
     return str(exc)
 
 
+# Missing privilege on a table, column or global operation: the account cannot see this, which is
+# an answer ("not visible to this account"), not a failure. 1045 (bad credentials) stays an error.
+_PRIVILEGE_DENIED = frozenset({1044, 1142, 1143, 1227})
+
+
+def _degraded(fn: Callable[..., Any], exc: pymysql.err.MySQLError) -> dict[str, Any]:
+    """Result of a tool whose whole query was refused for lack of privilege. Never raises."""
+    msg = str(exc.args[-1]) if exc.args else str(exc)
+    name = getattr(fn, "__name__", "tool")
+    return {
+        "available": False,
+        "reason": msg,
+        "advice": (
+            "The connected account lacks a privilege this tool needs; run access_check to see "
+            "which grants are missing. This server never grants or changes privileges."
+        ),
+        "skipped_checks": [{"check": name, "reason": msg}],
+    }
+
+
 def run(
     fn: Callable[..., Any], *args: Any, target: str | None = None, **kwargs: Any
 ) -> dict[str, Any]:
@@ -102,6 +123,8 @@ def run(
             result: dict[str, Any] = fn(s, *args, **kwargs)
         return trim_to_budget(result, response_budget_kb())
     except pymysql.err.MySQLError as exc:
+        if exc.args and exc.args[0] in _PRIVILEGE_DENIED:
+            return _degraded(fn, exc)
         raise ToolError(map_error(exc, settings)) from exc
     except (ConnectionError, TimeoutError) as exc:
         raise ToolError(map_error(exc, settings)) from exc
@@ -444,6 +467,21 @@ def access_check(target: str | None = None) -> dict[str, Any]:
 
 
 @_tool
+def explain_finding(code: str) -> dict[str, Any]:
+    """Explain one finding code (the id of a health_check finding): title, default severity,
+    category, what it means, how to verify it and a text-only remediation. Takes no target and
+    never touches a database. An unknown code returns found false with the closest codes. The
+    full list is the resource mysqlops://findings."""
+    return catalog.explain(code)
+
+
+@mcp.resource("mysqlops://findings", mime_type="application/json")
+def findings_resource() -> list[dict[str, str]]:
+    """Every finding code this server can emit, with its explanation."""
+    return catalog.all_entries()
+
+
+@_tool
 def memory_usage(limit: int = 20, target: str | None = None) -> dict[str, Any]:
     """Memory allocated now from performance_schema instrumentation: total, top event names with
     high-water marks, top threads and users; plus an 'estimate' block, a worst-case upper bound
@@ -755,6 +793,7 @@ TOOL_BLURBS: dict[str, str] = {
     "cluster_status": "Group Replication and Galera",
     "users": "accounts and risky grants",
     "access_check": "the monitoring account's own grants and session safety",
+    "explain_finding": "what a finding code means, how to verify it and the text-only fix",
 }
 
 INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -814,6 +853,7 @@ INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
     ("Replication/HA", ("replication_status", "cluster_status")),
     ("Security", ("users", "access_check")),
+    ("Reference", ("explain_finding",)),
 )
 
 

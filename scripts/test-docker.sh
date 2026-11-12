@@ -94,6 +94,9 @@ esac
 server_args() {
   local id=$1
   local args=(--server-id="$id" --log-bin=binlog --binlog-format=ROW)
+  # slow log to mysql.slow_log for test_slow_log_integration.py: set here, as server flags,
+  # never through SET GLOBAL from the product
+  args+=(--slow-query-log=ON --log-output=TABLE --long-query-time=0)
   if [ "$FLAVOR" = mariadb ]; then
     args+=(--performance-schema=ON --log-slave-updates=ON
            --performance-schema-instrument=wait/lock/metadata/sql/mdl=ON
