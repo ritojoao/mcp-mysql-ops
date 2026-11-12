@@ -71,6 +71,9 @@ def _deadlock_count(s: Session, status: dict[str, Any]) -> int | None:
     """MariaDB exposes Innodb_deadlocks; MySQL only has the INNODB_METRICS counter."""
     if "Innodb_deadlocks" in status:
         return None
+    info = getattr(s, "info", None)
+    if info is not None and not info.is_mariadb and not info.at_least(8, 0):
+        return None  # 5.7 reports lock_deadlocks as enabled but never increments it
     try:
         value = s.scalar(
             "SELECT `COUNT` FROM information_schema.INNODB_METRICS "
