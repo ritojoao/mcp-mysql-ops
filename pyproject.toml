@@ -6,7 +6,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
-    "fastmcp>=4.1",
+    "fastmcp>=4.1.6",
     "pymysql>=1.1",
 ]
 
