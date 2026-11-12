@@ -187,6 +187,7 @@ def restore_tools():
     server.mcp.local_provider._components.update(components)
     server._REMOVED.clear()
     server._REMOVED.update(removed)
+    server.mcp.instructions = server.build_instructions()
 
 
 async def _names() -> set[str]:
@@ -231,3 +232,36 @@ def test_main_exits_2_on_unknown_tool(monkeypatch, restore_tools):
     with pytest.raises(SystemExit) as exc:
         server.main(["--disable-tools", "nope"])
     assert exc.value.code == 2
+
+
+def test_instruction_blurbs_cover_exactly_the_registered_tools():
+    registered = set(server.tool_names())
+    assert set(server.TOOL_BLURBS) == registered
+    grouped = [n for _, names in server.INSTRUCTION_GROUPS for n in names]
+    assert len(grouped) == len(set(grouped)), "tool listed in two instruction groups"
+    assert set(grouped) == registered
+
+
+def test_default_instructions_name_every_tool_health_check_first():
+    text = server.mcp.instructions
+    assert text == server.build_instructions()
+    for name in server.tool_names():
+        assert name in text, name
+    assert text.index("health_check") < min(
+        text.index(n) for n in server.tool_names() if n != "health_check"
+    )
+
+
+def test_disabled_tools_are_not_advertised(restore_tools):
+    server.apply_tool_filter(None, "processlist")
+    assert "processlist" not in server.mcp.instructions
+    assert "health_check" in server.mcp.instructions
+    assert server.mcp.instructions.index("health_check") < server.mcp.instructions.index(
+        "server_info"
+    )
+
+
+def test_enable_list_instructions_only_name_kept_tools(restore_tools):
+    server.apply_tool_filter("health_check, lock_waits", None)
+    text = server.mcp.instructions
+    assert "lock_waits" in text and "top_queries" not in text and "Storage:" not in text

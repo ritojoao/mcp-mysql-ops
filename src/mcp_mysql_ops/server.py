@@ -24,25 +24,6 @@ READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": T
 
 mcp = FastMCP(
     "mcp-mysql-ops",
-    instructions=(
-        "Read-only operations and monitoring tools for MySQL 5.7/8.0/8.4 and MariaDB. "
-        "Start with health_check: one ranked report (critical/warning/info) across status, "
-        "configuration, replication, transactions, locks and accounts; checks the account "
-        "cannot run are listed in skipped_checks. Then drill down: server_info, server_status, "
-        "config_review, upgrade_check (readiness for the next MySQL version); "
-        "processlist, lock_waits, session_detail (one thread) and "
-        "long_transactions for incidents; "
-        "top_queries, query_review (ranked digest-level findings), explain_digest and "
-        "index_advice (candidate indexes) for slow workload; deadlock_analysis for the latest "
-        "deadlock; error_log for recent server errors (MySQL 8.0.22+); memory_usage for "
-        "allocated memory and a worst-case estimate; "
-        "innodb_metrics for buffer pool, redo and purge; "
-        "io_hotspots for table and file I/O; table_sizes, index_sizes, "
-        "unused_indexes and schema_review for storage and design; replication_status for replicas "
-        "and binary log disk use; cluster_status for Group Replication and Galera; status_sample "
-        "for per-second rates over a short interval; access_check for the account's grants and "
-        "session safety."
-    ),
 )
 
 _settings: Settings | None = None
@@ -79,11 +60,16 @@ def _tool(fn: Callable[..., Any]) -> Any:
 
 
 @_tool
-def health_check() -> dict[str, Any]:
+def health_check(min_severity: str = "info", sections: list[str] | None = None) -> dict[str, Any]:
     """Start here. One ranked findings report (overall ok/warning/critical) across status,
     configuration, replication, long transactions, lock waits and risky accounts.
-    Checks that need privileges or views the account lacks are listed in skipped_checks."""
-    return run(tools.health_check)
+    Checks that need privileges or views the account lacks are listed in skipped_checks.
+    min_severity (info, warning or critical) drops lower findings from the list while
+    counts_by_severity and overall keep covering all of them. sections limits the run to the
+    named timings keys (status, variables, replication, innodb, long_transactions, lock_waits,
+    ddl_progress, deadlock, cluster, users, access, user_data_size, error_log, query_review,
+    clients); the rest are skipped as 'not requested'."""
+    return run(tools.health_check, min_severity=min_severity, sections=sections)
 
 
 @_tool
@@ -428,7 +414,9 @@ def triage_overview() -> str:
     return (
         "Triage this MySQL/MariaDB server.\n"
         "1. Call health_check and read the findings from critical down, plus skipped_checks "
-        "(a skipped check is not a clean bill of health).\n"
+        "(a skipped check is not a clean bill of health). On a noisy server call it again with "
+        "min_severity='warning', or with sections=[...] to re-run only the areas you are "
+        "chasing; counts_by_severity still shows the totals.\n"
         "2. For each critical or warning finding, call the tool that drills into its area: "
         "processlist or lock_waits (sessions and locks), long_transactions, "
         "replication_status, innodb_metrics, config_review, query_review, "
@@ -536,6 +524,121 @@ def tool_names() -> list[str]:
     )
 
 
+# One short blurb per tool; the server instructions are built from this dict and the groups
+# below, filtered by the tools that are still registered (see apply_tool_filter). Blurbs must
+# not name other tools, so a disabled tool never leaks into the text.
+TOOL_BLURBS: dict[str, str] = {
+    "health_check": "ranked findings (critical/warning/info) over every area; start here",
+    "server_info": "version, flavor, uptime, key settings",
+    "server_status": "global status counters",
+    "variables": "configuration variables",
+    "config_review": "configuration findings against the workload and role",
+    "upgrade_check": "readiness for the next MySQL version",
+    "status_sample": "per-second rates over a short interval",
+    "processlist": "running threads",
+    "connection_summary": "connections by user, host and state",
+    "client_activity": "connections per account, connect errors vs max_connect_errors",
+    "long_transactions": "old open transactions",
+    "lock_waits": "blocking tree and idle-in-transaction roots",
+    "session_detail": "one thread drill-down",
+    "deadlock_analysis": "latest deadlock explained",
+    "error_log": "recent server errors (MySQL 8.0.22+)",
+    "top_queries": "digests ranked by time, with p95/p99 on 8.0+",
+    "query_review": "ranked digest-level findings",
+    "explain_digest": "plan for one digest",
+    "index_advice": "candidate indexes and histogram notes",
+    "workload_sample": "digest deltas over a time window",
+    "innodb_metrics": "buffer pool, redo, purge",
+    "io_hotspots": "table and file I/O",
+    "memory_usage": "allocated memory and worst-case estimate",
+    "table_sizes": "largest tables",
+    "index_sizes": "index size per table",
+    "unused_indexes": "never-read indexes with a safer INVISIBLE/IGNORED step",
+    "schema_review": "design, partition, fragmentation, statistics findings",
+    "table_detail": "one-table drill-down",
+    "ddl_progress": "running ALTER/CREATE INDEX with ETA and queued sessions",
+    "innodb_status": "InnoDB engine status sections",
+    "replication_status": "lag, GTIDs, errant transactions, binary log use",
+    "cluster_status": "Group Replication and Galera",
+    "users": "accounts and risky grants",
+    "access_check": "the monitoring account's own grants and session safety",
+}
+
+INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Triage",
+        (
+            "health_check",
+            "server_info",
+            "server_status",
+            "variables",
+            "config_review",
+            "upgrade_check",
+            "status_sample",
+        ),
+    ),
+    (
+        "Incidents",
+        (
+            "processlist",
+            "connection_summary",
+            "client_activity",
+            "long_transactions",
+            "lock_waits",
+            "session_detail",
+            "deadlock_analysis",
+            "error_log",
+        ),
+    ),
+    (
+        "Workload",
+        (
+            "top_queries",
+            "query_review",
+            "explain_digest",
+            "index_advice",
+            "workload_sample",
+            "innodb_metrics",
+            "io_hotspots",
+            "memory_usage",
+        ),
+    ),
+    (
+        "Storage",
+        (
+            "table_sizes",
+            "index_sizes",
+            "unused_indexes",
+            "schema_review",
+            "table_detail",
+            "ddl_progress",
+            "innodb_status",
+        ),
+    ),
+    ("Replication/HA", ("replication_status", "cluster_status")),
+    ("Security", ("users", "access_check")),
+)
+
+
+def build_instructions(available: Sequence[str] | None = None) -> str:
+    """Server instructions from TOOL_BLURBS for the tools that are registered (or given)."""
+    have = set(tool_names() if available is None else available)
+    head = "Read-only operations and monitoring for MySQL 5.7/8.0/8.4 and MariaDB."
+    if "health_check" in have:
+        head += (
+            " Start with health_check; checks the account cannot run are listed in skipped_checks."
+        )
+    lines = [head]
+    for label, names in INSTRUCTION_GROUPS:
+        items = [f"{n} ({TOOL_BLURBS[n]})" for n in names if n in have]
+        if items:
+            lines.append(f"{label}: " + "; ".join(items) + ".")
+    return chr(10).join(lines)
+
+
+mcp.instructions = build_instructions()
+
+
 def resolve_tool_list(spec: str, valid: Sequence[str], label: str) -> set[str]:
     """Comma list of tool names and group names to a set of tool names; unknown -> ValueError."""
     out: set[str] = set()
@@ -576,6 +679,7 @@ def apply_tool_filter(enabled: str | None, disabled: str | None) -> list[str]:
     for name in drop:
         mcp.local_provider.remove_tool(name)
     _REMOVED.update(drop)
+    mcp.instructions = build_instructions()
     return drop
 
 

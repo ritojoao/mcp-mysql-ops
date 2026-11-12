@@ -35,3 +35,31 @@ def test_histograms_end_to_end(root, monitor_settings):
     assert "histogram" in kind
     assert review["stale_histograms"]["available"] is True
     assert review["stale_histograms"]["count"] == 0  # just built
+
+
+def test_client_activity_lists_monitor_account_and_connect_error_fields(root, monitor_settings):
+    with open_session(monitor_settings) as s:
+        out = tools.client_activity(s)
+    assert out["available"] is True
+    assert "global" in out and "aborted_connects" in out["global"], out
+    assert "max_connect_errors" in out
+    users = {a["user"] for a in out["accounts"]}
+    if out["accounts"]:
+        assert "mcp_monitor" in users, out["accounts"]
+    else:  # performance_schema off or accounts table not readable: must be explained
+        assert out["skipped_checks"], out
+    for host in out["hosts"]:
+        assert {"connect_errors", "host_blocked_errors", "pct_of_max_connect_errors"} <= set(host)
+
+
+def test_safer_step_text_matches_server_flavor(root, monitor_settings):
+    with open_session(monitor_settings) as s:
+        review = tools.schema_review(s, schema="opsdb")
+        is_maria = s.info.is_mariadb
+    items = review["redundant_indexes"]["items"]
+    steps = [i["safer_step"] for i in items if "safer_step" in i]
+    assert steps, items
+    verb = "IGNORED" if is_maria else "INVISIBLE"
+    assert all("ALTER INDEX" in t and t.count(verb) == 1 for t in steps), steps
+    other = "INVISIBLE" if is_maria else "IGNORED"
+    assert not any(other in t for t in steps), steps

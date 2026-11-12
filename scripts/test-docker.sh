@@ -5,7 +5,7 @@
 #   DB_IMAGE=mariadb:11.8 scripts/test-docker.sh
 #
 # DOCKER overrides the docker command (e.g. DOCKER="wsl -d Ubuntu -e docker").
-# Containers use --rm, tmpfs datadirs (/var/lib/mysql and /tmp) and --log-driver none;
+# Containers use --rm, tmpfs datadirs (/var/lib/mysql and /tmp) and --log-driver "${LOG_DRIVER:-none}";
 # everything is removed on exit, even on failure.
 #
 # Preflight (before any container starts, exit 3 on failure):
@@ -98,8 +98,9 @@ server_args() {
 start() {
   local name=$1 port=$2 id=$3
   # shellcheck disable=SC2046
-  d run -d --rm --pull never --name "$name" --network "$NET" \
-    -p "127.0.0.1:$port:3306" --log-driver none \n    --tmpfs /var/lib/mysql:rw --tmpfs /tmp:rw \
+  d run -d ${RUN_RM---rm} --pull never --name "$name" --network "$NET" \
+    -p "127.0.0.1:$port:3306" --log-driver "${LOG_DRIVER:-none}" \
+    --tmpfs /var/lib/mysql:rw --tmpfs /tmp:rw \
     -e "$PW_ENV=$ROOT_PW" "$DB_IMAGE" $(server_args "$id") >/dev/null
 }
 
@@ -146,8 +147,14 @@ if [ "$WITH_REPLICA" = 1 ]; then
   export MYSQL_TEST_REPLICA_PORT=$REP_PORT
 fi
 
+rc=0
 if command -v uv >/dev/null 2>&1; then
-  uv run python -I -m pytest -v tests "$@"
+  uv run python -I -m pytest -v tests "$@" || rc=$?
 else
-  python -I -m pytest -v tests "$@"
+  python -I -m pytest -v tests "$@" || rc=$?
 fi
+if [ "$rc" != 0 ] && [ "${LOG_DRIVER:-none}" != none ]; then
+  d inspect -f '{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$SRC" >&2 || true
+  d logs "$SRC" 2>&1 | tail -60 >&2 || true
+fi
+exit "$rc"

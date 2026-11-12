@@ -25,8 +25,25 @@ _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
 
 
+HEARTBEAT_TABLE_RE = re.compile(r"^[A-Za-z0-9_$]{1,64}\.[A-Za-z0-9_$]{1,64}$")
+DEFAULT_HEARTBEAT_WARN_SECONDS = 30.0
+
+
 class ConfigError(ValueError):
     """Invalid connection settings; the message names the variable, never a secret."""
+
+
+def validate_heartbeat_table(value: str | None) -> str | None:
+    """``schema.table`` or None. The only identifier ever interpolated into SQL."""
+    if value is None or value.strip() == "":
+        return None
+    value = value.strip()
+    if not HEARTBEAT_TABLE_RE.match(value):
+        raise ConfigError(
+            "MYSQL_HEARTBEAT_TABLE must look like schema.table (letters, digits, _ and $ only, "
+            "64 characters per part)"
+        )
+    return value
 
 
 def _env_int(e: Mapping[str, str], name: str, default: int) -> int:
@@ -83,6 +100,8 @@ class Settings:
     query_timeout: int = 30
     redact_sql: bool = True  # MYSQL_REDACT_SQL: replace literals in raw statement text
     lock_wait_timeout: int = 5  # MYSQL_LOCK_WAIT_TIMEOUT: seconds to wait on metadata locks
+    heartbeat_table: str | None = None  # MYSQL_HEARTBEAT_TABLE: pt-heartbeat table, schema.table
+    heartbeat_warn_seconds: float = DEFAULT_HEARTBEAT_WARN_SECONDS  # MYSQL_HEARTBEAT_WARN_SECONDS
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -103,6 +122,16 @@ class Settings:
         ssl_key = e.get("MYSQL_SSL_KEY") or None
         if bool(ssl_cert) != bool(ssl_key):
             raise ConfigError("MYSQL_SSL_CERT and MYSQL_SSL_KEY must be set together")
+        heartbeat_table = validate_heartbeat_table(e.get("MYSQL_HEARTBEAT_TABLE"))
+        warn_raw = (e.get("MYSQL_HEARTBEAT_WARN_SECONDS") or "").strip()
+        try:
+            heartbeat_warn = float(warn_raw) if warn_raw else DEFAULT_HEARTBEAT_WARN_SECONDS
+        except ValueError:
+            raise ConfigError(
+                f"MYSQL_HEARTBEAT_WARN_SECONDS must be a number (got {warn_raw!r})"
+            ) from None
+        if heartbeat_warn <= 0:
+            raise ConfigError("MYSQL_HEARTBEAT_WARN_SECONDS must be greater than 0")
         return cls(
             host=e.get("MYSQL_HOST", "127.0.0.1"),
             port=_env_int(e, "MYSQL_PORT", 3306),
@@ -119,6 +148,8 @@ class Settings:
             query_timeout=_env_int(e, "MYSQL_QUERY_TIMEOUT", 30),
             redact_sql=_env_bool(e, "MYSQL_REDACT_SQL") is not False,
             lock_wait_timeout=_env_int(e, "MYSQL_LOCK_WAIT_TIMEOUT", 5),
+            heartbeat_table=heartbeat_table,
+            heartbeat_warn_seconds=heartbeat_warn,
         )
 
     def ssl_kwargs(self) -> dict[str, Any]:
@@ -246,6 +277,8 @@ class Session:
         self.conn = conn
         self.info = info
         self.redact_sql = redact_sql
+        self.heartbeat_table: str | None = None
+        self.heartbeat_warn_seconds: float = DEFAULT_HEARTBEAT_WARN_SECONDS
 
     def all(self, sql: str, args: Sequence[Any] | None = None) -> list[dict[str, Any]]:
         check_read_only(sql)
@@ -335,6 +368,8 @@ def open_session(settings: Settings) -> Iterator[Session]:
             version, comment = cur.fetchone()
         info = parse_version(str(version), str(comment or ""))
         session = Session(conn, info, settings.redact_sql)
+        session.heartbeat_table = validate_heartbeat_table(settings.heartbeat_table)
+        session.heartbeat_warn_seconds = settings.heartbeat_warn_seconds
         # Defence in depth: tools only issue SELECT/SHOW, but make any write fail.
         session.try_set("SET SESSION TRANSACTION READ ONLY")
         session.try_set(info.statement_timeout_sql(settings.query_timeout))

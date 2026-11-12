@@ -9,7 +9,7 @@ from typing import Any
 import pymysql
 
 from ..compat import ServerInfo, normalize_replication_key
-from ..db import Session
+from ..db import ConfigError, Session, validate_heartbeat_table
 from ._common import _ACCESS_DENIED, _num, _record, _unavailable, fmt_bytes
 
 # ---------------------------------------------------------------------------
@@ -159,6 +159,44 @@ def binlog_files(s: Session) -> dict[str, Any]:
     return summarize_binlog_files(s.all("SHOW BINARY LOGS"))
 
 
+HEARTBEAT_NOTE = (
+    "pt-heartbeat compatible: MAX(ts) per source server_id against UTC_TIMESTAMP(6) of this "
+    "server (timestamps are read as UTC, the pt-heartbeat default). Unlike Seconds_Behind_Source "
+    "it stays meaningful on chained, idle and multi-threaded replicas."
+)
+
+
+def heartbeat_status(s: Session, table: str) -> dict[str, Any]:
+    """Lag per source server_id from a pt-heartbeat table (fail-soft handling is the caller's).
+
+    ``table`` is validated against schema.table and backtick-quoted; it is the only identifier
+    ever interpolated into SQL anywhere in this server.
+    """
+    checked = validate_heartbeat_table(table)
+    if checked is None:
+        raise ConfigError("MYSQL_HEARTBEAT_TABLE is empty")
+    schema, name = checked.split(".")
+    rows = s.all(
+        "SELECT server_id AS server_id, "
+        "TIMESTAMPDIFF(MICROSECOND, CAST(MAX(ts) AS DATETIME(6)), UTC_TIMESTAMP(6)) / 1000000 "
+        f"AS heartbeat_lag_seconds FROM `{schema}`.`{name}` "
+        "GROUP BY server_id ORDER BY server_id LIMIT 100"
+    )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        lag = _float_or_none(r.get("heartbeat_lag_seconds"))
+        out.append(
+            {
+                "server_id": r.get("server_id"),
+                "lag_seconds": round(max(lag, 0.0), 3) if lag is not None else None,
+            }
+        )
+    note = HEARTBEAT_NOTE
+    if not out:
+        note += " The table has no rows: pt-heartbeat is not updating it."
+    return {"table": checked, "rows": out, "note": note}
+
+
 def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
     result: dict[str, Any] = {"flavor": s.info.flavor, "version": s.info.version_str}
     errors: dict[str, str] = {}
@@ -243,6 +281,13 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
         ]
     )
     result["gtid"] = gtid_status(s.info, all_channels, result["variables"])
+    hb_table = getattr(s, "heartbeat_table", None)
+    if hb_table:
+        try:
+            result["heartbeat"] = heartbeat_status(s, hb_table)
+        except (pymysql.err.MySQLError, ConfigError) as exc:
+            # missing table, no privilege or bad ts column: reported, never fatal
+            errors["heartbeat"] = f"{hb_table}: {exc.args[-1] if exc.args else exc}"
     if errors:
         result["errors"] = errors
     return result

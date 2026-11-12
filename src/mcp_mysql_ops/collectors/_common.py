@@ -9,6 +9,10 @@ import pymysql
 
 from ..db import Session
 
+SYSTEM_SCHEMAS = ("mysql", "information_schema", "performance_schema", "sys")
+_SYS_PLACEHOLDERS = ",".join(["%s"] * len(SYSTEM_SCHEMAS))
+_PS_TO_MS = 1e9  # performance_schema timers are picoseconds
+
 
 def fmt_bytes(n: Any) -> str | None:
     if n is None:
@@ -226,3 +230,7 @@ def _rd_rows(s: Session, rows: Any, *keys: str) -> Any:
                 if isinstance(row.get(key), str):
                     row[key] = redact_sql(row[key])
     return rows
+
+
+def _ms(value: Any) -> float:
+    return round(_num(value) / _PS_TO_MS, 3)

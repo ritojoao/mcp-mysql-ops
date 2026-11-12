@@ -6,14 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Round 11
+
+- FastMCP server instructions are generated from the enabled tools (`TOOL_BLURBS`, filtered by `apply_tool_filter`), so they cannot drift from the tool list; drift tests in `tests/test_server.py`.
+- Heartbeat-table replication lag (pt-heartbeat compatible): optional `MYSQL_HEARTBEAT_TABLE` (`schema.table`, validated, backtick-quoted, the only interpolated identifier) and `MYSQL_HEARTBEAT_WARN_SECONDS` (default 30, critical at 10x). `heartbeat` in `replication_status` and `health_check`; a missing table is fail-soft (`skipped_checks`); a finding when heartbeat lag and `Seconds_Behind_Source` differ by more than 60 s.
+- `health_check` gains `min_severity` and `sections`: unselected sections are not run and are listed as skipped with reason `not requested`; findings below `min_severity` are dropped while `counts_by_severity` and `overall` keep every finding. Invalid names raise a `ToolError` listing the valid ones. `triage_overview` mentions both.
+- `table_sizes`, `index_sizes`, `unused_indexes`, `schema_review`, `table_detail` and their partition, fragmentation, stale-statistics and detail helpers moved from `tools.py` to `collectors/schema.py` (re-exported from `tools`, no behavior or SQL change). `safer_step` itself lives in `advisor.py` and stays there. `tools.py` is about 620 lines shorter.
+- `scripts/test-docker.sh`: fixed the line continuation in `start()`, optional `LOG_DRIVER` (default `none`) and `RUN_RM`, and the pytest exit code plus a container state and log tail are shown on failure.
+
+- Round 11 integration tests (`tests/integration/test_round11_integration.py`: heartbeat table on the source created by the fixture only, missing table, `sections`, `min_severity`) run with `scripts/test-docker.sh -m integration` (`WITH_REPLICA=1`): mysql:8.4 46 passed, mariadb:11.8 45 passed and 1 skipped. Several earlier runs on a nearly full C: drive lost the host port-forward connection (WinError 10053/10061) in unrelated round 5-8 tests; the reruns after freeing space passed, so it is host flakiness, not a product failure.
+
 ### Round 10
 
-- `unused_indexes`, `schema_review` (redundant indexes) and `table_detail` (`unused_candidate` indexes) carry a text-only `safer_step`: `ALTER INDEX ... INVISIBLE` on MySQL 8.0+, `IGNORED` on MariaDB 10.6+, a drop-only note on 5.7 and MariaDB 10.5. Never executed.
+- `unused_indexes`, `schema_review` (redundant indexes) and `table_detail` (`unused_candidate` indexes) carry a text-only `safer_step`: `ALTER INDEX ... INVISIBLE` on MySQL 8.0+, `IGNORED` on MariaDB 10.6+, a drop-only note on 5.7 and MariaDB 10.5. Executed on mysql:8.4 and mariadb:11.8 (see below).
 - Optimizer histograms: `table_detail` (`histograms`, per-column `histogram`), `index_advice` (`histogram_notes`) and `schema_review` (`stale_histograms`, info, 30 days). Source is `information_schema.COLUMN_STATISTICS` (MySQL 8.0+) or `mysql.column_stats` (MariaDB); bind parameters only, fail-soft into `skipped_checks`; MySQL 5.7 issues no query. JSON fixtures in `tests/fixtures/histograms_*.json`.
 - `client_activity` tool (sensitive group) and a `clients` section in `health_check`: connections per account and host, connect errors versus `max_connect_errors`, global `Aborted_connects` / `Connection_errors_*`.
 - InnoDB, lock and deadlock collectors moved from `tools.py` to `collectors/innodb.py` (names re-exported from `tools`, no behavior change); the static SQL audit now globs `collectors/*.py`.
 - `scripts/test-docker.sh`: disk preflight (aborts below the free-space threshold), tmpfs data directory, no container log driver, and cleanup of only the volumes the run created.
-- `tests/integration/test_round10_integration.py` (histograms on a real server) runs only in CI. It was collected locally but not executed here, so no integration result is claimed for this round.
+- Round 10 integration tests executed locally with `scripts/test-docker.sh` (`WITH_REPLICA=1`): histograms, `client_activity` (monitor account in per-account rows, connect-error fields) and `safer_step` (INVISIBLE on 8.4, IGNORED on 11.8) tests. mysql:8.4: 674 passed. mariadb:11.8: 673 passed, 1 skipped (errant GTID on the replica is skipped by design, covered by unit tests). Fixed a broken line continuation in `start()` of the script (container never started). New optional env `LOG_DRIVER`, `RUN_RM` for debugging; on failure the script prints the source container state and log tail. One early mariadb run lost the server connection mid-suite (host port forwarding); three later runs passed.
 
 ### Added
 

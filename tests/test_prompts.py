@@ -72,7 +72,13 @@ async def test_prompts_reference_existing_tools_only():
             for args in variants:
                 text = (await c.get_prompt(name, args)).messages[0].content.text
                 called = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", text))
-                called -= {"read_only", "innodb_print_all_deadlocks", "skipped_checks"}
+                called -= {
+                    "read_only",
+                    "innodb_print_all_deadlocks",
+                    "skipped_checks",
+                    "min_severity",
+                    "counts_by_severity",
+                }
                 assert called & tools, name
                 assert called <= tools, (name, called - tools)
 

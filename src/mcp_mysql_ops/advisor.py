@@ -1437,7 +1437,66 @@ def innodb_findings(innodb: dict[str, Any], skipped: list[dict[str, str]]) -> li
     return out
 
 
-def _replication_findings(rep: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+HEARTBEAT_CRITICAL_FACTOR = 10
+HEARTBEAT_DISAGREE_SECONDS = 60
+
+
+def heartbeat_findings(rep: dict[str, Any], warn_seconds: float = 30.0) -> list[Finding]:
+    """Heartbeat-table lag per source server_id, plus a check against Seconds_Behind_Source."""
+    hb = rep.get("heartbeat")
+    if not isinstance(hb, dict):
+        return []
+    out: list[Finding] = []
+    lags: list[float] = []
+    for row in hb.get("rows") or []:
+        lag = _to_float(row.get("lag_seconds"))
+        if lag is None:
+            continue
+        lags.append(lag)
+        if lag <= warn_seconds:
+            continue
+        critical_at = warn_seconds * HEARTBEAT_CRITICAL_FACTOR
+        out.append(
+            make_finding(
+                "heartbeat_lag",
+                "critical" if lag > critical_at else "warning",
+                "replication",
+                f"Heartbeat lag from server_id {row.get('server_id')}",
+                f"{hb.get('table')}: newest heartbeat is {lag:.1f}s old "
+                f"(warn above {warn_seconds:g}s, critical above {critical_at:g}s).",
+                "Either this replica is behind, or pt-heartbeat stopped updating the source. "
+                "Check that the pt-heartbeat process runs on the source before blaming apply "
+                "speed.",
+            )
+        )
+    replica = rep.get("replica")
+    channels = replica.get("channels") if isinstance(replica, dict) else None
+    if lags:
+        worst = max(lags)
+        for ch in channels or []:
+            behind = _to_float(ch.get("lag_seconds"))
+            if behind is None or abs(worst - behind) <= HEARTBEAT_DISAGREE_SECONDS:
+                continue
+            name = ch.get("channel") or ""
+            out.append(
+                make_finding(
+                    "heartbeat_lag_mismatch",
+                    "warning",
+                    "replication",
+                    "Heartbeat lag and Seconds_Behind_Source disagree"
+                    + (f" on channel '{name}'" if name else ""),
+                    f"Seconds_Behind_Source = {behind:g}s, heartbeat table = {worst:.1f}s "
+                    f"(more than {HEARTBEAT_DISAGREE_SECONDS}s apart).",
+                    "Trust the heartbeat: Seconds_Behind_Source is unreliable on chained, idle "
+                    "or multi-threaded replicas. Also confirm pt-heartbeat is running.",
+                )
+            )
+    return out
+
+
+def _replication_findings(
+    rep: dict[str, Any], skipped: list[dict[str, str]], heartbeat_warn: float = 30.0
+) -> list[Finding]:
     out: list[Finding] = []
     for section in ("replica", "binlog", "appliers", "binlog_files"):
         value = rep.get(section)
@@ -1447,6 +1506,7 @@ def _replication_findings(rep: dict[str, Any], skipped: list[dict[str, str]]) ->
     for key, msg in (rep.get("errors") or {}).items():
         skipped.append(_skipped(f"replication.{key}", msg))
     out += binlog_findings(rep)
+    out += heartbeat_findings(rep, heartbeat_warn)
     replica = rep.get("replica")
     if not isinstance(replica, dict) or _unavailable_reason(replica):
         return out
@@ -2928,7 +2988,9 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
             role,
         )
     if inputs.get("replication") is not None:
-        findings += _replication_findings(inputs["replication"], skipped)
+        findings += _replication_findings(
+            inputs["replication"], skipped, float(inputs.get("heartbeat_warn_seconds") or 30.0)
+        )
     if inputs.get("innodb") is not None:
         findings += innodb_findings(inputs["innodb"], skipped)
     if inputs.get("long_transactions") is not None:
