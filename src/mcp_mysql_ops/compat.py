@@ -150,6 +150,46 @@ def parse_version(version: str, version_comment: str = "") -> ServerInfo:
     return ServerInfo(flavor=flavor, version=(major, minor, patch), raw=raw)
 
 
+# --- version lifecycle ---------------------------------------------------------------------------
+
+# (major, minor) -> status. Static and deliberately small; MySQL 9.x innovation releases are
+# handled by major version. Dates move, so the table only encodes the state, not dates.
+_MYSQL_SUPPORT = {(5, 7): "eol", (8, 0): "eol", (8, 4): "lts"}
+_MARIADB_LTS = {(10, 6), (10, 11), (11, 4), (11, 8)}
+_STATUS_NOTES = {
+    "lts": "long-term support series",
+    "innovation": "innovation or short-term series; short support window, not meant for long-lived "
+    "production unless you upgrade with every release",
+    "eol": "end of life: no security fixes",
+    "unknown": "series not in the lifecycle table",
+}
+
+
+def support_status(info: ServerInfo) -> dict[str, str]:
+    """Lifecycle of the server series: ``lts``, ``innovation``, ``eol`` or ``unknown``. Pure.
+
+    MySQL: 5.7 and 8.0 are EOL, 8.4 is LTS, 9.x is innovation. MariaDB: 10.5 and older are EOL,
+    10.6, 10.11, 11.4 and 11.8 are LTS, other 11.x series are short-term (innovation).
+    """
+    major, minor = info.version[0], info.version[1]
+    series = f"{major}.{minor}"
+    status = "unknown"
+    if info.is_mariadb:
+        if (major, minor) in _MARIADB_LTS:
+            status = "lts"
+        elif major <= 10:
+            status = "eol"  # 10.5 and older, plus the short-term 10.7-10.10 releases
+        else:
+            status = "innovation"  # 11.x short-term series and anything newer
+    elif (major, minor) in _MYSQL_SUPPORT:
+        status = _MYSQL_SUPPORT[(major, minor)]
+    elif major >= 9:
+        status = "innovation"
+    elif major < 5 or (major == 5 and minor < 7):
+        status = "eol"
+    return {"status": status, "series": series, "note": _STATUS_NOTES[status]}
+
+
 def normalize_replication_key(key: str) -> str:
     """Map legacy column names (Master/Slave) to the current ones (Source/Replica).
 

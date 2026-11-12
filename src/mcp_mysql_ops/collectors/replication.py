@@ -278,6 +278,49 @@ def semi_sync_status(s: Session, variables: dict[str, Any]) -> dict[str, Any]:
     return build_semi_sync(variables, status)
 
 
+def relay_status(channels: Sequence[dict[str, Any]], variables: dict[str, Any]) -> dict[str, Any]:
+    """Relay log space and applier backlog per channel, from SHOW REPLICA STATUS plus variables.
+
+    ``channels`` are ``normalize_replica_row`` results (raw column names already normalised, so
+    MySQL ``Source``/``Replica`` and MariaDB ``Master``/``Slave`` names read the same). Pure.
+    ``sql_behind_bytes`` is the I/O thread read position minus the SQL thread execute position and
+    is only given when both refer to the same source binlog file (otherwise None).
+    """
+    limit = _int_or_none(variables.get("relay_log_space_limit"))
+    purge_raw = variables.get("relay_log_purge")
+    out_channels: list[dict[str, Any]] = []
+    for ch in channels:
+        raw = ch["raw"]
+        space = _int_or_none(raw.get("Relay_Log_Space"))
+        read_pos = _int_or_none(raw.get("Read_Source_Log_Pos"))
+        exec_pos = _int_or_none(raw.get("Exec_Source_Log_Pos"))
+        read_file = raw.get("Source_Log_File")
+        exec_file = raw.get("Relay_Source_Log_File")
+        behind: int | None = None
+        if read_file and read_file == exec_file and read_pos is not None and exec_pos is not None:
+            behind = max(read_pos - exec_pos, 0)
+        out_channels.append(
+            {
+                "channel": ch["summary"]["channel"],
+                "relay_log_space": space,
+                "relay_log_space_pct": (
+                    round(space * 100 / limit, 1) if space is not None and limit else None
+                ),
+                "read_file": read_file,
+                "read_pos": read_pos,
+                "exec_file": exec_file,
+                "exec_pos": exec_pos,
+                "sql_behind_bytes": behind,
+                "sql_behind": fmt_bytes(behind),
+            }
+        )
+    return {
+        "relay_log_space_limit": limit,
+        "relay_log_purge": None if purge_raw in (None, "") else _on(purge_raw),
+        "channels": out_channels,
+    }
+
+
 def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
     result: dict[str, Any] = {"flavor": s.info.flavor, "version": s.info.version_str}
     errors: dict[str, str] = {}
@@ -351,6 +394,8 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
             "gtid_slave_pos",
             "gtid_binlog_pos",
             "relay_log_recovery",
+            "relay_log_purge",
+            "relay_log_space_limit",
             "binlog_row_image",
             "log_replica_updates",
             "log_slave_updates",
@@ -360,6 +405,8 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
             "slave_preserve_commit_order",
         ]
     )
+    if all_channels:
+        result["relay"] = relay_status(all_channels, result["variables"])
     result["gtid"] = gtid_status(s.info, all_channels, result["variables"])
     try:
         result["semi_sync"] = semi_sync_status(s, result["variables"])

@@ -6,6 +6,50 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-12
+
+### Added
+
+- Version lifecycle: `compat.support_status` (lts, innovation, eol) in `server_info` and the
+  `config_review` findings `version_eol` and `version_innovation`.
+- MCP prompts `security_audit` and `upgrade_readiness` (seven prompts in total).
+- `replication_status` relay block (`relay_log_space`, space percent against
+  `relay_log_space_limit`, SQL thread backlog, `relay_log_purge`) and findings
+  `replica_relay_space_high` and `replica_relay_purge_off`.
+- `docs/clients.md` (client setup), README link, sdist hygiene test.
+- `tests/integration/test_round19_integration.py`: backup_readiness fields, status-counter pack via
+  `health_check`, schema diff between two created schemas, transaction and optimizer rules in
+  `config_review`, version lifecycle and relay block.
+- `tests/test_fix_hints_flavors.py`: `health_check` and `config_review` run over fake MySQL 5.7,
+  8.0, 8.4 and MariaDB 10.6, 11.8 (plus variants with bad settings so many rules fire); no finding
+  or SQL may use syntax the flavor lacks (`SET PERSIST`, `INVISIBLE`, `performance_schema.error_log`,
+  `CHANGE REPLICATION SOURCE`, `SHOW REPLICA STATUS`, ...). The forbidden table follows `compat`.
+- `tests/test_param_validation.py`: every tool from `list_tools()` is called with hostile
+  `limit`, `schema`, `table`, `target`, `digest` and `pid` values; each call must return a result
+  or a structured tool error, and hostile text must never appear as raw SQL.
+
+### Fixed
+
+- `processlist` and `error_log` accepted a `target` argument but never forwarded it, so they
+  always queried the default server. Both now pass it on; a test checks that every tool with a
+  `target` parameter uses it.
+- `memory_usage` raised `IndexError` when the global memory total query returned no rows.
+- `replica_not_read_only` recommended `SET PERSIST` on MySQL 5.7 and MariaDB, which lack it; the
+  `config_drift_*` hint names `SET PERSIST` only for MySQL 8.0+.
+- `mypy src` is clean (five Optional/Any narrowing errors in `collectors/_common.py`,
+  `rules/schema.py` and `rules/config.py`); no behavior change.
+
+### Verified
+
+- `mypy src`: 0 errors. `ruff check .` clean.
+- Unit suite (`pytest -q --ignore=tests/integration`): 1268 passed.
+- `scripts/test-docker.sh` with `WITH_REPLICA=1`, whole suite including the round 18 and 19
+  integration tests and the relay block on the replica: mysql:8.4 1346 passed (no skips);
+  mariadb:11.8 1345 passed, 1 skipped. Both ran after the last source change. No integration
+  failure needed a source fix. The deliberately broken hint check for
+  `test_fix_hints_flavors.py` was run once locally (9 failures) and reverted.
+- Not run: MySQL 5.7, 8.0 and MariaDB 10.6 against a real server (fake sessions only).
+
 ## [0.5.0] - 2026-11-12
 
 ### Added
@@ -280,7 +324,8 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.2.0...v0.3.0

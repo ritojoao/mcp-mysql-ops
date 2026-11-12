@@ -16,7 +16,12 @@ PROMPTS = {
     "replication_lag": [{}, {"channel": "ch1"}],
     "lock_contention": [{}],
     "backup_and_capacity": [{}],
+    "security_audit": [{}],
+    "upgrade_readiness": [{}],
 }
+
+SECURITY_ORDER = ["access_check", "users", "config_review", "client_activity"]
+UPGRADE_ORDER = ["server_info", "upgrade_check", "config_review", "schema_review"]
 
 # Tools the backup_and_capacity prompt must call, in this order.
 BACKUP_ORDER = ["health_check", "backup_readiness", "table_sizes", "schema_review", "memory_usage"]
@@ -83,6 +88,12 @@ async def test_prompts_reference_existing_tools_only():
                     "binlog_format",
                     "min_severity",
                     "counts_by_severity",
+                    "require_secure_transport",
+                    "local_infile",
+                    "skip_name_resolve",
+                    "secure_file_priv",
+                    "sql_mode",
+                    "support_status",
                 }
                 assert called & tools, name
                 assert called <= tools, (name, called - tools)
@@ -147,10 +158,22 @@ async def test_backup_and_capacity_calls_tools_in_the_stated_order():
     assert positions == sorted(positions)
 
 
+@pytest.mark.parametrize(
+    ("name", "order"), [("security_audit", SECURITY_ORDER), ("upgrade_readiness", UPGRADE_ORDER)]
+)
+async def test_new_prompts_call_tools_in_the_stated_order(name, order):
+    async with Client(mcp) as c:
+        text = (await c.get_prompt(name, {})).messages[0].content.text
+    steps = [int(n) for n in re.findall(r"^(\d)\.", text, re.M)]
+    assert steps == sorted(steps) and len(steps) >= len(order)
+    positions = [text.index(f"Call {tool}") for tool in order]
+    assert positions == sorted(positions)
+
+
 def test_docs_list_every_registered_prompt():
     assert _readme_prompts() == set(PROMPTS)
     section = README.split("\n## Prompts", 1)[1].split("\n## ", 1)[0]
-    assert "Five MCP prompts" in section
+    assert "Seven MCP prompts" in section
 
 
 def test_version_matches_metadata():

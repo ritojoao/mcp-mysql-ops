@@ -71,7 +71,7 @@ async def test_disabled_tools_filter():
     assert "health_check" not in names and "server_info" in names
 
 
-async def test_prompts_list_has_the_five_prompts():
+async def test_prompts_list_has_the_seven_prompts():
     async def check(client, init):
         return {p.name for p in (await client.list_prompts()).prompts}
 
@@ -81,6 +81,8 @@ async def test_prompts_list_has_the_five_prompts():
         "replication_lag",
         "lock_contention",
         "backup_and_capacity",
+        "security_audit",
+        "upgrade_readiness",
     }
 
 

@@ -208,7 +208,7 @@ from .collectors.upgrade import (
     _upgrade_variables as _upgrade_variables,
     upgrade_check as upgrade_check,
 )
-from .compat import PLATFORM_VARIABLES, detect_platform
+from .compat import PLATFORM_VARIABLES, detect_platform, support_status
 from .db import Session
 
 # ---------------------------------------------------------------------------
@@ -262,6 +262,7 @@ def server_info(s: Session) -> dict[str, Any]:
         "flavor": s.info.flavor,
         "version": s.info.version_str,
         "version_raw": s.info.raw,
+        "support_status": support_status(s.info),
         "uptime_seconds": uptime,
         "uptime_human": _human_duration(uptime),
         "user_data": {
@@ -823,7 +824,9 @@ def memory_usage(s: Session, limit: int = 20) -> dict[str, Any]:
         lambda r: _bytes_row(r, "current_bytes"),
     )
     total: dict[str, Any] = (
-        {"available": True, **total_sec["rows"][0]} if total_sec.get("available") else total_sec
+        {"available": True, **total_sec["rows"][0]}
+        if total_sec.get("available") and total_sec.get("rows")
+        else total_sec
     )
     top_events = _memory_section(
         s,

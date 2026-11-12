@@ -74,6 +74,8 @@ MYSQL_HOST=127.0.0.1 MYSQL_USER=mcp_monitor MYSQL_PASSWORD_FILE=/run/secrets/mys
   uvx mcp-mysql-ops
 ```
 
+Cursor, Claude Desktop with several instances and Windows notes: [docs/clients.md](docs/clients.md).
+
 `MYSQL_TARGETS_FILE` is optional and adds named instances (every tool then takes a `target`).
 For HTTP: `claude mcp add --transport http mysql-ops http://127.0.0.1:8000/mcp`; a non-loopback bind needs
 `MCP_AUTH_TOKEN` (see [HTTP authentication](docs/configuration.md#http-authentication)).
@@ -108,7 +110,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `schema_diff` | Table, column and index differences between two named targets. |
 | `upgrade_check` | Read-only upgrade readiness for 5.7 to 8.0, 8.0 to 8.4 and 8.4 to 9.0. |
 | `config_review` | Rule-based review of global variables (durability, binlog, logging, security, memory). |
-| `server_info` | Version, flavor, uptime, role flags, data size, managed platform. |
+| `server_info` | Version, flavor, support status (LTS, innovation, EOL), uptime, role flags, data size, managed platform. |
 | `server_status` | Health summary from `SHOW GLOBAL STATUS`, optionally filtered by pattern. |
 | `processlist` | Current sessions, longest running first, with filters. |
 | `connection_summary` | Session counts by user, host, db and command against `max_connections`. |
@@ -129,7 +131,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `explain_finding` | Explains one finding code: meaning, how to verify, text-only fix. Resource `mysqlops://findings` lists all. |
 | `access_check` | What the connected account can do, missing and excess privileges. |
 | `memory_usage` | Memory allocated now by `performance_schema` instrumentation. |
-| `replication_status` | Replica and source side: threads, lag, errors, GTID, semi-sync, appliers. |
+| `replication_status` | Replica and source side: threads, lag, errors, GTID, semi-sync, appliers, relay log space and purge risk. |
 | `innodb_status` | `SHOW ENGINE INNODB STATUS` split into sections. |
 | `deadlock_analysis` | Structured latest detected deadlock. |
 | `innodb_metrics` | Structured InnoDB metrics with findings. |
@@ -143,11 +145,12 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `variables` | Global variables, optionally filtered by pattern. |
 | `users` | Accounts with auth plugin, lock/expiry state and risk flags. |
 
-Long descriptions, safety notes, thresholds, managed-service behaviour and the five investigation prompts
+Long descriptions, safety notes, thresholds, managed-service behaviour and the seven investigation prompts
 are in [docs/tools.md](docs/tools.md).
 
 ## Documentation
 
+- [docs/clients.md](docs/clients.md): MCP client configuration snippets (Claude Desktop, Claude Code, Cursor).
 - [docs/tools.md](docs/tools.md): per-tool reference, safety notes, prompts.
 - [docs/configuration.md](docs/configuration.md): environment variables, multiple instances, retries,
   response budget, HTTP authentication, security model.

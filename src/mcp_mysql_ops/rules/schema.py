@@ -975,7 +975,7 @@ def diff_schema_snapshots(
                     "table": table,
                     "column": name,
                     "kind": "only_in_b" if left is None else "only_in_a",
-                    "type": (right or left)["type"],
+                    "type": (right or left or {})["type"],
                 }
             )
             continue
@@ -1003,7 +1003,7 @@ def diff_schema_snapshots(
         table, name = key
         left, right = ia.get(key), ib.get(key)
         if left is None or right is None:
-            only = right if left is None else left
+            only = (right if left is None else left) or {}
             indexes.append(
                 {
                     "table": table,

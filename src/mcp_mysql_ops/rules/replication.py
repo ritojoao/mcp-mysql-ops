@@ -84,7 +84,11 @@ def _replica_read_only(c: _Ctx) -> Any:
         detail,
         "Set read_only = ON"
         + ("" if mariadb else " and super_read_only = ON")
-        + " on replicas (SET PERSIST or the config file); promote by turning them OFF.",
+        + (
+            " on replicas (the config file"
+            + ("" if mariadb or not c.info.at_least(8, 0, 0) else " or SET PERSIST")
+            + "); promote by turning them OFF."
+        ),
     )
 
 
@@ -296,6 +300,7 @@ def _replication_findings(
     out += binlog_findings(rep, platform)
     out += heartbeat_findings(rep, heartbeat_warn)
     out += semi_sync_findings(rep.get("semi_sync"))
+    out += relay_findings(rep.get("relay"))
     replica = rep.get("replica")
     if not isinstance(replica, dict) or _unavailable_reason(replica):
         return out
@@ -356,6 +361,69 @@ def _replication_findings(
                 )
     out += _applier_findings(rep.get("appliers"))
     out += _errant_gtid_findings(rep.get("gtid"))
+    return out
+
+
+RELAY_SPACE_WARN_PCT = 80.0
+RELAY_SPACE_CRITICAL_PCT = 95.0
+RELAY_SPACE_UNLIMITED_WARN_BYTES = 10 * GIB  # no relay_log_space_limit: absolute size to flag
+
+
+def relay_findings(relay: Any) -> list[Finding]:
+    """Findings from the replication_status ``relay`` block. Pure; advice is text only."""
+    if not isinstance(relay, dict):
+        return []
+    out: list[Finding] = []
+    limit = relay.get("relay_log_space_limit")
+    for ch in relay.get("channels") or []:
+        space = ch.get("relay_log_space")
+        if space is None:
+            continue
+        name = ch.get("channel")
+        label = f"channel '{name}'" if name else "replica"
+        behind = ch.get("sql_behind")
+        tail = f" The SQL thread is {behind} behind the I/O thread." if behind else ""
+        pct = ch.get("relay_log_space_pct")
+        if limit and pct is not None and pct >= RELAY_SPACE_WARN_PCT:
+            out.append(
+                make_finding(
+                    "replica_relay_space_high",
+                    "critical" if pct >= RELAY_SPACE_CRITICAL_PCT else "warning",
+                    "replication",
+                    f"Relay log space near its limit on {label}",
+                    f"Relay_Log_Space is {_mib(space)}, {pct:.0f}% of relay_log_space_limit "
+                    f"({_mib(limit)}); the I/O thread stops reading when the limit is reached."
+                    + tail,
+                    "Find why the SQL thread is slow (replication_status appliers, long "
+                    "transactions on the replica) or raise relay_log_space_limit with the "
+                    "operator after checking disk space.",
+                )
+            )
+        elif not limit and space >= RELAY_SPACE_UNLIMITED_WARN_BYTES:
+            out.append(
+                make_finding(
+                    "replica_relay_space_high",
+                    "warning",
+                    "replication",
+                    f"Relay logs are large on {label}",
+                    f"Relay_Log_Space is {_mib(space)} and relay_log_space_limit is 0 "
+                    "(unlimited), so a stalled SQL thread can fill the disk." + tail,
+                    "Find why the SQL thread is behind, watch the disk, and consider setting "
+                    "relay_log_space_limit.",
+                )
+            )
+    if relay.get("relay_log_purge") is False and relay.get("channels"):
+        out.append(
+            make_finding(
+                "replica_relay_purge_off",
+                "warning",
+                "replication",
+                "relay_log_purge is OFF on a replica",
+                "Relay logs are not removed after the SQL thread has applied them, so they "
+                "accumulate until someone deletes them.",
+                "Set relay_log_purge to ON unless a tool such as MHA purges relay logs itself.",
+            )
+        )
     return out
 
 

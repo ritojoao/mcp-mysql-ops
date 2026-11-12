@@ -191,6 +191,7 @@ from .rules.replication import (
     binlog_findings,
     cluster_findings,
     heartbeat_findings,
+    relay_findings,
     role_from_replication,
     semi_sync_findings,
 )
@@ -468,6 +469,7 @@ __all__ = [
     "fragmentation_items",
     "grant_findings",
     "heartbeat_findings",
+    "relay_findings",
     "semi_sync_findings",
     "histogram_notes",
     "index_advice_for_plan",

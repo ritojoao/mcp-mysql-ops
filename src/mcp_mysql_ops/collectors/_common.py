@@ -271,7 +271,8 @@ def catalog_table_count(s: Session, schema: str | None = None) -> int | None:
     cache = getattr(s, "scan_cache", None)
     key = f"tables:{schema or '*'}"
     if cache is not None and key in cache:
-        return cache[key]
+        cached: int | None = cache[key]
+        return cached
     where = f"TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS})"
     args: list[Any] = list(SYSTEM_SCHEMAS)
     if schema:

@@ -293,6 +293,7 @@ def processlist(
         user=user,
         db=db,
         command=command,
+        target=target,
     )
 
 
@@ -419,6 +420,7 @@ def error_log(
         min_priority=min_priority,
         subsystem=subsystem,
         limit=limit,
+        target=target,
     )
 
 
@@ -772,6 +774,49 @@ def backup_and_capacity() -> str:
         "6. Report: can this server be restored to a point in time, how much headroom there is "
         "(disk, memory, key space), and the first three things the operator should do, with "
         "the evidence from each tool.\n"
+        f"{_note()}"
+    )
+
+
+@mcp.prompt
+def security_audit() -> str:
+    """Review accounts, privileges, TLS and plugins, then write a prioritised security report."""
+    return (
+        "Audit the security posture of this MySQL/MariaDB server, in this order.\n"
+        "1. Call access_check: what the monitoring account itself can do, missing grants, and "
+        "whether it has privileges beyond monitoring.\n"
+        "2. Call users: anonymous accounts, empty passwords, remote superusers, accounts without "
+        "TLS, native password hashes and passwords that never expire (roles are expanded on "
+        "MySQL 8.0+).\n"
+        "3. Call config_review and read the security findings: require_secure_transport, "
+        "local_infile, skip_name_resolve, secure_file_priv, plus the plugins inventory (audit "
+        "logging, password validation, deprecated or inactive plugins).\n"
+        "4. Call client_activity for connections by host and user, aborted connects and "
+        "dominant clients that may point at scanning or a leaked credential.\n"
+        "5. Report by severity: finding, the evidence from the tool output, the risk, and the "
+        "change for the human operator to make (REVOKE, password rotation, enabling TLS or "
+        "audit logging). Say which checks were skipped for lack of privilege.\n"
+        f"{_note()}"
+    )
+
+
+@mcp.prompt
+def upgrade_readiness() -> str:
+    """Check whether the server can move to the next MySQL series and write an upgrade plan."""
+    return (
+        "Assess upgrade readiness for this MySQL/MariaDB server, in this order.\n"
+        "1. Call server_info: flavor, version and support_status (lts, innovation, eol). Decide "
+        "the target series from it; MariaDB is not upgraded to a MySQL release.\n"
+        "2. Call upgrade_check (pass the target when the operator names one): removed and "
+        "deprecated variables, sql_mode, native password accounts, utf8mb3 objects, reserved "
+        "words and other blockers, per step of the path.\n"
+        "3. Call config_review: version lifecycle findings and settings that behave differently "
+        "on the target, and note anything a managed platform controls.\n"
+        "4. Call schema_review for tables and columns that the target treats differently: "
+        "missing primary keys, old column types and partitioning.\n"
+        "5. Write the plan: blockers first, then warnings, the order of steps, what to test on "
+        "a copy, how to roll back, and what could not be checked. The operator runs every "
+        "step; this server never changes anything.\n"
         f"{_note()}"
     )
 

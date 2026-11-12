@@ -413,8 +413,8 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "The code is config_drift_ followed by the variable name (binlog_format, gtid_mode, "
         "sync_binlog, sql_mode and others).",
         "Run config_drift for the targets and compare the value per target.",
-        "Align the variable across members through the configuration file and SET PERSIST (or a "
-        "restart), as the operator.",
+        "Align the variable across members through the configuration file (and SET PERSIST "
+        "on MySQL 8.0+, or a restart), as the operator.",
     ),
     "config_drift_max_allowed_packet_replica": (
         "warning",
@@ -1217,6 +1217,46 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "cracklib_password_check) is active, so password strength is not checked.",
         "SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.PLUGINS.",
         "Enable the validation component or plugin for your version following the manual.",
+    ),
+    "version_eol": (
+        "warning",
+        "configuration",
+        "Server series is end of life",
+        "The MySQL series (5.7, 8.0) or MariaDB series (10.5 and older, 10.7-10.10) no longer "
+        "receives security fixes.",
+        "server_info reports support_status; compare version with the vendor lifecycle page.",
+        "Upgrade to a supported LTS series (MySQL 8.4, MariaDB 10.6, 10.11, 11.4 or 11.8); "
+        "run upgrade_check first on MySQL.",
+    ),
+    "version_innovation": (
+        "info",
+        "configuration",
+        "Server runs an innovation or short-term series",
+        "MySQL 9.x innovation releases and MariaDB short-term 11.x series are supported only "
+        "until the next release.",
+        "server_info reports support_status = innovation.",
+        "Prefer the LTS series for long-lived production, or plan to upgrade with every release.",
+    ),
+    "replica_relay_space_high": (
+        "warning",
+        "replication",
+        "Relay log space is high",
+        "Relay_Log_Space is at least 80% of relay_log_space_limit (95% is critical), or above "
+        "10 GiB when the limit is 0. The I/O thread pauses at the limit and a stalled SQL "
+        "thread can fill the disk.",
+        "replication_status returns a relay block per channel: relay_log_space, "
+        "relay_log_space_pct and sql_behind_bytes (Read_Source_Log_Pos minus Exec_Source_Log_Pos "
+        "on the same file).",
+        "Find why the SQL thread is slow (applier errors, long transactions on the replica) "
+        "or raise relay_log_space_limit as the operator after checking disk space.",
+    ),
+    "replica_relay_purge_off": (
+        "warning",
+        "replication",
+        "relay_log_purge is OFF on a replica",
+        "Relay logs are kept after they are applied, so they grow until deleted by hand.",
+        "SHOW GLOBAL VARIABLES LIKE 'relay_log_purge'.",
+        "Set relay_log_purge to ON unless an external tool purges relay logs.",
     ),
     "plugin_deprecated": (
         "info",

@@ -6,7 +6,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-from ..compat import ServerInfo
+from ..compat import ServerInfo, support_status
 from ._core import _SKIP, GIB, Finding, Rule, _Ctx, _is_on, _mib, _to_float, make_finding
 from .replication import REPLICATION_RULES, managed_binlog_hint
 
@@ -99,6 +99,31 @@ def _flush_log(c: _Ctx) -> Any:
         "one second of committed transactions can be lost on a crash.",
         "Use 1 unless the data is rebuildable and the loss window is accepted.",
     )
+
+
+def _version_lifecycle(c: _Ctx) -> Any:
+    life = support_status(c.info)
+    where = f"{c.info.flavor} {life['series']}"
+    if life["status"] == "eol":
+        return make_finding(
+            "version_eol",
+            "warning",
+            "lifecycle",
+            f"{where} is end of life",
+            f"{c.info.raw} belongs to a series that no longer gets security fixes.",
+            "Plan an upgrade to a supported LTS series (run upgrade_check for MySQL).",
+        )
+    if life["status"] == "innovation":
+        return make_finding(
+            "version_innovation",
+            "info",
+            "lifecycle",
+            f"{where} is an innovation / short-term series",
+            f"{c.info.raw} has a short support window: each release is replaced by the next one.",
+            "Use the LTS series for long-lived production, or commit to upgrading with every "
+            "release.",
+        )
+    return None
 
 
 def _log_bin_off(c: _Ctx) -> Any:
@@ -816,6 +841,7 @@ OPTIMIZER_RULES: tuple[tuple[str, Rule], ...] = (
 
 
 CONFIG_RULES: tuple[tuple[str, Rule], ...] = (
+    ("version_lifecycle", _version_lifecycle),
     ("sync_binlog_not_durable", _sync_binlog),
     ("innodb_flush_log_not_durable", _flush_log),
     ("binlog_disabled", _log_bin_off),
@@ -859,7 +885,7 @@ def _have_any(names: set[str], wanted: tuple[str, ...]) -> bool:
 
 
 def _plugins_ready(c: _Ctx) -> bool:
-    return bool(c.plugins) and bool(c.plugins.get("available"))
+    return bool(c.plugins and c.plugins.get("available"))
 
 
 def _components_unreadable(c: _Ctx) -> bool:
@@ -1286,8 +1312,8 @@ def drift_findings(
                     f"{var} differs between targets",
                     f"{var}: {shown}.",
                     "This variable affects replication or durability; align it across the "
-                    "members through the configuration file and SET PERSIST (or a restart) "
-                    "after checking which value is intended.",
+                    "members through the configuration file (and SET PERSIST on MySQL 8.0+, "
+                    "or a restart) after checking which value is intended.",
                 )
             )
         elif var == DRIFT_PACKET_VARIABLE and _packet_drift(item, roles):
