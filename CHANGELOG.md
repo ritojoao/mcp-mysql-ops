@@ -6,6 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `failover_readiness` tool (read-only): ranks replicas as promotion candidates. On the source it
+  discovers replicas (`SHOW REPLICAS`, Binlog Dump threads) and matches them to the configured
+  targets; on a replica it assesses that server alone. Checks applier, receiver, lag and delay,
+  GTID gap and errant transactions against the source (MySQL GTID sets, MariaDB domains, binlog
+  position without GTIDs), relay log applied, `read_only`, `log_bin`, `log_replica_updates`,
+  `binlog_format`, GTID use, semi-sync and filters. Rule codes `failover_replica_*` and
+  `failover_no_eligible_candidate`.
+
+- MCP prompts `failover_readiness` and `maintenance_window`.
+
+### Changed
+
+- `tools.py` shrank from 1467 to about 600 lines: server info and status, accounts and access
+  check, and error log and memory usage moved to `collectors/server.py`, `accounts.py` and
+  `diagnostics.py`. Every name stays importable from `mcp_mysql_ops.tools`.
+
+### Verified
+
+- `test_round31_integration` (TLS inputs, session defaults, GTID table, clone blocks) passed on
+  `mysql:8.4` and `mariadb:11.8` (3 tests each, 2026-11-12); no source change was needed.
+
 ## [0.13.0] - 2026-11-12
 
 ### Added

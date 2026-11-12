@@ -104,6 +104,13 @@
     ],
     "date": "2026-11-12"
   },
+  "test_round31_integration": {
+    "flavors": [
+      "mysql:8.4",
+      "mariadb:11.8"
+    ],
+    "date": "2026-11-12"
+  },
   "test_round5_integration": {
     "flavors": [
       "mysql:8.4",

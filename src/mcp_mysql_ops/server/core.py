@@ -152,7 +152,10 @@ def _tool(fn: Callable[..., Any]) -> Any:
     for component in mcp.local_provider._components.values():
         if getattr(component, "name", None) != fn.__name__:
             continue
-        props = component.parameters.get("properties", {})  # type: ignore[attr-defined]
+        parameters = getattr(component, "parameters", None)
+        if parameters is None:  # a prompt that shares the tool's name
+            continue
+        props = parameters.get("properties", {})
         for name, doc in PARAM_DOCS.items():
             if name in props and "description" not in props[name]:
                 props[name]["description"] = doc

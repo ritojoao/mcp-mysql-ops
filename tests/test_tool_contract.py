@@ -32,6 +32,7 @@ UNBOUNDED_OK = {
     "ddl_advice": "one table, fixed advice fields",
     "cluster_status": "one row per cluster member",
     "backup_readiness": "fixed checks",
+    "failover_readiness": "at most 10 replicas (MAX_REPLICAS) with 11 fixed checks each",
     "access_check": "one row per configured target",
     "explain_finding": "one catalog entry",
     "replication_status": "one row per channel or replica",

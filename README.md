@@ -135,6 +135,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `ddl_progress` | Running ALTER TABLE / CREATE INDEX / OPTIMIZE with stage progress and blockers. |
 | `cluster_status` | Group Replication / InnoDB Cluster or Galera state. |
 | `binlog_events` | Bounded `SHOW BINLOG EVENTS` for one validated binary log file: type, position, server_id, end_log_pos, redacted Query text, counts by type and large-transaction flags (MySQL and MariaDB). |
+| `failover_readiness` | Promotion checklist, read-only. On the source it finds the replicas (`SHOW REPLICAS`, Binlog Dump threads), matches them to configured targets and ranks them; on a replica it assesses that server alone. Per candidate: applier and receiver threads, lag and `SQL_Delay`, GTID gap against the source and errant transactions, relay log drained, `read_only`, `log_bin` / `log_replica_updates` / `binlog_format`, GTID use, semi-sync and filters. Returns ranked candidates with blockers, warnings and findings `failover_replica_*`. |
 | `backup_readiness` | Read-only recoverability signals: binary log (point-in-time recovery), retention, durability, GTID, backup source and backup lock. |
 | `explain_finding` | Explains one finding code: meaning, how to verify, text-only fix. Resource `mysqlops://findings` lists all; the template `mysqlops://finding/{code}` returns one entry and `mysqlops://tools` lists the enabled tools. |
 | `access_check` | What the connected account can do, missing and excess privileges. |
@@ -155,7 +156,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `variables` | Global variables, optionally filtered by pattern. |
 | `users` | Accounts with auth plugin, lock/expiry state and risk flags. |
 
-Long descriptions, safety notes, thresholds, managed-service behaviour and the seven investigation prompts
+Long descriptions, safety notes, thresholds, managed-service behaviour and the nine investigation prompts
 are in [docs/tools.md](docs/tools.md).
 
 ## Documentation

@@ -103,6 +103,7 @@ TOOL_BLURBS: dict[str, str] = {
     "ddl_advice": "best ALGORITHM and LOCK for an ALTER, with rebuild, lag and lock risks",
     "innodb_status": "InnoDB engine status sections",
     "replication_status": "lag, GTIDs, errant transactions, binary log use",
+    "failover_readiness": "promotion checklist: ranked replicas, blockers, GTID gap",
     "backup_readiness": "point-in-time recovery, binlog retention, durability, backup source",
     "binlog_events": "bounded SHOW BINLOG EVENTS window, large transactions",
     "cluster_status": "Group Replication and Galera",
@@ -174,7 +175,13 @@ INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
     (
         "Replication/HA",
-        ("replication_status", "backup_readiness", "binlog_events", "cluster_status"),
+        (
+            "replication_status",
+            "failover_readiness",
+            "backup_readiness",
+            "binlog_events",
+            "cluster_status",
+        ),
     ),
     ("Security", ("users", "access_check")),
     ("Reference", ("explain_finding",)),

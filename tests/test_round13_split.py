@@ -259,3 +259,44 @@ def test_rules_subpackage_modules() -> None:
         "upgrade",
     ):
         importlib.import_module(f"mcp_mysql_ops.rules.{mod}")
+
+
+# Round 32: the first tools.py cut moved cohesive groups into collectors/*.py; the old names
+# stay importable (and patchable) on mcp_mysql_ops.tools and resolve to the same objects.
+MOVED = {
+    "server": (
+        "SERVER_INFO_VARS",
+        "KEY_VARIABLES",
+        "server_info",
+        "server_status",
+        "status_sample",
+        "summarize_status",
+        "compute_status_rates",
+        "variables",
+    ),
+    "accounts": (
+        "users",
+        "access_check",
+        "LOCAL_HOSTS",
+        "_priv_state",
+        "_role_expansion",
+        "_secure_transport",
+        "_default_password_lifetime",
+        "_instrumentation_state",
+    ),
+    "diagnostics": ("error_log", "memory_usage", "_user_data_bytes", "ERROR_LOG_PRIORITIES"),
+}
+
+
+def test_tools_reexports_moved_names() -> None:
+    tools = importlib.import_module("mcp_mysql_ops.tools")
+    for mod, names in MOVED.items():
+        module = importlib.import_module(f"mcp_mysql_ops.collectors.{mod}")
+        for name in names:
+            assert getattr(tools, name) is getattr(module, name), f"{mod}.{name}"
+
+
+def test_tools_module_stays_small() -> None:
+    tools = importlib.import_module("mcp_mysql_ops.tools")
+    with open(tools.__file__, encoding="utf-8") as f:
+        assert sum(1 for _ in f) < 650

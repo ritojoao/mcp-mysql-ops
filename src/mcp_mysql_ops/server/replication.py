@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .. import tools
+from . import core
 from .core import (
     _tool,
     run,
@@ -64,3 +65,24 @@ def replication_status(include_raw: bool = False, target: str | None = None) -> 
     """Replica side (IO/SQL threads, lag, errors, GTID) and source side (binlog position,
     connected replicas). Column names normalized to Source/Replica on every version."""
     return run(tools.replication_status, target=target, include_raw=include_raw)
+
+
+@_tool
+def failover_readiness(target: str | None = None) -> dict[str, Any]:
+    """Promotion checklist: rank replicas as failover candidates. Run it on the source (the
+    replicas come from SHOW REPLICAS and the Binlog Dump threads, matched to the configured
+    targets by server_id or host and port) or on one replica (assessed alone). Per candidate:
+    replication threads and applier errors, lag and SQL_Delay, the GTID gap against the source
+    (GTID_SUBTRACT of the executed sets; binlog bytes without GTIDs; MariaDB domains) and errant
+    transactions, relay log fully applied, read_only, log_bin, log_replica_updates and
+    binlog_format, GTID use, semi-sync and replication or binlog filters. Returns candidates
+    ranked best first (blockers last) with blockers, warnings and the full check list, the
+    recommended name, replicas that match no target (not_inspected) and findings (rule codes
+    failover_replica_*). At most 10 replicas are assessed. Nothing is changed or promoted."""
+    return run(
+        tools.failover_readiness,
+        target=target,
+        settings=core.get_settings(),
+        source_name=target,
+        opener=lambda st: core.open_session(st),
+    )

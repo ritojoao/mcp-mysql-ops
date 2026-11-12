@@ -18,9 +18,13 @@ PROMPTS = {
     "backup_and_capacity": [{}],
     "security_audit": [{}],
     "upgrade_readiness": [{}],
+    "failover_readiness": [{}],
+    "maintenance_window": [{}],
 }
 
 SECURITY_ORDER = ["access_check", "users", "config_review", "client_activity"]
+FAILOVER_ORDER = ["replication_status", "failover_readiness", "config_drift", "lock_waits"]
+MAINTENANCE_ORDER = ["ddl_advice", "ddl_progress", "backup_readiness", "lock_waits"]
 UPGRADE_ORDER = ["server_info", "upgrade_check", "config_review", "schema_review"]
 
 # Tools the backup_and_capacity prompt must call, in this order.
@@ -159,7 +163,13 @@ async def test_backup_and_capacity_calls_tools_in_the_stated_order():
 
 
 @pytest.mark.parametrize(
-    ("name", "order"), [("security_audit", SECURITY_ORDER), ("upgrade_readiness", UPGRADE_ORDER)]
+    ("name", "order"),
+    [
+        ("security_audit", SECURITY_ORDER),
+        ("upgrade_readiness", UPGRADE_ORDER),
+        ("failover_readiness", FAILOVER_ORDER),
+        ("maintenance_window", MAINTENANCE_ORDER),
+    ],
 )
 async def test_new_prompts_call_tools_in_the_stated_order(name, order):
     async with Client(mcp) as c:
@@ -173,7 +183,7 @@ async def test_new_prompts_call_tools_in_the_stated_order(name, order):
 def test_docs_list_every_registered_prompt():
     assert _readme_prompts() == set(PROMPTS)
     section = README.split("\n## Prompts", 1)[1].split("\n## ", 1)[0]
-    assert "Seven MCP prompts" in section
+    assert "Nine MCP prompts" in section
 
 
 def test_version_matches_metadata():

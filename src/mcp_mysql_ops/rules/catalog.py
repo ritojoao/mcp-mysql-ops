@@ -1725,6 +1725,134 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "Move tables that take writes to InnoDB; keep MEMORY tables only for data that may be "
         "lost.",
     ),
+    # failover_readiness
+    "failover_replica_sql_error": (
+        "critical",
+        "replication",
+        "Replica cannot apply changes",
+        "The replica's SQL (applier) thread is stopped, in error, or the server is not a replica; "
+        "it cannot catch up before promotion.",
+        "Run failover_readiness and replication_status; read Last_SQL_Error.",
+        "Fix or deliberately skip the failing transaction (after checking drift) and let the "
+        "applier drain before choosing this candidate.",
+    ),
+    "failover_replica_io_stopped": (
+        "warning",
+        "replication",
+        "Replica IO thread is not running",
+        "The receiver is stopped or reconnecting. Expected when the source is down, but the relay "
+        "log must be fully applied before promotion.",
+        "Run failover_readiness and replication_status; read Last_IO_Error.",
+        "Confirm the relay log is drained (relay_log check) and that no newer events exist on "
+        "another replica.",
+    ),
+    "failover_replica_lagging": (
+        "warning",
+        "replication",
+        "Candidate is lagging or delayed",
+        "Seconds_Behind_Source is 30 or more, or SQL_Delay makes the replica deliberately late.",
+        "Run failover_readiness and replication_status.",
+        "Let it catch up, or prefer a candidate without lag; a delayed replica is a recovery tool, "
+        "not a promotion target.",
+    ),
+    "failover_replica_gtid_gap": (
+        "warning",
+        "replication",
+        "Candidate is missing source transactions",
+        "The source has committed transactions (GTID_SUBTRACT of the executed sets, or binlog "
+        "bytes without GTIDs) that this replica has not executed.",
+        "Run failover_readiness on the source; compare gtid_executed on both servers.",
+        "Wait for the replica to apply them, or accept the loss; with the source down, pick the "
+        "candidate with the smallest gap.",
+    ),
+    "failover_replica_errant_gtid": (
+        "critical",
+        "replication",
+        "Candidate has errant transactions",
+        "The replica executed transactions that the source does not have. Promoting it would "
+        "replicate them to every other server.",
+        "Run failover_readiness on the source; compare gtid_executed on both servers with "
+        "GTID_SUBTRACT.",
+        "Do not promote it as is. Inspect the transactions with binlog_events and resolve them "
+        "(for example with empty transactions on the others) as the operator.",
+    ),
+    "failover_replica_relay_incomplete": (
+        "warning",
+        "replication",
+        "Candidate has an unapplied relay log",
+        "The SQL thread is behind the IO thread: received events are not applied yet.",
+        "Run failover_readiness and replication_status (relay section).",
+        "Let the applier drain the relay log before promoting; otherwise those transactions are "
+        "lost.",
+    ),
+    "failover_replica_not_read_only": (
+        "warning",
+        "replication",
+        "Candidate is not read-only",
+        "read_only is OFF on a replica; any write there becomes an errant transaction.",
+        "SELECT @@read_only, @@super_read_only; failover_readiness.",
+        "Set read_only and super_read_only on replicas as the operator, and find the writer.",
+    ),
+    "failover_replica_no_binlog": (
+        "critical",
+        "replication",
+        "Candidate has the binary log off",
+        "Without log_bin the server cannot act as a source for the other replicas.",
+        "SELECT @@log_bin; failover_readiness.",
+        "Pick another candidate, or enable the binary log (a restart) before a planned switchover.",
+    ),
+    "failover_replica_no_log_replica_updates": (
+        "warning",
+        "replication",
+        "Candidate does not log replicated changes",
+        "log_replica_updates (log_slave_updates) is OFF, so transactions it received are missing "
+        "from its own binary log and replicas repointed to it cannot catch up.",
+        "SELECT @@log_replica_updates; failover_readiness.",
+        "Enable log_replica_updates on the candidate before a planned switchover.",
+    ),
+    "failover_replica_binlog_format": (
+        "warning",
+        "replication",
+        "Candidate does not use ROW binlog format",
+        "As the new source it would write STATEMENT or MIXED events.",
+        "SELECT @@binlog_format; failover_readiness.",
+        "Use binlog_format = ROW on sources.",
+    ),
+    "failover_replica_not_gtid": (
+        "warning",
+        "replication",
+        "Candidate does not use GTIDs",
+        "Without GTIDs the other replicas must be repointed by binary log file and position.",
+        "SELECT @@gtid_mode (MySQL); SHOW REPLICA STATUS Using_Gtid (MariaDB).",
+        "Record the exact position on the candidate before repointing, or enable GTIDs in advance.",
+    ),
+    "failover_replica_semi_sync": (
+        "warning",
+        "replication",
+        "Candidate does not acknowledge semi-sync",
+        "The source uses semi-sync but this replica is not a semi-sync replica, so a commit "
+        "acknowledged to clients may be missing here.",
+        "failover_readiness; replication_status (semi_sync section).",
+        "Prefer a semi-sync replica as candidate, or enable the replica plugin on this one.",
+    ),
+    "failover_replica_filters": (
+        "warning",
+        "replication",
+        "Candidate has replication or binlog filters",
+        "Replicate or binlog filters mean this server does not hold, or will not log, every "
+        "change.",
+        "failover_readiness; replication_status (filters section).",
+        "Do not promote a filtered replica unless the filters are intended on the new source.",
+    ),
+    "failover_no_eligible_candidate": (
+        "critical",
+        "replication",
+        "No replica is free of blockers",
+        "Every inspected replica has a blocker (applier error, errant transactions or no binary "
+        "log).",
+        "failover_readiness.",
+        "Fix the blockers per candidate before any promotion.",
+    ),
 }
 
 CATALOG: dict[str, dict[str, str]] = {}

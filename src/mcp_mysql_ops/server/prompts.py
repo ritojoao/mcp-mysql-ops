@@ -177,3 +177,47 @@ def upgrade_readiness() -> str:
         "step; this server never changes anything.\n"
         f"{_note()}"
     )
+
+
+@mcp.prompt
+def failover_readiness() -> str:
+    """Judge which replica is the safest promotion candidate and what blocks a failover."""
+    return (
+        "Prepare a failover decision for this MySQL/MariaDB topology, in this order.\n"
+        "1. Call replication_status on the source (or the replica under review): threads, lag, "
+        "errors, GTID state and the replicas the source reports.\n"
+        "2. Call failover_readiness on the source: the ranked candidates, each with blockers "
+        "(applier error, errant transactions, binary log off) and warnings (lag, GTID gap, "
+        "unapplied relay log, read-only off, replicated-update logging, binlog format, semi-sync, "
+        "filters). Replicas the tool lists as not inspected or unreachable were not "
+        "assessed; say so.\n"
+        "3. Call config_drift across the candidates: variables that differ and would change "
+        "behaviour once one of them becomes the source.\n"
+        "4. Call lock_waits (and ddl_progress if a schema change is running) on the source: "
+        "long transactions and DDL that a switchover would interrupt or lose.\n"
+        "5. Report: the recommended candidate and why, the blockers to clear first, the "
+        "transactions at risk of loss (the GTID gap) and the steps for the human operator, "
+        "including repointing the other replicas. Never promote or run STOP/CHANGE yourself.\n"
+        f"{_note()}"
+    )
+
+
+@mcp.prompt
+def maintenance_window() -> str:
+    """Check that a planned schema change or restart window is safe, then write the runbook."""
+    return (
+        "Plan a maintenance window for this MySQL/MariaDB server, in this order.\n"
+        "1. Call ddl_advice for the change the operator describes: the algorithm and lock the "
+        "server will use, whether it copies the table, and the replica lag it will cause.\n"
+        "2. Call ddl_progress: any online schema change or index build already running, its "
+        "ETA, and the "
+        "sessions queued behind it.\n"
+        "3. Call backup_readiness: binary log and retention, so the change can be undone or "
+        "restored to a point in time, and whether a replica could serve as the backup source.\n"
+        "4. Call lock_waits: blocking transactions and idle-in-transaction sessions that would "
+        "stall the metadata lock the change needs.\n"
+        "5. Write the runbook: go or no-go, the best time, what to check right before, what to "
+        "watch during, the rollback, and what could not be verified. The operator runs every "
+        "step; this server never changes anything.\n"
+        f"{_note()}"
+    )
