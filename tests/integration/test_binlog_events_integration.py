@@ -43,6 +43,8 @@ def test_binlog_events_window_redaction_and_hostile_file(root, root_settings, mo
             assert bad_pos["events"] == [] or bad_pos["events"][0]["position"] >= 5
         else:
             assert "not the start of an event" in bad_pos["note"]
+    with root.cursor() as c:
+        c.execute(f"DROP TABLE IF EXISTS opsdb.{TABLE}")
     with open_session(monitor_settings) as s:
         res = tools.binlog_events(s, limit=5)
         # monitor holds REPLICATION CLIENT only: events may be refused, never an exception

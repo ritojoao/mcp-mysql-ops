@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `health_check(since_last=true)`: a `changes` block (`new`, `resolved`, `worsened`,
+  `previous_run_at`) against the previous run of the same target, from an in-memory store of
+  finding sets (code plus subject, at most 8 targets, nothing on disk, no SQL). A first run
+  returns the block empty with a `note`.
+- `binlog_events` tool: bounded `SHOW BINLOG EVENTS` (file checked against `SHOW BINARY LOGS`,
+  position, limit capped at 200), counts by event type, redacted `Query` text, large-transaction
+  flags and the info finding `binlog_large_transaction`. Degrades to a structured note without
+  `REPLICATION SLAVE` or with `log_bin` off. MariaDB event names handled.
+- `query_review`: per-digest finding `query_full_joins` from `SUM_SELECT_FULL_JOIN`, the sort
+  merge finding now points at `sort_buffer_size` in `config_review`, and a `workload_mix`
+  (executions, share and latency by statement type, read/write ratio), repeated in
+  `health_check`.
+- Integration tests for round 22 (doctor, capacity, range partitions) and `binlog_events`.
+
 ## [0.7.0] - 2026-11-12
 
 ### Added
@@ -31,6 +47,18 @@ All notable changes to this project are documented here. The format follows
 
 - Unit suite (`pytest -q`): 1327 passed, 82 skipped (integration tests need Docker).
 - Integration matrix (mysql 5.7/8.0/8.4, mariadb 10.6/11.4) runs in CI on push.
+
+### Verified
+
+- `mypy src`: 0 errors. `ruff check` clean.
+- Unit suite (`pytest -q`): 1329 passed, 82 skipped (final, includes the items above that the
+  0.7.0 section does not cover).
+- Round 22 integration (`scripts/test-docker.sh`, `WITH_REPLICA=0`, `-k integration`):
+  mysql:8.4 75 passed, 6 skipped, 1 failed (the round 22 test left `r22_ranged` behind and
+  `test_schema_review_storage_sections` saw it; the tests now drop their tables).
+  mariadb:11.8 and the final mysql:8.4 re-run were not run: free space on C: measured
+  2.76 GB, below the preflight limit of 3 GB, and `docker image prune -f` plus the builder
+  prune reclaimed 0 B.
 
 ## [0.6.0] - 2026-11-12
 

@@ -19,6 +19,15 @@ CAP_TABLE = "r22_capacity"
 PART_TABLE = "r22_ranged"
 
 
+@pytest.fixture(autouse=True)
+def _drop_tables_after(root):
+    """Leave no table behind: other integration tests assert schema-wide review sections."""
+    yield
+    with root.cursor() as c:
+        for t in (CAP_TABLE, PART_TABLE):
+            c.execute(f"DROP TABLE IF EXISTS opsdb.{t}")
+
+
 def _doctor(password: str) -> subprocess.CompletedProcess[str]:
     env = {
         k: v
