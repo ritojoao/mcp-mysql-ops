@@ -32,12 +32,27 @@ class ServerInfo:
     # --- replication -----------------------------------------------------
 
     def replica_status_sql(self) -> list[str]:
-        """Statements to try, newest syntax first."""
+        """Statements to try, newest syntax first.
+
+        MariaDB: plain SHOW REPLICA STATUS only returns the default connection, so the
+        ``SHOW ALL ... STATUS`` form (one row per named multi-source connection) goes first.
+        """
         if self.is_mariadb:
-            new = self.at_least(10, 5, 1)
-        else:
-            new = self.at_least(8, 0, 22)
+            if self.at_least(10, 5, 1):
+                return [
+                    "SHOW ALL REPLICAS STATUS",
+                    "SHOW ALL SLAVES STATUS",
+                    "SHOW REPLICA STATUS",
+                    "SHOW SLAVE STATUS",
+                ]
+            return ["SHOW ALL SLAVES STATUS", "SHOW SLAVE STATUS"]
+        new = self.at_least(8, 0, 22)
         return ["SHOW REPLICA STATUS", "SHOW SLAVE STATUS"] if new else ["SHOW SLAVE STATUS"]
+
+    @property
+    def has_applier_tables(self) -> bool:
+        """MySQL 8.0+ exposes per-worker applier state in performance_schema."""
+        return not self.is_mariadb and self.at_least(8, 0, 1)
 
     def replica_hosts_sql(self) -> list[str]:
         if self.is_mariadb:
@@ -46,7 +61,11 @@ class ServerInfo:
                 if self.at_least(10, 5, 1)
                 else ["SHOW SLAVE HOSTS"]
             )
-        return ["SHOW REPLICAS", "SHOW SLAVE HOSTS"] if self.at_least(8, 0, 22) else ["SHOW SLAVE HOSTS"]
+        return (
+            ["SHOW REPLICAS", "SHOW SLAVE HOSTS"]
+            if self.at_least(8, 0, 22)
+            else ["SHOW SLAVE HOSTS"]
+        )
 
     def binlog_status_sql(self) -> list[str]:
         if self.is_mariadb:

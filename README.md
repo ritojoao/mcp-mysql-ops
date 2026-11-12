@@ -11,7 +11,7 @@ Supported servers: MySQL 5.7, 8.0, 8.4 and MariaDB 10.6+ (tested in CI against
 
 | Tool | What it returns |
 | --- | --- |
-| `health_check` | **Start here.** One ranked report (`overall` ok/warning/critical): status counters, configuration, replication health, long transactions and history list length, row and metadata lock waits, risky accounts. Checks the account cannot run are listed in `skipped_checks` instead of failing the report |
+| `health_check` | **Start here.** One ranked report (`overall` ok/warning/critical): status counters, configuration, replication health, long transactions and history list length, row and metadata lock waits, risky accounts, InnoDB checkpoint age and dirty pages. Checks the account cannot run are listed in `skipped_checks` instead of failing the report |
 | `config_review` | Rule-based findings over global variables (durability, binlog retention, slow log, `performance_schema`, TLS, `sql_mode`, buffer pool and redo size...), aware of MySQL vs MariaDB and the version. Returns `findings`, `counts_by_severity`, `checked_rules` |
 | `server_info` | Flavor, version, uptime, data size, feature detection |
 | `server_status` | Key counters with derived ratios (buffer pool hit rate, connection usage) and findings; optional `pattern` filter |
@@ -20,8 +20,10 @@ Supported servers: MySQL 5.7, 8.0, 8.4 and MariaDB 10.6+ (tested in CI against
 | `long_transactions` | Open InnoDB transactions older than `min_seconds` |
 | `lock_waits` | Row lock waits (blocking / waiting pid and query) and metadata lock waits |
 | `top_queries` | Statement digests from `performance_schema`, ordered by total/avg latency, exec count, rows examined... |
-| `replication_status` | Replica channels (`SHOW REPLICA STATUS`, falls back to `SHOW SLAVE STATUS`), binlog position, connected replicas |
+| `replication_status` | Replica channels (`SHOW REPLICA STATUS`, falls back to `SHOW SLAVE STATUS`; MariaDB uses `SHOW ALL REPLICAS STATUS` so every multi-source `Connection_name` channel is listed), binlog position, connected replicas. On MySQL 8.0+ an `appliers` block adds per-channel coordinator and per-worker state, errors, lag and queue from `performance_schema`. The advisor raises a critical finding for a worker error and a lag warning per channel |
 | `innodb_status` | `SHOW ENGINE INNODB STATUS` split into sections, history list length, deadlock section |
+| `innodb_metrics` | Buffer pool hit ratio and dirty pages, redo log capacity and checkpoint age (parsed from `SHOW ENGINE INNODB STATUS`), purge and history list length, row lock counters, pending I/O, and the enabled `INNODB_METRICS` counters. Without `PROCESS` the redo section is `_unavailable` and `health_check` lists it in `skipped_checks` |
+| `io_hotspots` | `performance_schema` I/O: table I/O by schema/table, file I/O by event and by file, top non-idle waits. Latencies in ms; optional `schema`, `limit` (1-200). Returns `_unavailable` when `performance_schema` is OFF |
 | `table_sizes` | Largest tables (data, index, free bytes, rows); optional `fresh_stats` |
 | `index_sizes` | Index sizes from `mysql.innodb_index_stats` |
 | `unused_indexes` | Non-unique indexes never read since server start (`performance_schema` index I/O); UNIQUE indexes are never listed |
@@ -75,8 +77,20 @@ MYSQL_HOST=127.0.0.1 MYSQL_USER=mcp_monitor MYSQL_PASSWORD=... uv run mcp-mysql-
 MYSQL_HOST=127.0.0.1 MYSQL_USER=mcp_monitor MYSQL_PASSWORD=... uv run mcp-mysql-ops --transport http --port 8000
 ```
 
-The HTTP endpoint is `http://127.0.0.1:8000/mcp`. **It has no authentication.** Keep it on localhost or put it
-behind something that authenticates; binding to another address logs a warning.
+The HTTP endpoint is `http://127.0.0.1:8000/mcp`.
+
+#### HTTP authentication
+
+Set `MCP_AUTH_TOKEN` (environment variable only, never a CLI argument) to require
+`Authorization: Bearer <token>` on every request; missing or wrong tokens get `401`. The token is never logged.
+
+```bash
+MCP_AUTH_TOKEN=... MYSQL_USER=mcp_monitor uv run mcp-mysql-ops --transport http --host 0.0.0.0
+```
+
+Binding HTTP to a non-loopback host without a token exits with an error. To serve it unauthenticated anyway
+(for example behind a proxy that authenticates), pass `--allow-unauthenticated`; a warning is logged.
+Loopback hosts (`127.0.0.1`, `localhost`, `::1`) do not require a token. stdio is unaffected.
 
 ### Environment
 
@@ -93,6 +107,7 @@ behind something that authenticates; binding to another address logs a warning.
 | `MYSQL_QUERY_TIMEOUT` | `30` | Per-statement limit in seconds |
 | `MCP_TRANSPORT` | `stdio` | `stdio` or `http` |
 | `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8000` | HTTP bind address |
+| `MCP_AUTH_TOKEN` | none | Bearer token for the HTTP transport |
 | `MCP_LOG_LEVEL` | `WARNING` | Python log level |
 
 ### Client configuration
@@ -126,6 +141,7 @@ claude mcp add --transport http mysql-ops http://127.0.0.1:8000/mcp
 ```bash
 uv sync
 uv run pytest                                  # unit tests; integration tests skip without a server
+uv run ruff check . && uv run ruff format --check . && uv run mypy src
 DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh
 DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh
 ```

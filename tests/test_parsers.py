@@ -2,6 +2,7 @@ from mcp_mysql_ops.db import Settings, to_jsonable
 from mcp_mysql_ops.tools import (
     fmt_bytes,
     normalize_replica_row,
+    parse_innodb_log_section,
     parse_innodb_status,
     summarize_status,
 )
@@ -136,3 +137,96 @@ def test_to_jsonable():
 def test_settings_from_env():
     s = Settings.from_env({"MYSQL_HOST": "db", "MYSQL_PORT": "3307", "MYSQL_USER": "mon"})
     assert (s.host, s.port, s.user, s.password, s.database) == ("db", 3307, "mon", "", None)
+
+
+LOG_57 = """
+---
+LOG
+---
+Log sequence number 2637322
+Log flushed up to   2637300
+Pages flushed up to 2637200
+Last checkpoint at  2637100
+0 pending log flushes, 0 pending chkp writes
+10 log i/o's done, 0.00 log i/o's/second
+----------------------
+BUFFER POOL AND MEMORY
+----------------------
+Total large memory allocated 137363456
+"""
+
+LOG_84 = """
+=====================================
+2026-11-12 10:00:00 0x7f INNODB MONITOR OUTPUT
+=====================================
+-----------
+LOG
+---
+Log sequence number          19538937
+Log buffer assigned up to    19538937
+Log buffer completed up to   19538937
+Log written up to            19538937
+Log flushed up to            19538937
+Added dirty pages up to      19538937
+Pages flushed up to          19000000
+Last checkpoint at           18000000
+Log minimum file id is       9
+Log maximum file id is       9
+1532 log i/o's done, 0.00 log i/o's/second
+--------------
+ROW OPERATIONS
+--------------
+0 queries inside InnoDB, 0 queries in queue
+"""
+
+LOG_MARIADB11 = """
+---
+LOG
+---
+Log sequence number 57155
+Log flushed up to   57155
+Pages flushed up to 57155
+Last checkpoint at  57100
+0 pending log flushes, 0 pending chkp writes
+12 log i/o's done, 0.00 log i/o's/second
+----------------------
+BUFFER POOL AND MEMORY
+----------------------
+Total large memory allocated 167772160
+"""
+
+
+def test_parse_log_section_57():
+    out = parse_innodb_log_section(LOG_57)
+    assert out["lsn"] == 2637322
+    assert out["flushed_up_to"] == 2637300
+    assert out["pages_flushed_up_to"] == 2637200
+    assert out["last_checkpoint_lsn"] == 2637100
+    assert out["checkpoint_age_bytes"] == 222
+    assert out["pending_log_flushes"] == 0 and out["pending_checkpoint_writes"] == 0
+    assert "written_up_to" not in out
+
+
+def test_parse_log_section_84_from_full_output():
+    out = parse_innodb_log_section(LOG_84)
+    assert out["lsn"] == 19538937
+    assert out["written_up_to"] == 19538937
+    assert out["buffer_assigned_up_to"] == 19538937
+    assert out["added_dirty_pages_up_to"] == 19538937
+    assert out["last_checkpoint_lsn"] == 18000000
+    assert out["checkpoint_age_bytes"] == 1538937
+
+
+def test_parse_log_section_mariadb11():
+    out = parse_innodb_log_section(LOG_MARIADB11)
+    assert out["lsn"] == 57155 and out["last_checkpoint_lsn"] == 57100
+    assert out["checkpoint_age_bytes"] == 55
+
+
+def test_parse_log_section_missing_or_inconsistent():
+    assert parse_innodb_log_section("nothing here") == {}
+    assert parse_innodb_log_section("Log sequence number 10") == {
+        "lsn": 10
+    }  # no checkpoint, no age
+    behind = parse_innodb_log_section("Log sequence number 10\nLast checkpoint at  12")
+    assert behind["checkpoint_age_bytes"] == 0

@@ -86,14 +86,17 @@ def server_info(s: Session) -> dict[str, Any]:
     sys_schema = s.scalar(
         "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'sys'"
     )
-    sizes = s.one(
-        f"""SELECT COUNT(DISTINCT TABLE_SCHEMA) AS schema_count,
+    sizes = (
+        s.one(
+            f"""SELECT COUNT(DISTINCT TABLE_SCHEMA) AS schema_count,
                    COUNT(*) AS table_count,
                    COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0) AS total_bytes
             FROM information_schema.TABLES
             WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS})""",
-        SYSTEM_SCHEMAS,
-    ) or {}
+            SYSTEM_SCHEMAS,
+        )
+        or {}
+    )
     uptime = int(_num(status.get("Uptime")))
     return {
         "flavor": s.info.flavor,
@@ -132,7 +135,10 @@ def summarize_status(
     deadlocks: value for servers without the Innodb_deadlocks status counter (MySQL reads it
     from INNODB_METRICS); ignored when the counter is present.
     """
-    g = lambda k: _num(status.get(k))  # noqa: E731
+
+    def g(k: str) -> float:
+        return _num(status.get(k))
+
     uptime = max(g("Uptime"), 1.0)
     max_conn = _num(variables.get("max_connections"), 0)
     reads = g("Innodb_buffer_pool_reads")
@@ -143,9 +149,6 @@ def summarize_status(
     pages_total = g("Innodb_buffer_pool_pages_total")
     dirty_pct = g("Innodb_buffer_pool_pages_dirty") / pages_total * 100 if pages_total else 0.0
     conn_pct = g("Max_used_connections") / max_conn * 100 if max_conn else None
-    aborted_connects_pct = (
-        g("Aborted_connects") / g("Connections") * 100 if g("Connections") else 0.0
-    )
 
     summary = {
         "uptime_seconds": int(uptime),
@@ -175,9 +178,7 @@ def summarize_status(
             "buffer_pool_dirty_pct": round(dirty_pct, 2),
             "row_lock_waits": int(g("Innodb_row_lock_waits")),
             "row_lock_time_avg_ms": int(g("Innodb_row_lock_time_avg")),
-            "deadlocks": int(g("Innodb_deadlocks"))
-            if "Innodb_deadlocks" in status
-            else deadlocks,
+            "deadlocks": int(g("Innodb_deadlocks")) if "Innodb_deadlocks" in status else deadlocks,
         },
         "temp_and_sorts": {
             "created_tmp_tables": int(tmp_tables),
@@ -204,7 +205,9 @@ def _deadlock_count(s: Session, status: dict[str, Any]) -> int | None:
     if "Innodb_deadlocks" in status:
         return None
     try:
-        value = s.scalar("SELECT `COUNT` FROM information_schema.INNODB_METRICS WHERE NAME = 'lock_deadlocks'")
+        value = s.scalar(
+            "SELECT `COUNT` FROM information_schema.INNODB_METRICS WHERE NAME = 'lock_deadlocks'"
+        )
     except pymysql.err.MySQLError:
         return None
     return int(_num(value)) if value is not None else None
@@ -246,7 +249,7 @@ def processlist(
         f"""SELECT ID AS id, USER AS user, HOST AS host, DB AS db, COMMAND AS command,
                    TIME AS time_seconds, STATE AS state, LEFT(INFO, {QUERY_TEXT_MAX}) AS query
             FROM information_schema.PROCESSLIST
-            WHERE {' AND '.join(where)}
+            WHERE {" AND ".join(where)}
             ORDER BY TIME DESC
             LIMIT %s""",
         args,
@@ -433,7 +436,7 @@ def top_queries(
                    SUM_SORT_MERGE_PASSES AS sort_merge_passes, SUM_ERRORS AS errors,
                    FIRST_SEEN AS first_seen, LAST_SEEN AS last_seen
             FROM performance_schema.events_statements_summary_by_digest
-            WHERE {' AND '.join(where)}
+            WHERE {" AND ".join(where)}
             ORDER BY {TOP_QUERY_ORDER[order_by]} DESC
             LIMIT %s""",
         args,
@@ -486,6 +489,8 @@ def normalize_replica_row(row: dict[str, Any]) -> dict[str, Any]:
         health = "connecting"
     else:
         health = "broken"
+    # MySQL names it Channel_Name, MariaDB multi-source Connection_name ('' = default connection).
+    summary["channel"] = full.get("Channel_Name") or full.get("Connection_name") or ""
     summary["health"] = health
     summary["lag_seconds"] = int(lag) if lag not in (None, "") else None
     return {"summary": summary, "raw": full}
@@ -503,6 +508,73 @@ def _record(result: dict[str, Any], errors: dict[str, str], key: str, exc: Excep
         errors[key] = msg
 
 
+_APPLIER_CONNECTION = """
+    SELECT c.CHANNEL_NAME AS channel, c.SERVICE_STATE AS service_state,
+           c.LAST_ERROR_NUMBER AS last_error_number, c.LAST_ERROR_MESSAGE AS last_error_message,
+           c.LAST_ERROR_TIMESTAMP AS last_error_timestamp,
+           c.RECEIVED_TRANSACTION_SET AS received_gtid_set,
+           GTID_SUBTRACT(c.RECEIVED_TRANSACTION_SET, @@GLOBAL.gtid_executed) AS queued_gtid_set
+    FROM performance_schema.replication_connection_status c
+    ORDER BY c.CHANNEL_NAME"""
+
+_APPLIER_COORDINATOR = """
+    SELECT CHANNEL_NAME AS channel, SERVICE_STATE AS service_state,
+           LAST_ERROR_NUMBER AS last_error_number, LAST_ERROR_MESSAGE AS last_error_message,
+           LAST_ERROR_TIMESTAMP AS last_error_timestamp
+    FROM performance_schema.replication_applier_status_by_coordinator
+    ORDER BY CHANNEL_NAME"""
+
+_APPLIER_WORKERS = """
+    SELECT CHANNEL_NAME AS channel, WORKER_ID AS worker_id, SERVICE_STATE AS service_state,
+           LAST_ERROR_NUMBER AS last_error_number, LAST_ERROR_MESSAGE AS last_error_message,
+           LAST_ERROR_TIMESTAMP AS last_error_timestamp,
+           LAST_APPLIED_TRANSACTION AS last_applied_transaction,
+           APPLYING_TRANSACTION AS applying_transaction,
+           TIMESTAMPDIFF(MICROSECOND, LAST_APPLIED_TRANSACTION_ORIGINAL_COMMIT_TIMESTAMP,
+                         LAST_APPLIED_TRANSACTION_END_APPLY_TIMESTAMP) / 1000000 AS lag_seconds
+    FROM performance_schema.replication_applier_status_by_worker
+    ORDER BY CHANNEL_NAME, WORKER_ID"""
+
+
+def _worker_error(row: dict[str, Any]) -> bool:
+    return _num(row.get("last_error_number")) != 0 or bool(row.get("last_error_message"))
+
+
+def applier_status(s: Session) -> dict[str, Any]:
+    """Per-channel connection, coordinator and per-worker applier state (MySQL 8.0+)."""
+    by_channel: dict[str, dict[str, Any]] = {}
+
+    def entry(name: str) -> dict[str, Any]:
+        return by_channel.setdefault(
+            name,
+            {"channel": name, "connection": None, "coordinator": None, "workers": []},
+        )
+
+    for r in s.all(_APPLIER_CONNECTION):
+        conn = {k: v for k, v in r.items() if k != "channel"}
+        for key in ("received_gtid_set", "queued_gtid_set"):
+            if isinstance(conn.get(key), str) and len(conn[key]) > 500:
+                conn[key] = conn[key][:500] + "..."
+        entry(r["channel"])["connection"] = conn
+    for r in s.all(_APPLIER_COORDINATOR):
+        entry(r["channel"])["coordinator"] = {k: v for k, v in r.items() if k != "channel"}
+    for r in s.all(_APPLIER_WORKERS):
+        worker = {k: v for k, v in r.items() if k != "channel"}
+        if worker.get("lag_seconds") is not None:
+            worker["lag_seconds"] = round(_num(worker["lag_seconds"]), 3)
+        entry(r["channel"])["workers"].append(worker)
+
+    channels = []
+    for name in sorted(by_channel):
+        ch = by_channel[name]
+        lags = [w["lag_seconds"] for w in ch["workers"] if w.get("lag_seconds") is not None]
+        ch["lag_seconds"] = max(lags) if lags else None
+        ch["applying"] = any(w.get("applying_transaction") for w in ch["workers"])
+        ch["has_worker_error"] = any(_worker_error(w) for w in ch["workers"])
+        channels.append(ch)
+    return {"available": True, "channels": channels}
+
+
 def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
     result: dict[str, Any] = {"flavor": s.info.flavor, "version": s.info.version_str}
     errors: dict[str, str] = {}
@@ -517,6 +589,13 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
         }
     except pymysql.err.MySQLError as exc:
         _record(result, errors, "replica", exc)
+
+    channels = (result.get("replica") or {}).get("channels") or []
+    if channels and s.info.has_applier_tables:
+        try:
+            result["appliers"] = applier_status(s)
+        except pymysql.err.MySQLError as exc:
+            _record(result, errors, "appliers", exc)
 
     try:
         used, rows = s.first_supported(s.info.binlog_status_sql())
@@ -620,6 +699,188 @@ def innodb_status(s: Session, sections: list[str] | None = None) -> dict[str, An
     return result
 
 
+_LOG_LSN_FIELDS = {
+    "Log sequence number": "lsn",
+    "Log buffer assigned up to": "buffer_assigned_up_to",
+    "Log buffer completed up to": "buffer_completed_up_to",
+    "Log written up to": "written_up_to",
+    "Log flushed up to": "flushed_up_to",
+    "Added dirty pages up to": "added_dirty_pages_up_to",
+    "Pages flushed up to": "pages_flushed_up_to",
+    "Last checkpoint at": "last_checkpoint_lsn",
+}
+_LOG_LSN_RE = re.compile(
+    r"^\s*(" + "|".join(re.escape(k) for k in _LOG_LSN_FIELDS) + r")\s+(\d+)\s*$", re.M
+)
+_LOG_PENDING_RE = re.compile(r"(\d+) pending log flushes, (\d+) pending chkp writes")
+
+
+def parse_innodb_log_section(text: str) -> dict[str, int]:
+    """Parse the LOG section of SHOW ENGINE INNODB STATUS (pure).
+
+    Accepts the section body or the whole output. Covers the 5.7 / MariaDB layout (log
+    sequence number, flushed up to, pages flushed up to, last checkpoint) and the 8.0.30+
+    layout, which adds buffer assigned/completed, written and added-dirty-pages positions.
+    Returns only the fields present, plus ``checkpoint_age_bytes`` (LSN minus last checkpoint)
+    when both are known.
+    """
+    body = parse_innodb_status(text).get("LOG", text)
+    out: dict[str, int] = {
+        _LOG_LSN_FIELDS[m.group(1)]: int(m.group(2)) for m in _LOG_LSN_RE.finditer(body)
+    }
+    pend = _LOG_PENDING_RE.search(body)
+    if pend:
+        out["pending_log_flushes"] = int(pend.group(1))
+        out["pending_checkpoint_writes"] = int(pend.group(2))
+    if "lsn" in out and "last_checkpoint_lsn" in out:
+        out["checkpoint_age_bytes"] = max(0, out["lsn"] - out["last_checkpoint_lsn"])
+    return out
+
+
+_INNODB_STATUS_NAMES = (
+    "Innodb_buffer_pool_pages_total",
+    "Innodb_buffer_pool_pages_free",
+    "Innodb_buffer_pool_pages_dirty",
+    "Innodb_buffer_pool_reads",
+    "Innodb_buffer_pool_read_requests",
+    "Innodb_buffer_pool_wait_free",
+    "Innodb_row_lock_waits",
+    "Innodb_row_lock_time",
+    "Innodb_row_lock_time_avg",
+    "Innodb_row_lock_current_waits",
+    "Innodb_data_pending_reads",
+    "Innodb_data_pending_writes",
+    "Innodb_data_pending_fsyncs",
+)
+_INNODB_VARIABLE_NAMES = (
+    "innodb_buffer_pool_size",
+    "innodb_max_dirty_pages_pct",
+    "innodb_redo_log_capacity",
+    "innodb_log_file_size",
+    "innodb_log_files_in_group",
+)
+_INNODB_METRIC_SUBSYSTEMS = ("purge", "log", "recovery", "transaction", "lock")
+
+
+def summarize_innodb(
+    status: dict[str, Any],
+    variables: dict[str, Any],
+    engine_status: str | dict[str, Any] | None,
+    metrics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Structured InnoDB metrics from already fetched inputs (pure).
+
+    engine_status: SHOW ENGINE INNODB STATUS text, or an ``_unavailable`` dict when the
+    account lacks PROCESS, or None when it was not fetched.
+    """
+
+    def g(k: str) -> float:
+        return _num(status.get(k))
+
+    total = g("Innodb_buffer_pool_pages_total")
+    reads, requests = g("Innodb_buffer_pool_reads"), g("Innodb_buffer_pool_read_requests")
+    max_dirty = variables.get("innodb_max_dirty_pages_pct")
+    dirty_pct = g("Innodb_buffer_pool_pages_dirty") / total * 100 if total else 0.0
+    result: dict[str, Any] = {
+        "buffer_pool": {
+            "size_bytes": int(_num(variables.get("innodb_buffer_pool_size"))) or None,
+            "pages_total": int(total),
+            "pages_free": int(g("Innodb_buffer_pool_pages_free")),
+            "pages_dirty": int(g("Innodb_buffer_pool_pages_dirty")),
+            "dirty_pct": round(dirty_pct, 2),
+            "max_dirty_pages_pct": _num(max_dirty) if max_dirty is not None else None,
+            "hit_ratio_pct": round((1 - reads / requests) * 100, 3) if requests else None,
+            "wait_free": int(g("Innodb_buffer_pool_wait_free")),
+        },
+        "row_locks": {
+            "waits": int(g("Innodb_row_lock_waits")),
+            "time_ms": int(g("Innodb_row_lock_time")),
+            "time_avg_ms": int(g("Innodb_row_lock_time_avg")),
+            "current_waits": int(g("Innodb_row_lock_current_waits")),
+        },
+        "pending_io": {
+            "reads": int(g("Innodb_data_pending_reads")),
+            "writes": int(g("Innodb_data_pending_writes")),
+            "fsyncs": int(g("Innodb_data_pending_fsyncs")),
+        },
+    }
+    if isinstance(engine_status, dict):
+        result["redo"] = engine_status
+        result["purge"] = engine_status
+    elif engine_status is None:
+        result["redo"] = _unavailable("SHOW ENGINE INNODB STATUS was not read")
+        result["purge"] = _unavailable("SHOW ENGINE INNODB STATUS was not read")
+    else:
+        log = parse_innodb_log_section(engine_status)
+        if "lsn" in log:
+            capacity = advisor.redo_capacity_bytes(variables)
+            redo: dict[str, Any] = {"available": True, **log, "capacity_bytes": capacity}
+            if capacity and "checkpoint_age_bytes" in log:
+                redo["checkpoint_age_pct"] = round(log["checkpoint_age_bytes"] / capacity * 100, 2)
+            else:
+                redo["checkpoint_age_pct"] = None
+            result["redo"] = redo
+        else:
+            result["redo"] = _unavailable("LOG section not found in SHOW ENGINE INNODB STATUS")
+        hll = re.search(r"History list length (\d+)", engine_status)
+        result["purge"] = {
+            "available": hll is not None,
+            "history_list_length": int(hll.group(1)) if hll else None,
+        }
+    result["innodb_metrics"] = (
+        {"available": True, "counters": metrics}
+        if metrics is not None
+        else _unavailable("information_schema.INNODB_METRICS not readable")
+    )
+    return result
+
+
+def innodb_metrics(
+    s: Session,
+    status: dict[str, Any] | None = None,
+    variables: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Buffer pool, redo/checkpoint, purge, row lock and pending I/O metrics.
+
+    status / variables may be passed by callers that already hold them (health_check).
+    """
+    if status is None:
+        status = s.status(_INNODB_STATUS_NAMES)
+    if variables is None or "innodb_max_dirty_pages_pct" not in variables:
+        variables = {**(variables or {}), **s.variables(_INNODB_VARIABLE_NAMES)}
+    errors: dict[str, str] = {}
+    holder: dict[str, Any] = {}
+
+    engine: str | dict[str, Any] | None = None
+    try:
+        row = s.one("SHOW ENGINE INNODB STATUS")
+        engine = (row or {}).get("Status", "") or ""
+    except pymysql.err.MySQLError as exc:
+        _record(holder, errors, "engine_status", exc)
+        engine = holder.get("engine_status")  # unavailable dict when denied, else None
+
+    metrics: dict[str, Any] | None = None
+    marks = ",".join(["%s"] * len(_INNODB_METRIC_SUBSYSTEMS))
+    # MySQL has STATUS = 'enabled'; MariaDB has a numeric ENABLED column instead.
+    enabled = "ENABLED = 1" if s.info.is_mariadb else "STATUS = 'enabled'"
+    try:
+        rows = s.all(
+            "SELECT NAME, SUBSYSTEM, `COUNT` AS cnt FROM information_schema.INNODB_METRICS "
+            f"WHERE {enabled} AND SUBSYSTEM IN ({marks}) ORDER BY SUBSYSTEM, NAME LIMIT 200",
+            list(_INNODB_METRIC_SUBSYSTEMS),
+        )
+        metrics = {r["NAME"]: r["cnt"] for r in rows}
+    except pymysql.err.MySQLError as exc:
+        if not (exc.args and exc.args[0] in (*_ACCESS_DENIED, 1146, 1109)):
+            errors["innodb_metrics"] = str(exc.args[-1]) if exc.args else str(exc)
+
+    result = summarize_innodb(status, variables, engine, metrics)
+    result["flavor"] = s.info.flavor
+    if errors:
+        result["errors"] = errors
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Storage
 
@@ -642,7 +903,7 @@ def table_sizes(
                    DATA_FREE AS free_bytes, DATA_LENGTH + INDEX_LENGTH AS total_bytes,
                    UPDATE_TIME AS update_time
             FROM information_schema.TABLES
-            WHERE {' AND '.join(where)}
+            WHERE {" AND ".join(where)}
             ORDER BY total_bytes DESC
             LIMIT %s""",
         args,
@@ -672,7 +933,7 @@ def index_sizes(s: Session, schema: str | None = None, limit: int = 30) -> dict[
             f"""SELECT s.database_name AS table_schema, s.table_name, s.index_name,
                        s.stat_value AS pages, s.stat_value * @@innodb_page_size AS size_bytes
                 FROM mysql.innodb_index_stats s
-                WHERE {' AND '.join(where)}
+                WHERE {" AND ".join(where)}
                 ORDER BY size_bytes DESC
                 LIMIT %s""",
             args,
@@ -682,6 +943,187 @@ def index_sizes(s: Session, schema: str | None = None, limit: int = 30) -> dict[
     for r in rows:
         r["size"] = fmt_bytes(r["size_bytes"])
     return {"available": True, "indexes": rows, "note": "Sizes come from persistent InnoDB stats."}
+
+
+_PS_TO_MS = 1e9  # performance_schema timers are picoseconds
+_IO_MISSING = (1054, 1146, 1109)  # unknown column / table / database: not present on this server
+
+
+def _ms(value: Any) -> float:
+    return round(_num(value) / _PS_TO_MS, 3)
+
+
+def _io_section(s: Session, sql: str, args: list[Any], shape: Any) -> dict[str, Any]:
+    """Run one fixed SELECT; privilege or schema gaps become an unavailable section."""
+    try:
+        rows = s.all(sql, args)
+    except pymysql.err.MySQLError as exc:
+        code = exc.args[0] if exc.args else None
+        if code in (*_ACCESS_DENIED, *_IO_MISSING):
+            return _unavailable(str(exc.args[-1]) if exc.args else str(exc))
+        raise
+    return {"available": True, "rows": [shape(r) for r in rows]}
+
+
+def _table_io_row(r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "table_schema": r["table_schema"],
+        "table_name": r["table_name"],
+        "read_latency_ms": _ms(r.get("sum_timer_read")),
+        "write_latency_ms": _ms(r.get("sum_timer_write")),
+        "total_latency_ms": _ms(r.get("sum_timer_wait")),
+        "rows_fetched": int(_num(r.get("count_fetch"))),
+        "rows_inserted": int(_num(r.get("count_insert"))),
+        "rows_updated": int(_num(r.get("count_update"))),
+        "rows_deleted": int(_num(r.get("count_delete"))),
+    }
+
+
+def _file_row(r: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {k: r[k] for k in ("file_name", "event_name") if k in r}
+    out.update(
+        {
+            "count_read": int(_num(r.get("count_read"))),
+            "count_write": int(_num(r.get("count_write"))),
+            "bytes_read": int(_num(r.get("bytes_read"))),
+            "bytes_written": int(_num(r.get("bytes_written"))),
+            "read_latency_ms": _ms(r.get("sum_timer_read")),
+            "write_latency_ms": _ms(r.get("sum_timer_write")),
+            "total_latency_ms": _ms(r.get("sum_timer_wait")),
+        }
+    )
+    return out
+
+
+def _wait_row(r: dict[str, Any]) -> dict[str, Any]:
+    count = _num(r.get("count_star"))
+    total = _num(r.get("sum_timer_wait"))
+    return {
+        "event_name": r["event_name"],
+        "count": int(count),
+        "total_latency_ms": _ms(total),
+        "avg_latency_ms": round(total / count / _PS_TO_MS, 3) if count else 0.0,
+        "max_latency_ms": _ms(r.get("max_timer_wait")),
+    }
+
+
+_FILE_COLUMNS = """COUNT_READ AS count_read, COUNT_WRITE AS count_write,
+           SUM_NUMBER_OF_BYTES_READ AS bytes_read, SUM_NUMBER_OF_BYTES_WRITE AS bytes_written,
+           SUM_TIMER_READ AS sum_timer_read, SUM_TIMER_WRITE AS sum_timer_write,
+           SUM_TIMER_WAIT AS sum_timer_wait"""
+
+
+def io_hotspots(s: Session, schema: str | None = None, limit: int = 20) -> dict[str, Any]:
+    """Hot tables, busiest files and top non-idle waits from performance_schema summaries.
+
+    Fixed SELECTs only. ``schema`` (bound parameter) filters the table section. Counters are
+    cumulative since server start or the last TRUNCATE of the summary tables.
+    """
+    limit = clamp(limit, 1, 200)
+    if not _perf_schema_on(s):
+        return _unavailable("performance_schema is OFF (set performance_schema = ON and restart)")
+
+    where = [
+        "OBJECT_TYPE = 'TABLE'",
+        f"OBJECT_SCHEMA NOT IN ({_SYS_PLACEHOLDERS})",
+        "COUNT_STAR > 0",
+    ]
+    targs: list[Any] = list(SYSTEM_SCHEMAS)
+    if schema:
+        where.append("OBJECT_SCHEMA = %s")
+        targs.append(schema)
+    targs.append(limit)
+    tables = _io_section(
+        s,
+        f"""SELECT OBJECT_SCHEMA AS table_schema, OBJECT_NAME AS table_name,
+                   COUNT_FETCH AS count_fetch, COUNT_INSERT AS count_insert,
+                   COUNT_UPDATE AS count_update, COUNT_DELETE AS count_delete,
+                   SUM_TIMER_READ AS sum_timer_read, SUM_TIMER_WRITE AS sum_timer_write,
+                   SUM_TIMER_WAIT AS sum_timer_wait
+            FROM performance_schema.table_io_waits_summary_by_table
+            WHERE {" AND ".join(where)}
+            ORDER BY SUM_TIMER_WAIT DESC LIMIT %s""",
+        targs,
+        _table_io_row,
+    )
+    by_event = _io_section(
+        s,
+        f"""SELECT EVENT_NAME AS event_name, {_FILE_COLUMNS}
+            FROM performance_schema.file_summary_by_event_name
+            WHERE COUNT_STAR > 0 ORDER BY SUM_TIMER_WAIT DESC LIMIT %s""",
+        [limit],
+        _file_row,
+    )
+    by_instance = _io_section(
+        s,
+        f"""SELECT FILE_NAME AS file_name, EVENT_NAME AS event_name, {_FILE_COLUMNS}
+            FROM performance_schema.file_summary_by_instance
+            WHERE COUNT_STAR > 0
+            ORDER BY (SUM_NUMBER_OF_BYTES_READ + SUM_NUMBER_OF_BYTES_WRITE) DESC,
+                     SUM_TIMER_WAIT DESC LIMIT %s""",
+        [limit],
+        _file_row,
+    )
+    waits = _io_section(
+        s,
+        """SELECT EVENT_NAME AS event_name, COUNT_STAR AS count_star,
+                  SUM_TIMER_WAIT AS sum_timer_wait, MAX_TIMER_WAIT AS max_timer_wait
+           FROM performance_schema.events_waits_summary_global_by_event_name
+           WHERE COUNT_STAR > 0 AND EVENT_NAME NOT LIKE 'idle%%'
+           ORDER BY SUM_TIMER_WAIT DESC LIMIT %s""",
+        [limit],
+        _wait_row,
+    )
+
+    diagnostics: dict[str, Any] = {"hints": []}
+    try:
+        inst = s.one(
+            """SELECT COUNT(*) AS total, SUM(ENABLED = 'YES') AS enabled
+               FROM performance_schema.setup_instruments WHERE NAME LIKE 'wait/%%'""",
+            [],
+        )
+        total, enabled = (
+            int(_num((inst or {}).get("total"))),
+            int(_num((inst or {}).get("enabled"))),
+        )
+        diagnostics["wait_instruments"] = {"total": total, "enabled": enabled}
+        consumers = s.all(
+            """SELECT NAME AS name FROM performance_schema.setup_consumers
+               WHERE ENABLED = 'NO' AND NAME IN ('global_instrumentation', 'thread_instrumentation')
+               ORDER BY NAME""",
+            [],
+        )
+        diagnostics["consumers_disabled"] = [c["name"] for c in consumers]
+        if enabled == 0:
+            diagnostics["hints"].append(
+                "No wait/% instruments are enabled; waits and file I/O stay empty. Enable them in "
+                "performance_schema.setup_instruments (or --performance-schema-instrument)."
+            )
+        elif enabled < total:
+            diagnostics["hints"].append(
+                f"{total - enabled} of {total} wait/% instruments are disabled; "
+                "some waits are not counted."
+            )
+        if diagnostics["consumers_disabled"]:
+            diagnostics["hints"].append(
+                "Consumers off: "
+                + ", ".join(diagnostics["consumers_disabled"])
+                + "; wait summaries are not collected."
+            )
+    except pymysql.err.MySQLError as exc:
+        diagnostics["setup"] = _unavailable(str(exc.args[-1]) if exc.args else str(exc))
+
+    return {
+        "available": True,
+        "schema": schema,
+        "limit": limit,
+        "table_io": tables,
+        "file_io": {"by_event": by_event, "by_instance": by_instance},
+        "waits": waits,
+        "diagnostics": diagnostics,
+        "note": "Latencies in ms; counters are cumulative since startup. The file sections are not "
+        "filtered by schema.",
+    }
 
 
 def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> dict[str, Any]:
@@ -706,7 +1148,7 @@ def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> di
             JOIN information_schema.STATISTICS st
               ON st.TABLE_SCHEMA = u.OBJECT_SCHEMA AND st.TABLE_NAME = u.OBJECT_NAME
              AND st.INDEX_NAME = u.INDEX_NAME AND st.SEQ_IN_INDEX = 1
-            WHERE {' AND '.join(where)}
+            WHERE {" AND ".join(where)}
             ORDER BY u.OBJECT_SCHEMA, u.OBJECT_NAME, u.INDEX_NAME
             LIMIT %s""",
         args,
@@ -890,7 +1332,9 @@ def health_check(s: Session) -> dict[str, Any]:
     status = gather("status", s.status, as_input=False)
     variables = gather(
         "variables",
-        lambda: s.variables(tuple(advisor.CONFIG_VARIABLES) + ("table_open_cache",)),
+        lambda: s.variables(
+            tuple(advisor.CONFIG_VARIABLES) + ("table_open_cache", "innodb_max_dirty_pages_pct")
+        ),
         as_input=False,
     )
     uptime = int(_num((status or {}).get("Uptime")))
@@ -906,6 +1350,11 @@ def health_check(s: Session) -> dict[str, Any]:
         "variables": variables,
         "user_data_bytes": gather("user_data_size", lambda: _user_data_bytes(s), as_input=False),
         "replication": gather("replication", lambda: replication_status(s)),
+        "innodb": gather(
+            "innodb",
+            lambda: innodb_metrics(s, status, variables) if status and variables else None,
+            as_input=False,
+        ),
         "long_transactions": gather("long_transactions", lambda: long_transactions(s, 300, 20)),
         "lock_waits": gather("lock_waits", lambda: lock_waits(s, 20)),
         "users": gather("users", lambda: users(s)),
@@ -1086,7 +1535,9 @@ def summarize_plan(plan: Any) -> dict[str, Any]:
     return {
         "tables": tables,
         "full_scans": [t["table"] for t in tables if str(t["access_type"]).upper() == "ALL"],
-        "full_index_scans": [t["table"] for t in tables if str(t["access_type"]).lower() == "index"],
+        "full_index_scans": [
+            t["table"] for t in tables if str(t["access_type"]).lower() == "index"
+        ],
         "uses_filesort": flags["filesort"],
         "uses_temporary_table": flags["temporary"],
         "rows_estimate": sum(t["rows"] or 0 for t in tables),
@@ -1177,7 +1628,11 @@ def explain_digest(s: Session, digest: str) -> dict[str, Any]:
     try:
         plan = json.loads(raw) if isinstance(raw, str) else raw
     except ValueError:
-        return {"available": False, "reason": "server returned an EXPLAIN result that is not JSON", **base}
+        return {
+            "available": False,
+            "reason": "server returned an EXPLAIN result that is not JSON",
+            **base,
+        }
     return {
         "available": True,
         **base,

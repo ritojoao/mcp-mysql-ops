@@ -20,7 +20,16 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy src
       - run: uv run python -I -m pytest -q
+      - name: Packaging smoke test
+        run: |
+          uv build
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install dist/*.whl
+          "$RUNNER_TEMP/smoke/bin/mcp-mysql-ops" --version
 
   integration:
     runs-on: ubuntu-latest

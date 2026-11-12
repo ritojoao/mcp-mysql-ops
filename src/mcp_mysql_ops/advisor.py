@@ -93,7 +93,8 @@ def status_findings(status: dict[str, Any], variables: dict[str, Any]) -> list[F
                 "connections",
                 "Connection peak close to max_connections",
                 f"Peak connections reached {conn_pct:.0f}% of max_connections.",
-                "Find leaking or oversized pools (connection_summary) before raising max_connections.",
+                "Find leaking or oversized pools "
+                "(connection_summary) before raising max_connections.",
             )
         )
     if hit_ratio is not None and read_requests > 10_000 and hit_ratio < 99:
@@ -104,7 +105,8 @@ def status_findings(status: dict[str, Any], variables: dict[str, Any]) -> list[F
                 "innodb",
                 "Low InnoDB buffer pool hit ratio",
                 f"InnoDB buffer pool hit ratio is {hit_ratio:.2f}% (< 99%).",
-                "Compare innodb_buffer_pool_size with the working set; the counter also includes warm-up.",
+                "Compare innodb_buffer_pool_size with the working set; "
+                "the counter also includes warm-up.",
             )
         )
     if tmp_tables > 100 and tmp_disk_pct > 25:
@@ -115,7 +117,8 @@ def status_findings(status: dict[str, Any], variables: dict[str, Any]) -> list[F
                 "queries",
                 "Many implicit temp tables spill to disk",
                 f"{tmp_disk_pct:.0f}% of implicit temp tables went to disk.",
-                "Check top_queries ordered by tmp_disk_tables; review tmp_table_size/max_heap_table_size.",
+                "Check top_queries ordered by tmp_disk_tables; review "
+                "tmp_table_size/max_heap_table_size.",
             )
         )
     if aborted_pct > 5 and g("Connections") > 100:
@@ -126,7 +129,8 @@ def status_findings(status: dict[str, Any], variables: dict[str, Any]) -> list[F
                 "connections",
                 "High share of aborted connection attempts",
                 f"{aborted_pct:.1f}% of connection attempts were aborted.",
-                "Look for bad credentials, network problems or health checks that open and drop sockets.",
+                "Look for bad credentials, network problems or health "
+                "checks that open and drop sockets.",
             )
         )
     if g("Select_full_join") > 0:
@@ -250,7 +254,9 @@ def _log_bin_off(c: _Ctx) -> Any:
 
 
 def _binlog_retention(c: _Ctx) -> Any:
-    if not c.has("log_bin") or not (c.has("binlog_expire_logs_seconds") or c.has("expire_logs_days")):
+    if not c.has("log_bin") or not (
+        c.has("binlog_expire_logs_seconds") or c.has("expire_logs_days")
+    ):
         return _SKIP
     if not c.on("log_bin"):
         return None
@@ -323,8 +329,7 @@ def _perf_schema(c: _Ctx) -> Any:
         "observability",
         "performance_schema is OFF",
         "top_queries, unused_indexes, explain_digest and metadata lock detection need "
-        "performance_schema."
-        + (" MariaDB ships with it disabled." if c.info.is_mariadb else ""),
+        "performance_schema." + (" MariaDB ships with it disabled." if c.info.is_mariadb else ""),
         "Set performance_schema = ON in the server config and restart.",
     )
 
@@ -565,7 +570,9 @@ def auto_increment_risks(
     return sorted(out, key=lambda x: -x["used_pct"])
 
 
-def _index_groups(rows: Iterable[dict[str, Any]]) -> dict[tuple[str, str], dict[str, dict[str, Any]]]:
+def _index_groups(
+    rows: Iterable[dict[str, Any]],
+) -> dict[tuple[str, str], dict[str, dict[str, Any]]]:
     """information_schema.STATISTICS rows -> {(schema, table): {index: {...}}}."""
     tables: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
     for r in sorted(rows, key=lambda r: int(r.get("SEQ_IN_INDEX") or 0)):
@@ -624,7 +631,15 @@ def find_redundant_indexes(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any
         )
         reported: set[str] = set()
 
-        def emit(name: str, other: str, reason: str) -> None:
+        def emit(
+            name: str,
+            other: str,
+            reason: str,
+            reported: set[str] = reported,
+            schema: Any = schema,
+            table: Any = table,
+            indexes: dict[str, Any] = indexes,
+        ) -> None:
             reported.add(name)
             result.append(
                 {
@@ -640,7 +655,9 @@ def find_redundant_indexes(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any
             )
 
         # exact duplicates: keep the unique one (else the first by name), report the others
-        by_shape: dict[tuple[str, tuple[tuple[str, int | None], ...]], list[str]] = defaultdict(list)
+        by_shape: dict[tuple[str, tuple[tuple[str, int | None], ...]], list[str]] = defaultdict(
+            list
+        )
         for n in names:
             by_shape[(indexes[n]["type"], tuple(indexes[n]["cols"]))].append(n)
         for group in by_shape.values():
@@ -747,9 +764,69 @@ def _unavailable_reason(value: Any) -> str | None:
     return None
 
 
+def redo_capacity_bytes(variables: dict[str, Any]) -> int | None:
+    """Redo log capacity: innodb_redo_log_capacity (MySQL 8.0.30+), else file size * files.
+
+    MariaDB has a single innodb_log_file_size and no innodb_log_files_in_group (or 1).
+    """
+    cap = _to_float(variables.get("innodb_redo_log_capacity"))
+    if cap:
+        return int(cap)
+    size = _to_float(variables.get("innodb_log_file_size"))
+    if not size:
+        return None
+    files = _to_float(variables.get("innodb_log_files_in_group")) or 1
+    return int(size * files)
+
+
+def innodb_findings(innodb: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """Findings from the innodb_metrics summary: checkpoint age and dirty page share."""
+    out: list[Finding] = []
+    redo = innodb.get("redo") or {}
+    reason = _unavailable_reason(redo)
+    if reason:
+        skipped.append(_skipped("innodb.engine_status", reason))
+    for key, msg in (innodb.get("errors") or {}).items():
+        if not (key == "engine_status" and reason):
+            skipped.append(_skipped(f"innodb.{key}", msg))
+    age_pct = _to_float(redo.get("checkpoint_age_pct")) if not reason else None
+    if age_pct is not None and age_pct > 75:
+        out.append(
+            make_finding(
+                "innodb_checkpoint_age",
+                "critical" if age_pct > 90 else "warning",
+                "innodb",
+                "InnoDB checkpoint age is close to the redo log capacity",
+                f"Checkpoint age is {age_pct:.0f}% of the redo capacity "
+                f"({_mib(float(redo.get('checkpoint_age_bytes') or 0))} of "
+                f"{_mib(float(redo.get('capacity_bytes') or 0))}).",
+                "Writers will stall (async/sync flush) when the log fills. Raise "
+                "innodb_redo_log_capacity (or innodb_log_file_size) and check innodb_io_capacity "
+                "and disk latency.",
+            )
+        )
+    bp = innodb.get("buffer_pool") or {}
+    dirty = _to_float(bp.get("dirty_pct"))
+    max_dirty = _to_float(bp.get("max_dirty_pages_pct"))
+    if dirty is not None and max_dirty is not None and dirty > max_dirty:
+        out.append(
+            make_finding(
+                "innodb_dirty_pages_over_max",
+                "warning",
+                "innodb",
+                "Dirty pages exceed innodb_max_dirty_pages_pct",
+                f"{dirty:.1f}% of buffer pool pages are dirty; innodb_max_dirty_pages_pct = "
+                f"{max_dirty:g}%.",
+                "Flushing is behind the write load: review innodb_io_capacity(_max), "
+                "innodb_page_cleaners and storage latency.",
+            )
+        )
+    return out
+
+
 def _replication_findings(rep: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
     out: list[Finding] = []
-    for section in ("replica", "binlog"):
+    for section in ("replica", "binlog", "appliers"):
         reason = _unavailable_reason(rep.get(section))
         if reason:
             skipped.append(_skipped(f"replication.{section}", reason))
@@ -813,12 +890,54 @@ def _replication_findings(rep: dict[str, Any], skipped: list[dict[str, str]]) ->
                         "Fix the error shown; do not skip transactions without checking drift.",
                     )
                 )
+    out += _applier_findings(rep.get("appliers"))
     return out
 
 
-def _transaction_findings(
-    trx: dict[str, Any], skipped: list[dict[str, str]]
-) -> list[Finding]:
+def _applier_findings(appliers: Any) -> list[Finding]:
+    out: list[Finding] = []
+    if not isinstance(appliers, dict) or _unavailable_reason(appliers):
+        return out
+    for ch in appliers.get("channels") or []:
+        name = ch.get("channel") or ""
+        label = f"channel '{name}'" if name else "default channel"
+        for w in ch.get("workers") or []:
+            errno = w.get("last_error_number")
+            text = w.get("last_error_message")
+            if text or (_to_float(errno) or 0) != 0:
+                out.append(
+                    make_finding(
+                        "replication_worker_error",
+                        "critical",
+                        "replication",
+                        f"Replication applier worker {w.get('worker_id')} failed on {label}",
+                        f"LAST_ERROR_NUMBER = {errno}: {str(text)[:300]} "
+                        f"(at {w.get('last_error_timestamp')}).",
+                        "Fix the error shown (see applying_transaction in replication_status); "
+                        "do not skip transactions without checking drift.",
+                    )
+                )
+        lag = _to_float(ch.get("lag_seconds"))
+        behind = bool(ch.get("applying")) or bool(
+            (ch.get("connection") or {}).get("queued_gtid_set")
+        )
+        if lag is not None and lag > 60 and behind:
+            out.append(
+                make_finding(
+                    "replication_applier_lag",
+                    "critical" if lag > 600 else "warning",
+                    "replication",
+                    f"Applier lag on {label}",
+                    f"The last applied transaction took {lag:.0f}s from original commit to end of "
+                    "apply and the channel still has transactions queued or in progress.",
+                    "Check worker parallelism (replica_parallel_workers), large transactions on "
+                    "the source and replica disk speed.",
+                )
+            )
+    return out
+
+
+def _transaction_findings(trx: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
     reason = _unavailable_reason(trx)
     if reason:
         skipped.append(_skipped("long_transactions", reason))
@@ -936,7 +1055,7 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
 
     Every key is optional; a missing key means that check was not run. A value shaped
     ``{"available": False, "reason": ...}`` moves the check to ``skipped_checks``.
-    Keys: server, info, variables, status, user_data_bytes, replication, long_transactions,
+    Keys: server, info, variables, status, user_data_bytes, replication, innodb, long_transactions,
     lock_waits, users, skipped_checks.
     """
     skipped: list[dict[str, str]] = list(inputs.get("skipped_checks") or [])
@@ -951,13 +1070,17 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         )
     if inputs.get("replication") is not None:
         findings += _replication_findings(inputs["replication"], skipped)
+    if inputs.get("innodb") is not None:
+        findings += innodb_findings(inputs["innodb"], skipped)
     if inputs.get("long_transactions") is not None:
         findings += _transaction_findings(inputs["long_transactions"], skipped)
     if inputs.get("lock_waits") is not None:
         findings += _lock_findings(inputs["lock_waits"], skipped)
     if inputs.get("users") is not None:
         findings += _account_findings(inputs["users"], skipped)
-    if variables.get("performance_schema") is not None and not _is_on(variables["performance_schema"]):
+    if variables.get("performance_schema") is not None and not _is_on(
+        variables["performance_schema"]
+    ):
         findings.append(
             make_finding(
                 "perf_schema_off",

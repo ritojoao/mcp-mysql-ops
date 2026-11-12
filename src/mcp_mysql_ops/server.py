@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import logging
 import os
 from collections.abc import Callable
@@ -11,6 +12,7 @@ from typing import Any, Literal
 import pymysql
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 
 from . import __version__, tools
 from .db import Session, Settings, open_session
@@ -27,7 +29,9 @@ mcp = FastMCP(
         "configuration, replication, transactions, locks and accounts; checks the account "
         "cannot run are listed in skipped_checks. Then drill down: server_info, server_status, "
         "config_review; processlist, lock_waits and long_transactions for incidents; "
-        "top_queries and explain_digest for slow workload; table_sizes, index_sizes, "
+        "top_queries and explain_digest for slow workload; "
+        "innodb_metrics for buffer pool, redo and purge; "
+        "io_hotspots for table and file I/O; table_sizes, index_sizes, "
         "unused_indexes and schema_review for storage and design; replication_status for replicas."
     ),
 )
@@ -48,10 +52,11 @@ def set_settings(settings: Settings | None) -> None:
     _settings = settings
 
 
-def run(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+def run(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
     try:
         with open_session(get_settings()) as s:
-            return fn(s, *args, **kwargs)
+            result: dict[str, Any] = fn(s, *args, **kwargs)
+            return result
     except pymysql.err.MySQLError as exc:
         code = exc.args[0] if exc.args else "?"
         msg = exc.args[-1] if exc.args else str(exc)
@@ -171,6 +176,23 @@ def innodb_status(sections: list[str] | None = None) -> dict[str, Any]:
 
 
 @_tool
+def innodb_metrics() -> dict[str, Any]:
+    """Structured InnoDB metrics: buffer pool (size, pages, dirty %, hit ratio, wait_free), redo log
+    and checkpoint age as % of redo capacity, history list length (purge), row lock waits/time,
+    pending reads/writes/fsyncs and enabled INNODB_METRICS counters. Needs PROCESS for the
+    redo/purge part; without it that part is reported unavailable."""
+    return run(tools.innodb_metrics)
+
+
+@_tool
+def io_hotspots(schema: str | None = None, limit: int = 20) -> dict[str, Any]:
+    """Where the server spends I/O time, from performance_schema summaries: hottest tables by
+    read/write latency and rows, busiest files by bytes and latency, top non-idle wait events.
+    Times in ms. Reports which instruments or consumers are disabled instead of failing."""
+    return run(tools.io_hotspots, schema=schema, limit=limit)
+
+
+@_tool
 def table_sizes(
     schema: str | None = None, limit: int = 20, fresh_stats: bool = False
 ) -> dict[str, Any]:
@@ -195,7 +217,8 @@ def unused_indexes(schema: str | None = None, limit: int = 50) -> dict[str, Any]
 @_tool
 def schema_review(schema: str | None = None, limit: int = 200) -> dict[str, Any]:
     """Design review from information_schema: tables without a primary key, non-InnoDB tables,
-    duplicate/redundant indexes, non-utf8mb4 tables, AUTO_INCREMENT columns over 75% of their type."""
+    duplicate/redundant indexes, non-utf8mb4 tables, AUTO_INCREMENT columns over 75% of
+    their type."""
     return run(tools.schema_review, schema=schema, limit=limit)
 
 
@@ -221,6 +244,20 @@ def users() -> dict[str, Any]:
     return run(tools.users)
 
 
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def build_auth(token: str) -> StaticTokenVerifier:
+    """Bearer-token auth for the HTTP transport. The token itself is never logged."""
+    return StaticTokenVerifier({token: {"client_id": "mcp-mysql-ops", "scopes": []}})
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="mcp-mysql-ops", description=__doc__)
     parser.add_argument(
@@ -231,13 +268,29 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default=os.environ.get("MCP_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("MCP_PORT", "8000")))
     parser.add_argument("--log-level", default=os.environ.get("MCP_LOG_LEVEL", "WARNING"))
+    parser.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        help="allow HTTP on a non-loopback address without MCP_AUTH_TOKEN (not recommended)",
+    )
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
     logging.basicConfig(level=args.log_level.upper())
 
     if args.transport == "http":
-        if args.host not in ("127.0.0.1", "localhost", "::1"):
-            log.warning("HTTP transport has no authentication; %s is reachable from the network", args.host)
+        token = os.environ.get("MCP_AUTH_TOKEN", "")
+        if token:
+            mcp.auth = build_auth(token)
+        elif not is_loopback(args.host):
+            if not args.allow_unauthenticated:
+                raise SystemExit(
+                    f"refusing to serve HTTP on {args.host} without authentication: set "
+                    "MCP_AUTH_TOKEN (environment variable) or pass --allow-unauthenticated"
+                )
+            log.warning(
+                "HTTP transport has no authentication; %s is reachable from the network",
+                args.host,
+            )
         mcp.run(transport="http", host=args.host, port=args.port, show_banner=False)
     else:
         mcp.run(transport="stdio", show_banner=False)

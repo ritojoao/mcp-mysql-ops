@@ -61,7 +61,11 @@ CASES = [
     ("perf_schema_off", {"performance_schema": "OFF"}, {}),
     ("deadlocks_not_logged", {"innodb_print_all_deadlocks": "OFF"}, {}),
     ("insecure_transport_allowed", {"require_secure_transport": "OFF"}, {}),
-    ("sql_mode_not_strict", {"sql_mode": "NO_ENGINE_SUBSTITUTION"}, {"sql_mode": "STRICT_ALL_TABLES"}),
+    (
+        "sql_mode_not_strict",
+        {"sql_mode": "NO_ENGINE_SUBSTITUTION"},
+        {"sql_mode": "STRICT_ALL_TABLES"},
+    ),
     (
         "buffer_pool_small",
         {"innodb_buffer_pool_size": str(64 * 1024**2)},  # below the 100 MiB of data
@@ -106,7 +110,9 @@ def test_buffer_pool_skipped_without_data_size():
 def test_perf_schema_off_is_info_on_mariadb_warning_on_mysql():
     v = {**GOOD, "performance_schema": "OFF"}
     sev = lambda info: next(  # noqa: E731
-        f["severity"] for f in advisor.review_config(v, {}, info, DATA) if f["id"] == "perf_schema_off"
+        f["severity"]
+        for f in advisor.review_config(v, {}, info, DATA)
+        if f["id"] == "perf_schema_off"
     )
     assert sev(MARIA) == "info"
     assert sev(MYSQL84) == "warning"
@@ -129,7 +135,9 @@ def test_missing_variable_skips_rule_instead_of_firing():
 def test_redo_rule_uses_log_file_size_before_8_0_30():
     v = {k: val for k, val in GOOD.items() if k != "innodb_redo_log_capacity"}
     v.update(
-        innodb_log_file_size=str(48 * 1024**2), innodb_log_files_in_group="2", require_secure_transport="ON"
+        innodb_log_file_size=str(48 * 1024**2),
+        innodb_log_files_in_group="2",
+        require_secure_transport="ON",
     )
     assert "redo_log_small" in ids(v, MYSQL57)
     v["innodb_log_file_size"] = str(2 * GIB)
@@ -194,8 +202,15 @@ def test_broken_replica_is_critical_and_sorted_first():
 def test_replication_lag_thresholds():
     def sev(lag):
         inp = healthy_inputs()
-        inp["replication"]["replica"] = {"is_replica": True, "channels": [{"health": "ok", "lag_seconds": lag}]}
-        return [f["severity"] for f in advisor.evaluate_health(inp)["findings"] if f["id"] == "replication_lag"]
+        inp["replication"]["replica"] = {
+            "is_replica": True,
+            "channels": [{"health": "ok", "lag_seconds": lag}],
+        }
+        return [
+            f["severity"]
+            for f in advisor.evaluate_health(inp)["findings"]
+            if f["id"] == "replication_lag"
+        ]
 
     assert sev(30) == []
     assert sev(120) == ["warning"]
@@ -242,7 +257,9 @@ def test_metadata_lock_pending_is_flagged():
         {"lock_status": "PENDING", "time_seconds": 400, "object_schema": "a", "object_name": "t"},
         {"lock_status": "GRANTED", "time_seconds": 900, "object_schema": "a", "object_name": "t"},
     ]
-    f = next(f for f in advisor.evaluate_health(inp)["findings"] if f["id"] == "metadata_lock_waits")
+    f = next(
+        f for f in advisor.evaluate_health(inp)["findings"] if f["id"] == "metadata_lock_waits"
+    )
     assert f["severity"] == "critical"
 
 
@@ -284,7 +301,9 @@ def test_left_prefix_is_redundant():
         stat("t", "a", 1, "a"),
     ]
     out = advisor.find_redundant_indexes(rows)
-    assert [(o["index_name"], o["redundant_with"], o["reason"]) for o in out] == [("a", "ab", "left_prefix")]
+    assert [(o["index_name"], o["redundant_with"], o["reason"]) for o in out] == [
+        ("a", "ab", "left_prefix")
+    ]
 
 
 def test_unique_index_never_flagged_as_prefix():
@@ -347,7 +366,11 @@ def test_auto_increment_risks_threshold():
             "AUTO_INCREMENT": nxt,
         }
 
-    rows = [row("hot", "tinyint(3) unsigned", 200), row("cold", "int(11)", 1000), row("edge", "tinyint", 95)]
+    rows = [
+        row("hot", "tinyint(3) unsigned", 200),
+        row("cold", "int(11)", 1000),
+        row("edge", "tinyint", 95),
+    ]
     out = advisor.auto_increment_risks(rows)
     # 200/255 = 78% fires; 95/127 = 74.8% does not; 1000/2^31 does not
     assert [o["table_name"] for o in out] == ["hot"]

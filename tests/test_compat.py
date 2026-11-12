@@ -27,21 +27,49 @@ def test_parse_version_rejects_garbage():
 
 
 @pytest.mark.parametrize(
-    "raw, first",
+    "raw, statements",
     [
-        ("5.7.44", "SHOW SLAVE STATUS"),
-        ("8.0.21", "SHOW SLAVE STATUS"),
-        ("8.0.22", "SHOW REPLICA STATUS"),
-        ("8.4.3", "SHOW REPLICA STATUS"),
-        ("10.4.34-MariaDB", "SHOW SLAVE STATUS"),
-        ("10.5.1-MariaDB", "SHOW REPLICA STATUS"),
-        ("11.8.2-MariaDB", "SHOW REPLICA STATUS"),
+        ("5.7.44", ["SHOW SLAVE STATUS"]),
+        ("8.0.21", ["SHOW SLAVE STATUS"]),
+        ("8.0.22", ["SHOW REPLICA STATUS", "SHOW SLAVE STATUS"]),
+        ("8.4.3", ["SHOW REPLICA STATUS", "SHOW SLAVE STATUS"]),
+        ("10.4.34-MariaDB", ["SHOW ALL SLAVES STATUS", "SHOW SLAVE STATUS"]),
+        (
+            "10.5.1-MariaDB",
+            [
+                "SHOW ALL REPLICAS STATUS",
+                "SHOW ALL SLAVES STATUS",
+                "SHOW REPLICA STATUS",
+                "SHOW SLAVE STATUS",
+            ],
+        ),
+        (
+            "11.8.2-MariaDB",
+            [
+                "SHOW ALL REPLICAS STATUS",
+                "SHOW ALL SLAVES STATUS",
+                "SHOW REPLICA STATUS",
+                "SHOW SLAVE STATUS",
+            ],
+        ),
     ],
 )
-def test_replica_status_sql(raw, first):
-    stmts = parse_version(raw).replica_status_sql()
-    assert stmts[0] == first
-    assert stmts[-1] == "SHOW SLAVE STATUS"
+def test_replica_status_sql(raw, statements):
+    assert parse_version(raw).replica_status_sql() == statements
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("5.7.44", False),
+        ("8.0.0", False),
+        ("8.0.36", True),
+        ("8.4.3", True),
+        ("11.8.2-MariaDB", False),
+    ],
+)
+def test_has_applier_tables(raw, expected):
+    assert parse_version(raw).has_applier_tables is expected
 
 
 @pytest.mark.parametrize(
@@ -79,7 +107,9 @@ def test_lock_waits_source(raw, source):
 
 
 def test_statement_timeout():
-    assert parse_version("8.4.3").statement_timeout_sql(30) == "SET SESSION max_execution_time = 30000"
+    assert (
+        parse_version("8.4.3").statement_timeout_sql(30) == "SET SESSION max_execution_time = 30000"
+    )
     assert parse_version("11.8.2-MariaDB").statement_timeout_sql(30) == (
         "SET SESSION max_statement_time = 30"
     )

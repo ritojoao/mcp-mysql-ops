@@ -9,9 +9,9 @@ import pytest
 from fastmcp import Client
 
 from mcp_mysql_ops import server, tools
-from mcp_mysql_ops.db import open_session
+from mcp_mysql_ops.db import Settings, open_session
 
-from .conftest import root_connect
+from .conftest import HOST, PORT, root_connect
 
 pytestmark = pytest.mark.integration
 
@@ -58,6 +58,7 @@ def test_processlist_sees_running_query(monitor_settings):
     t = threading.Thread(target=lambda: conn.cursor().execute("SELECT SLEEP(4)"))
     t.start()
     try:
+
         def find():
             with open_session(monitor_settings) as s:
                 rows = tools.processlist(s)["sessions"]
@@ -90,6 +91,7 @@ def test_row_lock_wait_and_long_transaction(monitor_settings):
     t = threading.Thread(target=blocked_update)
     t.start()
     try:
+
         def find():
             with open_session(monitor_settings) as s:
                 waits = tools.lock_waits(s)["row_lock_waits"]
@@ -131,6 +133,7 @@ def test_metadata_lock_wait(monitor_settings):
     t = threading.Thread(target=run_alter)
     t.start()
     try:
+
         def find():
             with open_session(monitor_settings) as s:
                 mdl = tools.lock_waits(s)["metadata_lock_waits"]
@@ -224,6 +227,16 @@ def test_replication_on_replica(replica_settings):
     assert ch["Replica_IO_Running"] == "Yes"
     assert ch["Replica_SQL_Running"] == "Yes"
     assert ch["lag_seconds"] is not None
+    if out["flavor"] == "mariadb":
+        assert out["replica"]["statement"] == "SHOW ALL REPLICAS STATUS"
+        assert len(out["replica"]["channels"]) >= 1
+        assert "Connection_name" in ch and "channel" in ch
+    else:
+        appliers = out["appliers"]
+        assert appliers["available"] is True, appliers
+        assert appliers["channels"], appliers
+        assert all(not c["has_worker_error"] for c in appliers["channels"]), appliers
+        assert appliers["channels"][0]["workers"], appliers
 
 
 async def test_all_tools_through_mcp(monitor_settings):
@@ -280,10 +293,63 @@ def test_explain_digest_names_table(monitor_settings, root):
         top = tools.top_queries(s, schema="opsdb", limit=50)
         assert top.get("available"), top
         digest = next(
-            q["digest"] for q in top["queries"] if "orders" in (q["query"] or "").lower()
-            and q["query"].upper().startswith("SELECT")
+            q["digest"]
+            for q in top["queries"]
+            if "orders" in (q["query"] or "").lower() and q["query"].upper().startswith("SELECT")
         )
         res = tools.explain_digest(s, digest)
     assert res["available"], res
     assert "orders" in json.dumps(res["plan"])
     assert "c7" not in json.dumps(res["sample_redacted"])
+
+
+def test_innodb_metrics_as_monitor(monitor_settings):
+    with open_session(monitor_settings) as s:
+        res = tools.innodb_metrics(s)
+    assert "errors" not in res, res.get("errors")
+    assert res["buffer_pool"]["pages_total"] > 0
+    assert res["redo"]["available"] is True, res["redo"]
+    assert res["redo"]["checkpoint_age_bytes"] >= 0
+    assert res["redo"]["capacity_bytes"] > 0
+    assert res["redo"]["checkpoint_age_pct"] >= 0
+    assert res["purge"]["history_list_length"] is not None
+    assert set(res["row_locks"]) >= {"waits", "time_ms"}
+
+
+def test_innodb_metrics_without_process_is_skipped_in_health(root):
+    user = "mcp_noproc"
+    with root.cursor() as c:
+        c.execute(f"DROP USER IF EXISTS '{user}'@'%'")
+        c.execute(f"CREATE USER '{user}'@'%' IDENTIFIED BY 'noproc-test-only'")
+        c.execute(f"GRANT SELECT ON *.* TO '{user}'@'%'")
+    try:
+        settings = Settings(host=HOST, port=PORT, user=user, password="noproc-test-only")
+        with open_session(settings) as s:
+            res = tools.innodb_metrics(s)
+            rep = tools.health_check(s)
+    finally:
+        with root.cursor() as c:
+            c.execute(f"DROP USER IF EXISTS '{user}'@'%'")
+    assert res["redo"]["available"] is False
+    assert any(c["check"] == "innodb.engine_status" for c in rep["skipped_checks"]), rep[
+        "skipped_checks"
+    ]
+
+
+def test_io_hotspots_sections_and_limit(monitor_settings):
+    with open_session(monitor_settings) as s:
+        res = tools.io_hotspots(s, limit=3)
+        scoped = tools.io_hotspots(s, schema="opsdb", limit=1000)
+    assert res["available"] is True, res
+    assert scoped["limit"] == 200
+    for section in (
+        res["table_io"],
+        res["file_io"]["by_event"],
+        res["file_io"]["by_instance"],
+        res["waits"],
+    ):
+        assert "available" in section
+        if section["available"]:
+            assert len(section["rows"]) <= 3
+    assert "wait_instruments" in res["diagnostics"] or "setup" in res["diagnostics"]
+    assert all(r["table_schema"] == "opsdb" for r in scoped["table_io"].get("rows", []))
