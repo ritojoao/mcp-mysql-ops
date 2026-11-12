@@ -11,11 +11,12 @@ lists them. `tests/integration/VERIFIED.json` is the ledger (module -> flavors t
 Output of `python -I scripts/verification_status.py` (a unit test keeps this block equal to it):
 
 ```text
-test_round33_integration: mysql:8.4, mariadb:11.8
+test_round33_integration: mariadb:11.8
 ```
 
-Every module except `test_round33_integration` (written in round 33; disk preflight blocked the
-run, see CHANGELOG Verified) ran on both `mysql:8.4` and `mariadb:11.8` (ledger dates 2026-11-12).
+Every module except `test_round33_integration` ran on both `mysql:8.4` and `mariadb:11.8` (ledger dates 2026-11-12).
+`test_round33_integration` (failover_readiness) passed on `mysql:8.4` on 2026-11-12; `mariadb:11.8` is
+pending because the disk preflight (3 GB free on `/c`) failed after the first run.
 `test_round31_integration` (TLS inputs, session defaults, GTID table and clone blocks) ran on both in
 round 32.
 `test_round28_integration` (osc leftovers, encryption-at-rest count, digest regression block) ran on
@@ -34,7 +35,6 @@ DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh -k test_round31_integra
 Pending at the time of writing (needs the 3 GB preflight, see Disk requirement):
 
 ```bash
-DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh -k test_round33_integration
 DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh -k test_round33_integration
 ```
 

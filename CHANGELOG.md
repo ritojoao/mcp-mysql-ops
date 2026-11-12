@@ -6,13 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-11-12
+
 ### Fixed
 
 - `tests/test_failover_privilege_matrix.py`: unit evidence for the source-side failover_readiness path (errors 1227/1064/1146 across MySQL 5.7/8.0/8.4 and MariaDB 10.6/11.8 degrade to note plus finding).
-- `test_round33_integration` errant-GTID assertion now compares the finding with the measured gap (the harness replica carries 5 bootstrap transactions on MySQL 8.4). Not yet re-run on both flavors: C: free space fell to 2.5 GB, below the 3 GB preflight, so the ledger is unchanged.
+- `test_round33_integration` errant-GTID assertion now compares the finding with the measured gap (the harness replica carries 5 bootstrap transactions on MySQL 8.4).
 - Read-only guard now also rejects `SELECT ... INTO @var` (any `INTO`) and `FOR SHARE`; a seeded
   mutation corpus (`tests/test_readonly_guard_fuzz.py`) covers write, multi-statement and
   comment-smuggled variants.
+- Read-only guard also rejects side-effect and DoS functions in SELECT (`SLEEP`, `BENCHMARK`, `LOAD_FILE`,
+  `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`, `MASTER_POS_WAIT`, `SOURCE_POS_WAIT`,
+  `WAIT_FOR_EXECUTED_GTID_SET`) when called as `NAME(`; names inside strings, comments and backtick
+  identifiers stay allowed.
+- Session unit tests (`tests/test_session_timeouts.py`): `open_session` picks `max_execution_time` (MySQL 5.7.8+/8.x) or `max_statement_time` (MariaDB 10.1.1+) plus `lock_wait_timeout`, and errors 1193/1231 on that SET do not break connect. The limit itself was already applied via `MYSQL_QUERY_TIMEOUT` (seconds); no new setting.
+
+### Changed
+
+- `rules/config.py` (1832 lines) is split into `config_memory.py`, `config_optimizer.py`, `config_plugins.py` and `config_drift.py`; `rules/schema.py` (1601 lines) into `schema_indexes.py`, `schema_columns.py`, `schema_partitions.py` and `schema_objects.py`. The original modules re-export every name, so imports are unchanged. No logic changed; `findings_config` threshold overrides also reach the moved constants.
+
+### Verified
+
+- Unit suite: 1785 passed, 110 skipped (integration skipped without a server).
+- `test_round33_integration` passed on `mysql:8.4` (5 passed, 1 skipped, 2026-11-12). `mariadb:11.8` was not run: `/c` fell to 2 GB free, below the 3 GB preflight. Pending: docs/VERIFICATION.md.
 
 ## [0.15.0] - 2026-11-12
 
@@ -702,7 +718,8 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.12.0...v0.13.0

@@ -18,6 +18,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -160,6 +161,11 @@ def apply_thresholds(thresholds: Mapping[str, float]) -> None:
         mod = importlib.import_module(module)
         _defaults.setdefault(key, getattr(mod, attr))
         setattr(mod, attr, thresholds.get(key, _defaults[key]))
+        # rules/<mod>.py re-exports names moved into rules/<mod>_<area>.py; the rule code reads the
+        # constant from the module that defines it, so set it on those siblings as well.
+        for name, sib in tuple(sys.modules.items()):
+            if name.startswith(module + "_") and sib is not None and hasattr(sib, attr):
+                setattr(sib, attr, thresholds.get(key, _defaults[key]))
 
 
 _config: FindingsConfig | None = None

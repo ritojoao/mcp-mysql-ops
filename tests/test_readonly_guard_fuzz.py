@@ -58,6 +58,14 @@ WRITES = [
     "SELECT * FROM t FOR SHARE",
     "SELECT * FROM t LOCK IN SHARE MODE",
     "SELECT GET_LOCK('a', 1)",
+    "SELECT SLEEP(5)",
+    "SELECT BENCHMARK(1000000, MD5('x'))",
+    "SELECT LOAD_FILE('/etc/passwd')",
+    "SELECT RELEASE_LOCK('a')",
+    "SELECT RELEASE_ALL_LOCKS()",
+    "SELECT MASTER_POS_WAIT('f', 1)",
+    "SELECT SOURCE_POS_WAIT('f', 1)",
+    "SELECT WAIT_FOR_EXECUTED_GTID_SET('a:1')",
     "SHOW STATUS; KILL 1",
     "WITH c AS (SELECT 1) SELECT * FROM c INTO OUTFILE '/tmp/x'",
 ]
@@ -135,6 +143,19 @@ def test_write_variants_rejected(seed: int) -> None:
             _must_reject(variant)
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT /*M!100000 SLEEP(5) */ 1",
+        "SELECT 1 /*M!100000 ; DROP TABLE t */",
+        "/*M!100000 SELECT SLEEP(5) */",
+    ],
+)
+def test_mariadb_executable_comments_rejected(sql: str) -> None:
+    # MariaDB only treats an upper-case ``M!`` as executable, so no case mutation here.
+    _must_reject(sql)
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_select_suffix_mutations_rejected(seed: int) -> None:
     """Take statements the collectors really issue and append a dangerous clause."""
@@ -177,6 +198,20 @@ def test_collector_statements_accepted_under_benign_mutation(seed: int) -> None:
                 check_read_only(variant)
             except ReadOnlyViolation as exc:
                 pytest.fail(f"{name}: {exc}: {variant[:80]!r}")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 'sleep(5)', \"benchmark(1,1)\"",
+        "SELECT `load_file(x)` FROM t",
+        "SELECT 1 /* SLEEP(5) */",
+        "SELECT 1 -- BENCHMARK(1,1)\n",
+        "SELECT 1 # RELEASE_LOCK('a')\n",
+    ],
+)
+def test_denied_function_names_in_literals_allowed(sql: str) -> None:
+    check_read_only(sql)
 
 
 def test_keyword_case_mutation_of_accepted_statements() -> None:

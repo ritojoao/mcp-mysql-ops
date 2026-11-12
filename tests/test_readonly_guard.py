@@ -27,6 +27,11 @@ ACCEPT = [
     "SELECT `into outfile` FROM t",
     "SELECT 1 -- FOR UPDATE\n",
     "SELECT 1 /* GET_LOCK */",
+    "SELECT 'SLEEP(5)'",
+    "SELECT `sleep` FROM t",
+    "SELECT 1 /* BENCHMARK(1,1) */",
+    "SELECT 1 -- LOAD_FILE('/x')\n",
+    "SELECT sleep_time FROM t",
 ]
 
 REJECT = [
@@ -42,6 +47,16 @@ REJECT = [
     "SELECT * FROM t FOR UPDATE",
     "SELECT * FROM t LOCK IN SHARE MODE",
     "SELECT GET_LOCK('a', 1)",
+    "SELECT SLEEP(10)",
+    "SELECT sleep (10)",
+    "SELECT BENCHMARK(100000000, MD5('x'))",
+    "SELECT LOAD_FILE('/etc/passwd')",
+    "SELECT RELEASE_LOCK('a')",
+    "SELECT RELEASE_ALL_LOCKS()",
+    "SELECT MASTER_POS_WAIT('f', 1)",
+    "SELECT SOURCE_POS_WAIT('f', 1)",
+    "SELECT WAIT_FOR_EXECUTED_GTID_SET('a:1')",
+    "SELECT /*M!100000 SLEEP(5) */ 1",
     "/* x */ DROP TABLE t",
     "-- x\nDELETE FROM t",
     "# x\nUPDATE t SET a=1",
