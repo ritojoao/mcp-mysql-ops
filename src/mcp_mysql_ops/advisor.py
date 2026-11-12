@@ -1445,7 +1445,50 @@ def _replication_findings(rep: dict[str, Any], skipped: list[dict[str, str]]) ->
                     )
                 )
     out += _applier_findings(rep.get("appliers"))
+    out += _errant_gtid_findings(rep.get("gtid"))
     return out
+
+
+def _errant_gtid_findings(gtid: Any) -> list[Finding]:
+    """Warning per errant GTID source on a replica; advice is text only, nothing is executed."""
+    if not isinstance(gtid, dict) or not gtid.get("applicable") or not gtid.get("errant"):
+        return []
+    out: list[Finding] = []
+    for e in gtid["errant"]:
+        if "uuid" in e:  # MySQL
+            why = _ERRANT_WHY.get(e.get("reason"), "do not come from a source")
+            who = f"uuid {e['uuid']}"
+            detail = (
+                f"{e['count']} transaction(s) under {who} (intervals {e.get('intervals')}) are "
+                f"in gtid_executed but {why}."
+            )
+        else:  # MariaDB
+            who = f"domain {e.get('domain_id')} server_id {e.get('server_id')}"
+            detail = (
+                f"gtid_binlog_pos reaches sequence {e.get('last_seq')} for {who}, written by "
+                "this server itself, and gtid_slave_pos does not account for it."
+            )
+        out.append(
+            make_finding(
+                "errant_gtid",
+                "warning",
+                "replication",
+                f"Errant GTIDs on this replica: {who}",
+                detail,
+                "Writes reached this replica directly. If it must stay a replica, inject empty "
+                "transactions with these GTIDs on the source (SET GTID_NEXT, BEGIN, COMMIT) or "
+                "rebuild the replica from a fresh backup; otherwise a failover to it loses or "
+                "conflicts with data. Verify first with GTID_SUBTRACT on the source. This server "
+                "executes nothing.",
+            )
+        )
+    return out
+
+
+_ERRANT_WHY = {
+    "own_server_uuid": "were written on this replica itself",
+    "unknown_source_uuid": "match no replication source or retrieved set",
+}
 
 
 def _applier_findings(appliers: Any) -> list[Finding]:
@@ -1785,12 +1828,17 @@ def _deadlock_findings(dl: dict[str, Any], skipped: list[dict[str, str]]) -> lis
     ]
 
 
-def _account_findings(users: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+def _account_findings(
+    users: dict[str, Any], skipped: list[dict[str, str]], info: ServerInfo | None = None
+) -> list[Finding]:
     reason = _unavailable_reason(users)
     if reason:
         skipped.append(_skipped("users", reason))
         return []
     out: list[Finding] = []
+    native: list[str] = []
+    remote_no_tls: list[str] = []
+    never_expires: list[str] = []
     for a in users.get("accounts") or []:
         if a.get("account_locked") == "Y" or a.get("is_role") == "Y":
             continue  # cannot log in
@@ -1818,7 +1866,216 @@ def _account_findings(users: dict[str, Any], skipped: list[dict[str, str]]) -> l
                     "Set a strong password or lock/drop the account.",
                 )
             )
+        if "remote_superuser" in flags:
+            no_tls = "remote_without_tls" in flags
+            via = " through a role" if a.get("superuser_via_role") else ""
+            out.append(
+                make_finding(
+                    "account_remote_superuser",
+                    "warning",
+                    "security",
+                    f"Remote superuser {who}" + (" without TLS" if no_tls else ""),
+                    f"Unlocked account with SUPER, GRANT OPTION or all global privileges{via} "
+                    "that can connect from a non-local host"
+                    + (
+                        " and is not required to use TLS (ssl_type is empty, "
+                        "require_secure_transport is OFF)."
+                        if no_tls
+                        else "."
+                    ),
+                    "Restrict the host to the administration network, require TLS "
+                    "(ALTER USER ... REQUIRE SSL) and use a role with only the needed privileges.",
+                )
+            )
+        elif "remote_without_tls" in flags:
+            remote_no_tls.append(who)
+        if "native_password" in flags:
+            native.append(who)
+        if "password_never_expires" in flags:
+            never_expires.append(who)
+    out += _grouped_account_findings(native, remote_no_tls, never_expires, info)
     return out
+
+
+def _sample(names: list[str]) -> str:
+    return ", ".join(names[:8]) + (f" and {len(names) - 8} more" if len(names) > 8 else "")
+
+
+def _grouped_account_findings(
+    native: list[str], remote_no_tls: list[str], never_expires: list[str], info: ServerInfo | None
+) -> list[Finding]:
+    out: list[Finding] = []
+    if native:
+        newer = info is not None and not info.is_mariadb and info.at_least(8, 4, 0)
+        out.append(
+            make_finding(
+                "account_native_password",
+                "warning" if newer else "info",
+                "security",
+                f"{len(native)} account(s) use mysql_native_password",
+                f"{_sample(native)}. The plugin is deprecated since MySQL 8.0.34, disabled by "
+                "default in 8.4 and removed in 9.0; the hash is also weaker than SHA-256.",
+                "Move accounts to caching_sha2_password (ALTER USER ... IDENTIFIED WITH "
+                "caching_sha2_password) after checking that every client library supports it.",
+            )
+        )
+    if remote_no_tls:
+        out.append(
+            make_finding(
+                "account_remote_without_tls",
+                "info",
+                "security",
+                f"{len(remote_no_tls)} remote account(s) do not require TLS",
+                f"{_sample(remote_no_tls)}: ssl_type is empty and require_secure_transport is OFF.",
+                "Set require_secure_transport = ON or ALTER USER ... REQUIRE SSL once clients "
+                "use TLS.",
+            )
+        )
+    if never_expires:
+        out.append(
+            make_finding(
+                "account_password_never_expires",
+                "info",
+                "security",
+                f"{len(never_expires)} account(s) have passwords that never expire",
+                f"{_sample(never_expires)}: password_lifetime is NULL and "
+                "default_password_lifetime is 0.",
+                "Set default_password_lifetime or per-account PASSWORD EXPIRE INTERVAL if your "
+                "policy requires rotation (service accounts are often exempt).",
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Upgrade readiness (5.7 -> 8.0 -> 8.4 -> 9.0). Rules are data; tools.upgrade_check runs them.
+
+UPGRADE_ORDER = ("5.7", "8.0", "8.4", "9.0")
+UPGRADE_TARGETS = UPGRADE_ORDER[1:]
+UPGRADE_MIN_VERSION = (5, 7)
+
+# (variable, kind, default, note). kind "removed": the server refuses to start with it in a
+# config file (critical). kind "deprecated": still works, plan to drop it (info).
+UPGRADE_VARIABLES: dict[tuple[str, str], tuple[tuple[str, str, str, str], ...]] = {
+    ("5.7", "8.0"): (
+        ("query_cache_type", "removed", "OFF", "the query cache is gone in 8.0"),
+        ("query_cache_size", "removed", "1048576", "the query cache is gone in 8.0"),
+        ("query_cache_limit", "removed", "1048576", "the query cache is gone in 8.0"),
+        ("query_cache_min_res_unit", "removed", "4096", "the query cache is gone in 8.0"),
+        ("query_cache_wlock_invalidate", "removed", "OFF", "the query cache is gone in 8.0"),
+        ("innodb_file_format", "removed", "Barracuda", "only Barracuda exists in 8.0"),
+        ("innodb_file_format_max", "removed", "Barracuda", "only Barracuda exists in 8.0"),
+        ("innodb_file_format_check", "removed", "ON", "only Barracuda exists in 8.0"),
+        ("innodb_large_prefix", "removed", "ON", "large prefixes are always on in 8.0"),
+        ("innodb_support_xa", "removed", "ON", "XA support is always on in 8.0"),
+        ("innodb_locks_unsafe_for_binlog", "removed", "OFF", "removed in 8.0"),
+        ("sync_frm", "removed", "ON", "no .frm files in 8.0"),
+        ("log_warnings", "removed", "2", "use log_error_verbosity in 8.0"),
+        ("old_passwords", "removed", "0", "pre-4.1 hashing is gone"),
+        ("secure_auth", "removed", "ON", "always on in 8.0"),
+        ("show_compatibility_56", "removed", "OFF", "removed in 8.0"),
+        ("max_tmp_tables", "removed", "32", "removed in 8.0"),
+        ("tx_isolation", "removed", "REPEATABLE-READ", "renamed transaction_isolation"),
+        ("tx_read_only", "removed", "OFF", "renamed transaction_read_only"),
+        ("expire_logs_days", "deprecated", "0", "use binlog_expire_logs_seconds"),
+    ),
+    ("8.0", "8.4"): (
+        (
+            "default_authentication_plugin",
+            "removed",
+            "caching_sha2_password",
+            "use authentication_policy",
+        ),
+        ("master_info_repository", "removed", "TABLE", "only TABLE exists in 8.4"),
+        ("relay_log_info_repository", "removed", "TABLE", "only TABLE exists in 8.4"),
+        ("expire_logs_days", "removed", "0", "use binlog_expire_logs_seconds"),
+        ("binlog_transaction_dependency_tracking", "removed", "COMMIT_ORDER", "removed in 8.4"),
+        ("transaction_write_set_extraction", "removed", "XXHASH64", "always XXHASH64 in 8.4"),
+        ("avoid_temporal_upgrade", "removed", "OFF", "removed in 8.4"),
+        ("show_old_temporals", "removed", "OFF", "removed in 8.4"),
+        ("log_bin_use_v1_row_events", "removed", "OFF", "removed in 8.4"),
+        ("innodb_log_file_size", "deprecated", "", "use innodb_redo_log_capacity (8.0.30+)"),
+        ("innodb_log_files_in_group", "deprecated", "", "use innodb_redo_log_capacity (8.0.30+)"),
+    ),
+    ("8.4", "9.0"): (),
+}
+# innodb_log_file_size has no useful default to compare; only variables_info decides it.
+UPGRADE_SOURCE_ONLY = frozenset({"innodb_log_file_size", "innodb_log_files_in_group"})
+
+UPGRADE_REMOVED_SQL_MODES: dict[tuple[str, str], tuple[str, ...]] = {
+    ("5.7", "8.0"): (
+        "NO_AUTO_CREATE_USER",
+        "DB2",
+        "MSSQL",
+        "MYSQL323",
+        "MYSQL40",
+        "ORACLE",
+        "POSTGRESQL",
+        "NO_FIELD_OPTIONS",
+        "NO_KEY_OPTIONS",
+        "NO_TABLE_OPTIONS",
+    ),
+}
+
+# Words that became reserved in the step; an unquoted identifier with this name stops parsing.
+UPGRADE_RESERVED_WORDS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("5.7", "8.0"): (
+        "ARRAY", "CUBE", "CUME_DIST", "DENSE_RANK", "EMPTY", "EXCEPT", "FIRST_VALUE",
+        "FUNCTION", "GROUPING", "GROUPS", "JSON_TABLE", "LAG", "LAST_VALUE", "LATERAL",
+        "LEAD", "MEMBER", "NTH_VALUE", "NTILE", "OF", "OVER", "PERCENT_RANK", "RANK",
+        "RECURSIVE", "ROW", "ROWS", "ROW_NUMBER", "SYSTEM", "WINDOW", "OPTIMIZER_COSTS",
+    ),
+    ("8.0", "8.4"): ("MANUAL", "PARALLEL", "QUALIFY", "TABLESAMPLE"),
+    ("8.4", "9.0"): (),
+}  # fmt: skip
+
+# Severity of the mysql_native_password finding per target.
+UPGRADE_NATIVE_PASSWORD_SEVERITY = {"8.0": None, "8.4": "warning", "9.0": "critical"}
+
+
+def upgrade_current(version: tuple[int, int, int]) -> str:
+    """Upgrade family of a MySQL version: 5.7, 8.0 (8.0-8.3), 8.4 (8.4-8.x) or 9.0 (9+)."""
+    major_minor = (version[0], version[1])
+    if major_minor < UPGRADE_MIN_VERSION:
+        raise ValueError(
+            f"upgrade_check supports MySQL 5.7 and later, not {version[0]}.{version[1]}"
+        )
+    current = UPGRADE_ORDER[0]
+    for key in UPGRADE_ORDER:
+        major, minor = (int(x) for x in key.split("."))
+        if major_minor >= (major, minor):
+            current = key
+    return current
+
+
+def upgrade_path(version: tuple[int, int, int], target: str | None) -> list[tuple[str, str]]:
+    """Version steps from the server to ``target`` (default: the next one). Raises ValueError."""
+    current = upgrade_current(version)
+    if target is None:
+        i = UPGRADE_ORDER.index(current)
+        if i + 1 >= len(UPGRADE_ORDER):
+            raise ValueError(f"no later upgrade target than {current}")
+        target = UPGRADE_ORDER[i + 1]
+    if target not in UPGRADE_TARGETS:
+        raise ValueError(f"unknown target {target!r}; valid targets: {', '.join(UPGRADE_TARGETS)}")
+    if UPGRADE_ORDER.index(target) <= UPGRADE_ORDER.index(current):
+        raise ValueError(f"target {target} is not newer than the server ({current} family)")
+    lo, hi = UPGRADE_ORDER.index(current), UPGRADE_ORDER.index(target)
+    return [(UPGRADE_ORDER[i], UPGRADE_ORDER[i + 1]) for i in range(lo, hi)]
+
+
+def upgrade_finding(
+    id: str, severity: str, title: str, evidence: Any, advice: str
+) -> dict[str, Any]:
+    if severity not in _RANK:
+        raise ValueError(f"unknown severity {severity!r}")
+    return {
+        "id": id,
+        "severity": severity,
+        "title": title,
+        "evidence": evidence,
+        "advice": advice,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2498,7 +2755,7 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
     if inputs.get("deadlock") is not None:
         findings += _deadlock_findings(inputs["deadlock"], skipped)
     if inputs.get("users") is not None:
-        findings += _account_findings(inputs["users"], skipped)
+        findings += _account_findings(inputs["users"], skipped, inputs.get("info"))
     if inputs.get("cluster") is not None:
         findings += cluster_findings(inputs["cluster"], skipped)
     if inputs.get("access") is not None:

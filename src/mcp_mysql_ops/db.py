@@ -80,6 +80,7 @@ class Settings:
     ssl_mode: str | None = None
     connect_timeout: int = 10
     query_timeout: int = 30
+    redact_sql: bool = True  # MYSQL_REDACT_SQL: replace literals in raw statement text
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -114,6 +115,7 @@ class Settings:
             ssl_mode=mode_raw or None,
             connect_timeout=_env_int(e, "MYSQL_CONNECT_TIMEOUT", 10),
             query_timeout=_env_int(e, "MYSQL_QUERY_TIMEOUT", 30),
+            redact_sql=_env_bool(e, "MYSQL_REDACT_SQL") is not False,
         )
 
     def ssl_kwargs(self) -> dict[str, Any]:
@@ -169,9 +171,12 @@ def _clean_row(row: dict[str, Any]) -> dict[str, Any]:
 class Session:
     """One connection, read-only transaction mode, statement timeout applied."""
 
-    def __init__(self, conn: pymysql.connections.Connection, info: ServerInfo):
+    def __init__(
+        self, conn: pymysql.connections.Connection, info: ServerInfo, redact_sql: bool = True
+    ):
         self.conn = conn
         self.info = info
+        self.redact_sql = redact_sql
 
     def all(self, sql: str, args: Sequence[Any] | None = None) -> list[dict[str, Any]]:
         with self.conn.cursor(pymysql.cursors.DictCursor) as cur:
@@ -256,7 +261,7 @@ def open_session(settings: Settings) -> Iterator[Session]:
             cur.execute("SELECT VERSION(), @@version_comment")
             version, comment = cur.fetchone()
         info = parse_version(str(version), str(comment or ""))
-        session = Session(conn, info)
+        session = Session(conn, info, settings.redact_sql)
         # Defence in depth: tools only issue SELECT/SHOW, but make any write fail.
         session.try_set("SET SESSION TRANSACTION READ ONLY")
         session.try_set(info.statement_timeout_sql(settings.query_timeout))

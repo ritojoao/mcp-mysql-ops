@@ -36,6 +36,7 @@ EXPECTED = {
     "index_advice",
     "session_detail",
     "table_detail",
+    "upgrade_check",
 }
 
 
@@ -44,7 +45,7 @@ async def test_tools_registered_read_only():
         listed = await client.list_tools()
     names = {t.name for t in listed}
     assert names == EXPECTED
-    assert len(listed) == len(EXPECTED) == 30
+    assert len(listed) == len(EXPECTED) == 31
     for t in listed:
         assert (
             t.annotations is not None and getattr(t.annotations, "read_only_hint", None) is True
@@ -169,3 +170,61 @@ async def test_http_app_requires_bearer_token(monkeypatch):
     assert missing.status_code == 401
     assert wrong.status_code == 401
     assert ok.status_code == 200
+
+
+# --- MCP_ENABLED_TOOLS / MCP_DISABLED_TOOLS --------------------------------------------------
+
+
+@pytest.fixture
+def restore_tools():
+    components = dict(server.mcp.local_provider._components)
+    removed = set(server._REMOVED)
+    yield
+    server.mcp.local_provider._components.clear()
+    server.mcp.local_provider._components.update(components)
+    server._REMOVED.clear()
+    server._REMOVED.update(removed)
+
+
+async def _names() -> set[str]:
+    async with Client(mcp) as client:
+        return {t.name for t in await client.list_tools()}
+
+
+async def test_default_exposes_every_tool():
+    assert server.apply_tool_filter("", "") == []
+    assert await _names() == EXPECTED
+
+
+async def test_disable_list_and_group_shortcut(restore_tools):
+    dropped = server.apply_tool_filter(None, "sensitive,table_detail")
+    assert set(dropped) == set(server.TOOL_GROUPS["sensitive"]) | {"table_detail"}
+    assert await _names() == EXPECTED - set(dropped)
+
+
+async def test_enable_list_keeps_only_named_tools(restore_tools):
+    server.apply_tool_filter("health_check, server_info", None)
+    assert await _names() == {"health_check", "server_info"}
+
+
+async def test_prompts_stay_and_mention_removed_tools(restore_tools):
+    server.apply_tool_filter(None, "error_log")
+    assert "Tools disabled on this deployment: error_log" in server.replication_lag()
+
+
+def test_unknown_name_raises_with_valid_names(restore_tools):
+    with pytest.raises(ValueError, match="unknown tool.*nope.*Valid tools:.*health_check"):
+        server.apply_tool_filter(None, "nope")
+    assert server._REMOVED == set()
+
+
+def test_setting_both_is_an_error(restore_tools):
+    with pytest.raises(ValueError, match="only one"):
+        server.apply_tool_filter("health_check", "users")
+
+
+def test_main_exits_2_on_unknown_tool(monkeypatch, restore_tools):
+    monkeypatch.setattr(server, "get_settings", lambda: None)
+    with pytest.raises(SystemExit) as exc:
+        server.main(["--disable-tools", "nope"])
+    assert exc.value.code == 2

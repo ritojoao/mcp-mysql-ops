@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `MYSQL_REDACT_SQL` (default on): literals in every returned SQL text (processlist, sessions, lock waits, transactions, deadlocks, digests, plans) are replaced by `?` and comments dropped (`redact_sql`).
+- Errant GTID detection in `replication_status` and `health_check` (`parse_gtid_set`, tagged GTIDs of 8.4, MariaDB `gtid_binlog_pos` vs `gtid_slave_pos`), new `gtid` section and advisor warning `errant_gtid`. Unit tests cover it; the integration test (`tests/integration/test_round7_integration.py`) was written but not run because the Docker disk budget (5 GiB free) was not available.
+- `upgrade_check(target)`: read-only readiness for 5.7 to 8.0, 8.0 to 8.4 and 8.4 to 9.0 with rules as data in `advisor.py`, findings (severity, evidence, advice) and `skipped_checks`. MariaDB reports `unsupported_target`.
+- Account review in `users` and the advisor: `native_password`, `remote_superuser`, `remote_without_tls`, `password_never_expires` flags and transitive role expansion on MySQL 8.0+ (cycle-safe, no secret columns selected).
+- `MCP_ENABLED_TOOLS` / `MCP_DISABLED_TOOLS` and `--enable-tools` / `--disable-tools`, with the `sensitive` group. Unknown names exit 2, both lists together is an error. Prompts stay and name the disabled tools.
 - `lock_waits`: `blocking_tree` with root blockers, direct and transitive waiter counts, longest
   wait and idle-in-transaction detection (`build_blocking_tree`, pure). `health_check` raises a
   critical `idle_transaction_blocking` finding and a warning when one root blocks 5 or more

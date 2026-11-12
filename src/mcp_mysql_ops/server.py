@@ -7,7 +7,7 @@ import ipaddress
 import logging
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
 import pymysql
@@ -29,7 +29,8 @@ mcp = FastMCP(
         "Start with health_check: one ranked report (critical/warning/info) across status, "
         "configuration, replication, transactions, locks and accounts; checks the account "
         "cannot run are listed in skipped_checks. Then drill down: server_info, server_status, "
-        "config_review; processlist, lock_waits, session_detail (one thread) and "
+        "config_review, upgrade_check (readiness for the next MySQL version); "
+        "processlist, lock_waits, session_detail (one thread) and "
         "long_transactions for incidents; "
         "top_queries, query_review (ranked digest-level findings), explain_digest and "
         "index_advice (candidate indexes) for slow workload; deadlock_analysis for the latest "
@@ -83,6 +84,15 @@ def health_check() -> dict[str, Any]:
     configuration, replication, long transactions, lock waits and risky accounts.
     Checks that need privileges or views the account lacks are listed in skipped_checks."""
     return run(tools.health_check)
+
+
+@_tool
+def upgrade_check(target: str | None = None) -> dict[str, Any]:
+    """Read-only upgrade readiness for MySQL 5.7 to 8.0, 8.0 to 8.4 and 8.4 to 9.0. target is
+    8.0, 8.4 or 9.0 (default: the next version after the server's). Reports removed variables
+    and sql_modes, mysql_native_password accounts, utf8mb3, deprecated column types, new
+    reserved words and non-InnoDB partitions; checks it cannot run are in skipped_checks."""
+    return run(tools.upgrade_check, target)
 
 
 @_tool
@@ -367,6 +377,19 @@ READ_ONLY_NOTE = (
 )
 
 
+_REMOVED: set[str] = set()
+
+
+def _note() -> str:
+    """READ_ONLY_NOTE plus, when tools were disabled, which ones the prompt steps must skip."""
+    if not _REMOVED:
+        return READ_ONLY_NOTE
+    return (
+        f"{READ_ONLY_NOTE} Tools disabled on this deployment: {', '.join(sorted(_REMOVED))}. "
+        "Skip any step that calls them and say which evidence is therefore missing."
+    )
+
+
 @mcp.prompt
 def triage_overview() -> str:
     """First look at a MySQL/MariaDB server: ranked findings, then the area that needs attention."""
@@ -380,7 +403,7 @@ def triage_overview() -> str:
         "deadlock_analysis, access_check.\n"
         "3. Report: what is wrong, the evidence from the tool output, how sure you are, and "
         "what to check next.\n"
-        f"{READ_ONLY_NOTE}"
+        f"{_note()}"
     )
 
 
@@ -399,7 +422,7 @@ def slow_query_investigation(schema: str | None = None) -> str:
         "4. Check schema_review and unused_indexes before suggesting a new index, in case an "
         "existing one is redundant or unused.\n"
         "5. Report per digest: symptom, plan evidence, proposed change, risk.\n"
-        f"{READ_ONLY_NOTE}"
+        f"{_note()}"
     )
 
 
@@ -422,7 +445,7 @@ def replication_lag(channel: str | None = None) -> str:
         "4. Call error_log for recent replication errors.\n"
         "5. Conclude whether the cause is source write volume, a single large or slow "
         "transaction, replica I/O or CPU, or a blocked applier, with the evidence.\n"
-        f"{READ_ONLY_NOTE}"
+        f"{_note()}"
     )
 
 
@@ -442,7 +465,7 @@ def lock_contention() -> str:
         "4. Report the blocker, the victim, the tables and index involved, and a remedy such as "
         "consistent row ordering, shorter transactions or a missing index, for the "
         "application owner to apply.\n"
-        f"{READ_ONLY_NOTE}"
+        f"{_note()}"
     )
 
 
@@ -460,6 +483,60 @@ def build_auth(token: str) -> StaticTokenVerifier:
     return StaticTokenVerifier({token: {"client_id": "mcp-mysql-ops", "scopes": []}})
 
 
+TOOL_GROUPS = {
+    "sensitive": ("users", "session_detail", "processlist", "error_log", "explain_digest"),
+}
+
+
+def tool_names() -> list[str]:
+    return sorted(
+        k[5:].split("@")[0] for k in mcp.local_provider._components if k.startswith("tool:")
+    )
+
+
+def resolve_tool_list(spec: str, valid: Sequence[str], label: str) -> set[str]:
+    """Comma list of tool names and group names to a set of tool names; unknown -> ValueError."""
+    out: set[str] = set()
+    unknown: list[str] = []
+    for item in (x.strip() for x in spec.split(",")):
+        if not item:
+            continue
+        if item in TOOL_GROUPS:
+            out.update(n for n in TOOL_GROUPS[item] if n in valid)
+        elif item in valid:
+            out.add(item)
+        else:
+            unknown.append(item)
+    if unknown:
+        raise ValueError(
+            f"{label}: unknown tool(s) {', '.join(unknown)}. Valid tools: "
+            f"{', '.join(sorted(valid))}. Groups: {', '.join(sorted(TOOL_GROUPS))}"
+        )
+    return out
+
+
+def apply_tool_filter(enabled: str | None, disabled: str | None) -> list[str]:
+    """Remove tools not allowed by MCP_ENABLED_TOOLS / MCP_DISABLED_TOOLS; returns removed names.
+
+    Raises ValueError for unknown names or when both are set. Prompts stay registered and
+    mention the removed tools (see _note).
+    """
+    if enabled and disabled:
+        raise ValueError("set only one of MCP_ENABLED_TOOLS and MCP_DISABLED_TOOLS, not both")
+    valid = tool_names()
+    if enabled:
+        keep = resolve_tool_list(enabled, valid, "enabled tools")
+        drop = [n for n in valid if n not in keep]
+    elif disabled:
+        drop = sorted(resolve_tool_list(disabled, valid, "disabled tools"))
+    else:
+        return []
+    for name in drop:
+        mcp.local_provider.remove_tool(name)
+    _REMOVED.update(drop)
+    return drop
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="mcp-mysql-ops", description=__doc__)
     parser.add_argument(
@@ -475,6 +552,16 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="allow HTTP on a non-loopback address without MCP_AUTH_TOKEN (not recommended)",
     )
+    parser.add_argument(
+        "--enable-tools",
+        default=os.environ.get("MCP_ENABLED_TOOLS", ""),
+        help="comma list of tools (or groups: sensitive) to expose; all others are removed",
+    )
+    parser.add_argument(
+        "--disable-tools",
+        default=os.environ.get("MCP_DISABLED_TOOLS", ""),
+        help="comma list of tools (or groups: sensitive) to remove",
+    )
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
     logging.basicConfig(level=args.log_level.upper())
@@ -483,6 +570,12 @@ def main(argv: list[str] | None = None) -> None:
         get_settings()
     except ConfigError as exc:
         print(f"mcp-mysql-ops: configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+
+    try:
+        apply_tool_filter(args.enable_tools, args.disable_tools)
+    except ValueError as exc:
+        print(f"mcp-mysql-ops: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
 
     if args.transport == "http":

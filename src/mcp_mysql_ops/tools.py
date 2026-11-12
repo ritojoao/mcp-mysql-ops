@@ -9,14 +9,14 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
 import pymysql
 
 from . import advisor
-from .compat import normalize_replication_key
+from .compat import ServerInfo, normalize_replication_key
 from .db import Session
 
 SYSTEM_SCHEMAS = ("mysql", "information_schema", "performance_schema", "sys")
@@ -363,7 +363,7 @@ def processlist(
             LIMIT %s""",
         args,
     )
-    return {"count": len(rows), "sessions": rows}
+    return {"count": len(rows), "sessions": _rd_rows(s, rows, "query")}
 
 
 def connection_summary(s: Session) -> dict[str, Any]:
@@ -409,7 +409,11 @@ def long_transactions(s: Session, min_seconds: int = 60, limit: int = 50) -> dic
         hll = _history_list_length(s)
     except pymysql.err.MySQLError:
         pass
-    return {"count": len(rows), "history_list_length": hll, "transactions": rows}
+    return {
+        "count": len(rows),
+        "history_list_length": hll,
+        "transactions": _rd_rows(s, rows, "query"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -507,7 +511,7 @@ def lock_waits(s: Session, limit: int = 50) -> dict[str, Any]:
     sql = _PS_LOCK_WAITS if source == "performance_schema" else _IS_LOCK_WAITS
     row_waits: Any
     try:
-        row_waits = s.all(sql, [limit])
+        row_waits = _rd_rows(s, s.all(sql, [limit]), "waiting_query", "blocking_query")
     except pymysql.err.MySQLError as exc:
         row_waits = _unavailable(f"{source} lock views not readable: {exc.args[-1]}")
 
@@ -516,7 +520,7 @@ def lock_waits(s: Session, limit: int = 50) -> dict[str, Any]:
         mdl = _unavailable("performance_schema is OFF")
     else:
         try:
-            mdl = s.all(_MDL_WAITS, [limit])
+            mdl = _rd_rows(s, s.all(_MDL_WAITS, [limit]), "query")
         except pymysql.err.MySQLError as exc:
             mdl = _unavailable(f"metadata_locks not readable: {exc.args[-1]}")
         else:
@@ -753,10 +757,12 @@ def binlog_files(s: Session) -> dict[str, Any]:
 def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
     result: dict[str, Any] = {"flavor": s.info.flavor, "version": s.info.version_str}
     errors: dict[str, str] = {}
+    all_channels: list[dict[str, Any]] = []
 
     try:
         used, rows = s.first_supported(s.info.replica_status_sql())
         channels = [normalize_replica_row(r) for r in rows]
+        all_channels = channels
         result["replica"] = {
             "statement": used,
             "is_replica": bool(channels),
@@ -818,6 +824,9 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
             "innodb_flush_log_at_trx_commit",
             "rpl_semi_sync_source_enabled",
             "rpl_semi_sync_master_enabled",
+            "server_uuid",
+            "gtid_slave_pos",
+            "gtid_binlog_pos",
             "relay_log_recovery",
             "binlog_row_image",
             "log_replica_updates",
@@ -828,9 +837,190 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
             "slave_preserve_commit_order",
         ]
     )
+    result["gtid"] = gtid_status(s.info, all_channels, result["variables"])
     if errors:
         result["errors"] = errors
     return result
+
+
+# ---------------------------------------------------------------------------
+# Errant GTIDs (replicas)
+
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_INTERVAL_RE = re.compile(r"^(\d+)(?:-(\d+))?$")
+_GTID_TAG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
+_MARIADB_GTID_RE = re.compile(r"^(\d+)-(\d+)-(\d+)$")
+ERRANT_GTID_LIMIT = 20  # uuids listed in the report
+
+
+def parse_gtid_set(text: str | None) -> dict[str, list[tuple[int, int]]]:
+    """Parse a MySQL GTID set into ``{uuid: [(first, last), ...]}`` (pure).
+
+    Accepts ``uuid:1-5:7:10-12,uuid2:1-3``, newlines and spaces between entries, and the 8.4
+    tagged form ``uuid:tag:1-5``; tags are dropped and their intervals merged under the uuid.
+    Intervals come back sorted and merged. Raises ValueError on a malformed entry.
+    """
+    out: dict[str, list[tuple[int, int]]] = {}
+    for entry in re.sub(r"\s+", "", text or "").split(","):
+        if not entry:
+            continue
+        uuid, *parts = entry.split(":")
+        uuid = uuid.lower()
+        if not _UUID_RE.match(uuid) or not parts:
+            raise ValueError(f"malformed GTID set entry: {entry[:60]!r}")
+        found = out.setdefault(uuid, [])
+        for part in parts:
+            m = _INTERVAL_RE.match(part)
+            if m is None:
+                if _GTID_TAG_RE.match(part):
+                    continue  # tag
+                raise ValueError(f"malformed GTID interval: {part[:30]!r}")
+            lo = int(m.group(1))
+            hi = int(m.group(2)) if m.group(2) else lo
+            if hi < lo:
+                raise ValueError(f"malformed GTID interval: {part[:30]!r}")
+            found.append((lo, hi))
+    for uuid, spans in out.items():
+        merged: list[tuple[int, int]] = []
+        for lo, hi in sorted(spans):
+            if merged and lo <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        out[uuid] = merged
+    return out
+
+
+def gtid_count(intervals: Sequence[tuple[int, int]]) -> int:
+    return sum(hi - lo + 1 for lo, hi in intervals)
+
+
+def _fmt_intervals(intervals: Sequence[tuple[int, int]]) -> str:
+    return ":".join(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in intervals)
+
+
+def parse_mariadb_gtid_pos(text: str | None) -> list[tuple[int, int, int]]:
+    """MariaDB ``gtid_binlog_pos`` / ``gtid_slave_pos`` as [(domain, server_id, seq)] (pure)."""
+    out: list[tuple[int, int, int]] = []
+    for item in (text or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        m = _MARIADB_GTID_RE.match(item)
+        if m is None:
+            raise ValueError(f"malformed MariaDB GTID: {item[:40]!r}")
+        out.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+    return out
+
+
+def gtid_status(
+    info: ServerInfo, channels: Sequence[dict[str, Any]], variables: dict[str, Any]
+) -> dict[str, Any]:
+    """Errant-transaction report for a replica (pure; inputs are already fetched).
+
+    MySQL (gtid_mode=ON): GTIDs in gtid_executed whose uuid is this server's own uuid, or that
+    match no channel source and no uuid in any Retrieved_Gtid_Set (chained topologies relay
+    the upstream uuids there), are errant. MariaDB: entries of gtid_binlog_pos whose
+    server_id is this server's own and that gtid_slave_pos does not cover.
+    A server without replication channels is skipped.
+    """
+    if not channels:
+        return {"applicable": False, "reason": "not a replica (no replication channels)"}
+    if info.is_mariadb:
+        return _mariadb_gtid_status(variables)
+    if str(variables.get("gtid_mode", "")).upper() != "ON":
+        return {
+            "applicable": False,
+            "reason": f"gtid_mode is {variables.get('gtid_mode') or 'unknown'}, not ON",
+        }
+    own = str(variables.get("server_uuid") or "").lower()
+    if not own or "gtid_executed" not in variables:
+        return {"applicable": False, "reason": "gtid_executed or server_uuid not readable"}
+    try:
+        executed = parse_gtid_set(variables.get("gtid_executed"))
+        retrieved: dict[str, list[tuple[int, int]]] = {}
+        for ch in channels:
+            full = ch.get("raw") or ch.get("summary") or {}
+            for uuid, spans in parse_gtid_set(full.get("Retrieved_Gtid_Set")).items():
+                retrieved.setdefault(uuid, []).extend(spans)
+    except ValueError as exc:
+        return {"applicable": False, "reason": f"GTID set not parseable: {exc}"}
+    sources: list[str] = []
+    for ch in channels:
+        full = ch.get("raw") or ch.get("summary") or {}
+        uuid = str(full.get("Source_UUID") or "").lower()
+        if uuid and uuid not in sources:
+            sources.append(uuid)
+    errant: list[dict[str, Any]] = []
+    for uuid, spans in executed.items():
+        if uuid == own:
+            reason = "own_server_uuid"
+        elif uuid in sources or uuid in retrieved:
+            continue
+        else:
+            reason = "unknown_source_uuid"
+        errant.append(
+            {
+                "uuid": uuid,
+                "count": gtid_count(spans),
+                "intervals": _fmt_intervals(spans),
+                "reason": reason,
+            }
+        )
+    errant.sort(key=lambda e: -e["count"])
+    return {
+        "applicable": True,
+        "method": "gtid_executed",
+        "server_uuid": own,
+        "executed_uuids": sorted(executed),
+        "source_uuids": sources,
+        "retrieved_uuids": sorted(retrieved),
+        "errant": errant[:ERRANT_GTID_LIMIT],
+        "errant_count": sum(e["count"] for e in errant),
+        "note": (
+            "Transactions under this server's own uuid are only errant when they are missing on "
+            "the source (a former primary legitimately has its own uuid in gtid_executed). "
+            "Compare with GTID_SUBTRACT on the source before acting; nothing is executed here."
+        ),
+    }
+
+
+def _mariadb_gtid_status(variables: dict[str, Any]) -> dict[str, Any]:
+    if "gtid_binlog_pos" not in variables or "server_id" not in variables:
+        return {"applicable": False, "reason": "gtid_binlog_pos or server_id not readable"}
+    try:
+        own = int(_num(variables["server_id"]))
+        binlog = parse_mariadb_gtid_pos(variables.get("gtid_binlog_pos"))
+        slave = parse_mariadb_gtid_pos(variables.get("gtid_slave_pos"))
+    except ValueError as exc:
+        return {"applicable": False, "reason": f"GTID position not parseable: {exc}"}
+    if not binlog:
+        return {"applicable": False, "reason": "gtid_binlog_pos is empty (no local binlog GTIDs)"}
+    covered = {(d, sid): seq for d, sid, seq in slave}
+    errant = [
+        {
+            "domain_id": d,
+            "server_id": sid,
+            "last_seq": seq,
+            "slave_pos_seq": covered.get((d, sid)),
+            "reason": "own_server_id_in_gtid_binlog_pos",
+        }
+        for d, sid, seq in binlog
+        if sid == own and covered.get((d, sid), 0) < seq
+    ]
+    return {
+        "applicable": True,
+        "method": "gtid_binlog_pos_vs_gtid_slave_pos",
+        "server_id": own,
+        "binlog_pos_domains": sorted({d for d, _, _ in binlog}),
+        "slave_pos_domains": sorted({d for d, _, _ in slave}),
+        "errant": errant[:ERRANT_GTID_LIMIT],
+        "errant_count": len(errant),
+        "note": (
+            "MariaDB GTIDs written here (server_id equal to this server's) that gtid_slave_pos "
+            "does not account for; the count is the number of domains, not transactions."
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1242,6 +1432,32 @@ def deadlock_age_seconds(timestamp: str | None, now: datetime | str | None) -> i
         return None
 
 
+def redact_deadlock(latest: dict[str, Any]) -> dict[str, Any]:
+    """Copy of a parse_deadlock result without literals (statements, record dumps, raw text)."""
+    out = dict(latest)
+    if "raw" in out:
+        out["raw"] = REDACTED_UNPARSEABLE  # unparsed text cannot be scrubbed reliably
+    txs = []
+    for tx in out.get("transactions") or []:
+        tx = dict(tx)
+        tx["query"] = redact_sql(tx.get("query"))
+        for key in ("holds", "waits_for"):
+            val = tx.get(key)
+            if isinstance(val, list):
+                tx[key] = [_no_record(x) for x in val]
+            elif isinstance(val, dict):
+                tx[key] = _no_record(val)
+        txs.append(tx)
+    if "transactions" in out:
+        out["transactions"] = txs
+    return out
+
+
+def _no_record(lock: dict[str, Any]) -> dict[str, Any]:
+    """Record hex dumps carry row values; keep the lock, drop the dump."""
+    return {**lock, "record": None} if lock.get("record") else lock
+
+
 def deadlock_analysis(s: Session) -> dict[str, Any]:
     """Structured LATEST DETECTED DEADLOCK plus the deadlock counter and print_all setting."""
     try:
@@ -1254,6 +1470,8 @@ def deadlock_analysis(s: Session) -> dict[str, Any]:
             )
         raise
     latest = parse_deadlock((row or {}).get("Status", "") or "")
+    if getattr(s, "redact_sql", True):
+        latest = redact_deadlock(latest)
     status = s.status(["Innodb_deadlocks"])  # MariaDB counter; MySQL uses INNODB_METRICS
     if "Innodb_deadlocks" in status:
         count: int | None = int(_num(status["Innodb_deadlocks"]))
@@ -1785,17 +2003,20 @@ def users(s: Session) -> dict[str, Any]:
     ]
     if not cols:
         return _unavailable("cannot read mysql.user columns (needs SELECT on mysql.user)")
-    keep = [
+    shown = [
         c
         for c in cols
         if c.lower() not in _SECRET_COLUMNS
         and (
             c in ("User", "Host", "plugin", "account_locked", "password_expired", "is_role")
-            or c in ("password_last_changed", "password_lifetime", "max_connections")
+            or c in ("password_last_changed", "password_lifetime", "max_connections", "ssl_type")
             or c in ("Super_priv", "Grant_priv", "File_priv", "Shutdown_priv", "Process_priv")
             or c in ("Repl_slave_priv", "Create_user_priv")
         )
     ]
+    # every *_priv flag is read to tell "all global privileges"; none is echoed unless in `shown`
+    privs = [c for c in cols if c.endswith("_priv") and c not in shown]
+    keep = shown + privs
     select = ", ".join(f"`{c}`" for c in keep)
     empty_pw = (
         "(authentication_string = '' AND plugin IN "
@@ -1814,9 +2035,59 @@ def users(s: Session) -> dict[str, Any]:
         )
     except pymysql.err.MySQLError as exc:
         return _unavailable(f"mysql.user not readable: {exc.args[-1]}")
+    own_privs = {
+        (r.get("User"), r.get("Host")): _priv_state(r, [c for c in cols if c.endswith("_priv")])
+        for r in rows
+    }
+    roles = _role_expansion(s, cols)
+    lazy: dict[str, Any] = {}
+
+    def secure_transport() -> bool | None:  # read once, only if an account needs it
+        if "tls" not in lazy:
+            lazy["tls"] = _secure_transport(s)
+        return lazy["tls"]  # type: ignore[no-any-return]
+
+    def default_lifetime() -> int | None:
+        if "life" not in lazy:
+            lazy["life"] = _default_password_lifetime(s)
+        return lazy["life"]  # type: ignore[no-any-return]
+
     accounts = []
     for r in rows:
+        acct = (r.get("User"), r.get("Host"))
+        priv_state = own_privs[acct]
+        for c in privs:
+            r.pop(c, None)
         flags = []
+        if r.get("plugin") == "mysql_native_password":
+            flags.append("native_password")
+        via = roles["by_account"].get(acct, [])
+        inherited = {"superuser": False, "grant": False}
+        for ru in via:
+            st = own_privs.get(ru)
+            if st:
+                inherited["superuser"] |= st["superuser"]
+                inherited["grant"] |= st["grant"]
+        locked = r.get("account_locked") == "Y" or r.get("is_role") == "Y"
+        remote = str(r.get("Host")) not in LOCAL_HOSTS
+        if not locked and remote and (priv_state["superuser"] or inherited["superuser"]):
+            flags.append("remote_superuser")
+        if not locked and remote and r.get("ssl_type") == "" and secure_transport() is False:
+            flags.append("remote_without_tls")
+        if (
+            not locked
+            and "password_lifetime" in r
+            and r["password_lifetime"] is None
+            and default_lifetime() == 0
+        ):
+            flags.append("password_never_expires")
+        defaults = roles.get("default_roles") or set()
+        acct_defaults = [f"'{ru}'@'{rh}'" for u, h, ru, rh in sorted(defaults) if (u, h) == acct]
+        if acct_defaults:
+            r["default_roles"] = acct_defaults
+        if via:
+            r["roles"] = [f"'{u}'@'{h}'" for u, h in via]
+            r["superuser_via_role"] = inherited["superuser"]
         if r.get("User") == "":
             flags.append("anonymous_user")
         if r.get("Host") == "%":
@@ -1833,7 +2104,104 @@ def users(s: Session) -> dict[str, Any]:
         r["flags"] = flags
         accounts.append(r)
     risky = [a for a in accounts if set(a["flags"]) & {"anonymous_user", "empty_password"}]
-    return {"count": len(accounts), "risky_count": len(risky), "accounts": accounts}
+    out = {"count": len(accounts), "risky_count": len(risky), "accounts": accounts}
+    out.update(
+        {
+            k: v
+            for k, v in (
+                ("require_secure_transport", lazy.get("tls")),
+                ("default_password_lifetime", lazy.get("life")),
+            )
+            if k in lazy
+        }
+    )
+    out["role_edges"] = roles["edges"]
+    if roles.get("error"):
+        out["roles_error"] = roles["error"]
+    return out
+
+
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+ROLE_EXPANSION_LIMIT = 20000  # role_edges rows read
+
+
+def _priv_state(row: dict[str, Any], priv_cols: Sequence[str]) -> dict[str, bool]:
+    """Superuser (SUPER, GRANT or every global privilege) and grant-option state of a row."""
+    flags = {c: row.get(c) == "Y" for c in priv_cols if c in row}
+    everything = bool(flags) and all(flags.values())
+    return {
+        "superuser": bool(flags.get("Super_priv") or flags.get("Grant_priv") or everything),
+        "grant": bool(flags.get("Grant_priv")),
+    }
+
+
+def expand_roles(
+    edges: Sequence[tuple[tuple[str, str], tuple[str, str]]],
+) -> dict[tuple[str, str], list[tuple[str, str]]]:
+    """Transitive role closure from (role, grantee) edges; cycle-safe (pure).
+
+    Returns ``{account: [role, ...]}`` with every role the account holds directly or through
+    other roles, sorted, never including the account itself.
+    """
+    direct: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for role, grantee in edges:
+        direct.setdefault(grantee, []).append(role)
+    out: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for account in direct:
+        seen: set[tuple[str, str]] = set()
+        stack = list(direct[account])
+        while stack:
+            role = stack.pop()
+            if role in seen:
+                continue
+            seen.add(role)
+            stack.extend(direct.get(role, []))
+        seen.discard(account)
+        out[account] = sorted(seen)
+    return out
+
+
+def _role_expansion(s: Session, cols: Sequence[str]) -> dict[str, Any]:
+    empty: dict[str, Any] = {"by_account": {}, "edges": 0}
+    if s.info.is_mariadb or not s.info.at_least(8, 0, 0) or "is_role" not in cols:
+        return empty
+    try:
+        rows = s.all(
+            "SELECT FROM_USER, FROM_HOST, TO_USER, TO_HOST FROM mysql.role_edges "
+            f"LIMIT {ROLE_EXPANSION_LIMIT}"
+        )
+    except pymysql.err.MySQLError as exc:
+        return {**empty, "error": f"mysql.role_edges not readable: {exc.args[-1]}"}
+    edges = [((r["FROM_USER"], r["FROM_HOST"]), (r["TO_USER"], r["TO_HOST"])) for r in rows]
+    result: dict[str, Any] = {"by_account": expand_roles(edges), "edges": len(edges)}
+    try:
+        defaults = s.all(
+            "SELECT USER, HOST, DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST FROM mysql.default_roles"
+        )
+        result["default_roles"] = {
+            (r["USER"], r["HOST"], r["DEFAULT_ROLE_USER"], r["DEFAULT_ROLE_HOST"]) for r in defaults
+        }
+    except pymysql.err.MySQLError as exc:
+        result["error"] = f"mysql.default_roles not readable: {exc.args[-1]}"
+    return result
+
+
+def _secure_transport(s: Session) -> bool | None:
+    if s.info.is_mariadb:
+        return None
+    try:
+        v = s.variables(["require_secure_transport"]).get("require_secure_transport")
+    except pymysql.err.MySQLError:
+        return None
+    return None if v is None else str(v).upper() in ("ON", "1")
+
+
+def _default_password_lifetime(s: Session) -> int | None:
+    try:
+        v = s.variables(["default_password_lifetime"]).get("default_password_lifetime")
+    except pymysql.err.MySQLError:
+        return None
+    return None if v is None else int(_num(v))
 
 
 # ---------------------------------------------------------------------------
@@ -2321,6 +2689,292 @@ def access_check(s: Session) -> dict[str, Any]:
     return result
 
 
+# ---------------------------------------------------------------------------
+# Upgrade readiness
+
+
+def _upgrade_sql_lists(words: Sequence[str]) -> tuple[str, list[str]]:
+    return ",".join(["%s"] * len(words)), list(words)
+
+
+def upgrade_check(s: Session, target: str | None = None) -> dict[str, Any]:
+    """Read-only readiness report for 5.7 -> 8.0, 8.0 -> 8.4 and 8.4 -> 9.0 (cumulative).
+
+    Fixed SELECTs over information_schema, mysql.user and global variables; each check is
+    isolated and lands in ``skipped_checks`` when the account cannot run it. Raises ValueError
+    for an unknown target or one that is not newer than the server.
+    """
+    if target is not None and target not in advisor.UPGRADE_TARGETS:
+        raise ValueError(
+            f"unknown target {target!r}; valid targets: {', '.join(advisor.UPGRADE_TARGETS)}"
+        )
+    server = {"flavor": s.info.flavor, "version": s.info.version_str}
+    if s.info.is_mariadb:
+        reason = (
+            "MariaDB is not upgraded to a MySQL release; the MySQL 5.7/8.0/8.4 rules do not apply"
+        )
+        return {
+            "server": server,
+            "target": target,
+            "unsupported_target": True,
+            "reason": reason,
+            "path": [],
+            "findings": [],
+            "counts_by_severity": advisor.counts_by_severity([]),
+            "skipped_checks": [{"check": "all", "reason": reason}],
+        }
+    path = advisor.upgrade_path(s.info.version, target)
+    target = path[-1][1]
+    steps = set(path)
+    skipped: list[dict[str, str]] = []
+    findings: list[dict[str, Any]] = []
+
+    def guarded(name: str, fn: Any) -> None:
+        try:
+            fn()
+        except pymysql.err.MySQLError as exc:
+            skipped.append({"check": name, "reason": str(exc.args[-1]) if exc.args else str(exc)})
+
+    guarded("variables", lambda: _upgrade_variables(s, path, findings, skipped))
+    guarded("native_password_accounts", lambda: _upgrade_native(s, target, findings))
+    guarded("utf8mb3", lambda: _upgrade_utf8mb3(s, findings))
+    guarded("column_types", lambda: _upgrade_column_types(s, findings))
+    guarded("reserved_words", lambda: _upgrade_reserved(s, path, findings))
+    if ("5.7", "8.0") in steps:
+        guarded("partitioned_tables", lambda: _upgrade_partitions(s, findings))
+        skipped.append(
+            {
+                "check": "old_temporal_columns",
+                "reason": "pre-5.6.4 temporal formats are not visible in information_schema; "
+                "run mysqlcheck --check-upgrade or MySQL Shell util.checkForServerUpgrade",
+            }
+        )
+    findings.sort(key=lambda f: advisor.SEVERITIES.index(f["severity"]))
+    return {
+        "server": server,
+        "target": target,
+        "path": [f"{a}->{b}" for a, b in path],
+        "findings": findings,
+        "counts_by_severity": advisor.counts_by_severity(findings),
+        "skipped_checks": skipped,
+    }
+
+
+def _upgrade_variables(
+    s: Session,
+    path: Sequence[tuple[str, str]],
+    findings: list[dict[str, Any]],
+    skipped: list[dict[str, str]],
+) -> None:
+    rules: dict[str, tuple[str, str, str]] = {}  # name -> (kind, default, note)
+    for step in path:
+        for name, kind, default, note in advisor.UPGRADE_VARIABLES.get(step, ()):
+            if name not in rules or kind == "removed":
+                rules[name] = (kind, default, note)
+    modes = [m for step in path for m in advisor.UPGRADE_REMOVED_SQL_MODES.get(step, ())]
+    names = [*rules, "sql_mode"]
+    values = s.variables(names)
+    set_by_user: set[str] | None = None
+    if s.info.at_least(8, 0, 0):
+        marks, args = _upgrade_sql_lists(list(rules))
+        try:
+            rows = s.all(
+                "SELECT VARIABLE_NAME, VARIABLE_SOURCE FROM performance_schema.variables_info "
+                f"WHERE VARIABLE_NAME IN ({marks}) AND VARIABLE_SOURCE <> 'COMPILED'",
+                args,
+            )
+            set_by_user = {str(r["VARIABLE_NAME"]).lower() for r in rows}
+        except pymysql.err.MySQLError as exc:
+            skipped.append(
+                {
+                    "check": "variables_info",
+                    "reason": f"{exc.args[-1]}; comparing with documented defaults instead",
+                }
+            )
+    hits: dict[str, list[dict[str, Any]]] = {"removed": [], "deprecated": []}
+    for name, (kind, default, note) in rules.items():
+        if name not in values:
+            continue
+        value = values[name]
+        if set_by_user is not None:
+            changed = name in set_by_user
+        elif name in advisor.UPGRADE_SOURCE_ONLY:
+            continue
+        else:
+            changed = str(value).lower() != default.lower()
+        if changed:
+            hits[kind].append({"variable": name, "value": value, "note": note})
+    if hits["removed"]:
+        findings.append(
+            advisor.upgrade_finding(
+                "upgrade_removed_variables",
+                "critical",
+                f"{len(hits['removed'])} variable(s) removed in the target and set to a "
+                "non-default value",
+                hits["removed"],
+                "Remove them from my.cnf (and SET PERSIST state) before the upgrade; the new "
+                "server refuses to start with an unknown option.",
+            )
+        )
+    if hits["deprecated"]:
+        findings.append(
+            advisor.upgrade_finding(
+                "upgrade_deprecated_variables",
+                "info",
+                f"{len(hits['deprecated'])} deprecated variable(s) set to a non-default value",
+                hits["deprecated"],
+                "Still accepted by the target; move to the replacement named in each note.",
+            )
+        )
+    sql_mode = {m.strip().upper() for m in str(values.get("sql_mode") or "").split(",")}
+    bad = [m for m in modes if m in sql_mode]
+    if bad:
+        findings.append(
+            advisor.upgrade_finding(
+                "upgrade_removed_sql_mode",
+                "critical",
+                "Global sql_mode contains modes removed in the target",
+                bad,
+                "Remove these modes from sql_mode in my.cnf; the new server rejects them.",
+            )
+        )
+
+
+def _upgrade_native(s: Session, target: str, findings: list[dict[str, Any]]) -> None:
+    severity = advisor.UPGRADE_NATIVE_PASSWORD_SEVERITY.get(target)
+    if severity is None:
+        return
+    rows = s.all(
+        "SELECT User, Host FROM mysql.user WHERE plugin = 'mysql_native_password' "
+        "AND User NOT IN ('mysql.sys', 'mysql.session', 'mysql.infoschema') "
+        "ORDER BY User, Host LIMIT 200"
+    )
+    if not rows:
+        return
+    state = "disabled by default in 8.4" if target == "8.4" else "removed in 9.0"
+    findings.append(
+        advisor.upgrade_finding(
+            "upgrade_native_password",
+            severity,
+            f"{len(rows)} account(s) use mysql_native_password, {state}",
+            [f"'{r['User']}'@'{r['Host']}'" for r in rows[:50]],
+            "ALTER USER ... IDENTIFIED WITH caching_sha2_password BY '...' after checking that "
+            "client libraries support it; this server never changes accounts.",
+        )
+    )
+
+
+def _upgrade_utf8mb3(s: Session, findings: list[dict[str, Any]]) -> None:
+    marks, args = _upgrade_sql_lists(SYSTEM_SCHEMAS)
+    cols = s.all(
+        "SELECT TABLE_SCHEMA AS schema_name, COUNT(DISTINCT TABLE_NAME) AS tables_n, "
+        "COUNT(*) AS columns_n FROM information_schema.COLUMNS "
+        f"WHERE CHARACTER_SET_NAME IN ('utf8', 'utf8mb3') AND TABLE_SCHEMA NOT IN ({marks}) "
+        "GROUP BY TABLE_SCHEMA ORDER BY columns_n DESC LIMIT 50",
+        args,
+    )
+    tabs = s.all(
+        "SELECT TABLE_SCHEMA AS schema_name, COUNT(*) AS tables_n "
+        "FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' "
+        f"AND TABLE_COLLATION REGEXP '^utf8(mb3)?_' AND TABLE_SCHEMA NOT IN ({marks}) "
+        "GROUP BY TABLE_SCHEMA ORDER BY tables_n DESC LIMIT 50",
+        args,
+    )
+    if cols or tabs:
+        findings.append(
+            advisor.upgrade_finding(
+                "upgrade_utf8mb3",
+                "info",
+                "utf8mb3 columns or tables (deprecated; utf8mb4 is the default from 8.0)",
+                {"columns_by_schema": cols, "tables_by_schema": tabs},
+                "Plan a conversion to utf8mb4 (check index key lengths and the new "
+                "utf8mb4_0900_ai_ci default collation first); utf8mb3 still works after "
+                "the upgrade.",
+            )
+        )
+
+
+def _upgrade_column_types(s: Session, findings: list[dict[str, Any]]) -> None:
+    marks, args = _upgrade_sql_lists(SYSTEM_SCHEMAS)
+    rows = s.all(
+        "SELECT TABLE_SCHEMA AS schema_name, "
+        "SUM(LOCATE('zerofill', COLUMN_TYPE) > 0) AS zerofill_n, "
+        "SUM(COLUMN_TYPE REGEXP '^(float|double|real)[(][0-9]+,[0-9]+[)]') AS float_md_n, "
+        "SUM(COLUMN_TYPE REGEXP '^(tinyint|smallint|mediumint|int|bigint)[(][0-9]+[)]' "
+        "AND COLUMN_TYPE <> 'tinyint(1)') AS display_width_n "
+        f"FROM information_schema.COLUMNS WHERE TABLE_SCHEMA NOT IN ({marks}) "
+        "GROUP BY TABLE_SCHEMA "
+        "HAVING zerofill_n + float_md_n + display_width_n > 0 LIMIT 50",
+        args,
+    )
+    if rows:
+        findings.append(
+            advisor.upgrade_finding(
+                "upgrade_deprecated_column_types",
+                "info",
+                "Columns using ZEROFILL, FLOAT(M,D) or integer display width (deprecated)",
+                rows,
+                "They still work in 8.0 and 8.4; drop the attribute or use LPAD/ROUND in the "
+                "query at a convenient time.",
+            )
+        )
+
+
+def _upgrade_reserved(
+    s: Session, path: Sequence[tuple[str, str]], findings: list[dict[str, Any]]
+) -> None:
+    words = sorted({w for step in path for w in advisor.UPGRADE_RESERVED_WORDS.get(step, ())})
+    if not words:
+        return
+    marks, args = _upgrade_sql_lists(words)
+    sys_marks, sys_args = _upgrade_sql_lists(SYSTEM_SCHEMAS)
+    cols = s.all(
+        "SELECT TABLE_SCHEMA AS schema_name, TABLE_NAME AS table_name, COLUMN_NAME AS name "
+        f"FROM information_schema.COLUMNS WHERE UPPER(COLUMN_NAME) IN ({marks}) "
+        f"AND TABLE_SCHEMA NOT IN ({sys_marks}) ORDER BY TABLE_SCHEMA, TABLE_NAME LIMIT 200",
+        args + sys_args,
+    )
+    tabs = s.all(
+        "SELECT TABLE_SCHEMA AS schema_name, TABLE_NAME AS name "
+        f"FROM information_schema.TABLES WHERE UPPER(TABLE_NAME) IN ({marks}) "
+        f"AND TABLE_SCHEMA NOT IN ({sys_marks}) ORDER BY TABLE_SCHEMA, TABLE_NAME LIMIT 200",
+        args + sys_args,
+    )
+    if cols or tabs:
+        findings.append(
+            advisor.upgrade_finding(
+                "upgrade_reserved_words",
+                "warning",
+                "Identifiers that become reserved words in the target",
+                {"columns": cols, "tables": tabs},
+                "Queries that use these names unquoted fail to parse after the upgrade; quote "
+                "them with backticks in application SQL, views, routines and triggers, or rename.",
+            )
+        )
+
+
+def _upgrade_partitions(s: Session, findings: list[dict[str, Any]]) -> None:
+    marks, args = _upgrade_sql_lists(SYSTEM_SCHEMAS)
+    rows = s.all(
+        "SELECT TABLE_SCHEMA AS schema_name, TABLE_NAME AS table_name, ENGINE AS engine "
+        "FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' "
+        "AND LOCATE('partitioned', CREATE_OPTIONS) > 0 AND ENGINE <> 'InnoDB' "
+        f"AND TABLE_SCHEMA NOT IN ({marks}) ORDER BY TABLE_SCHEMA, TABLE_NAME LIMIT 200",
+        args,
+    )
+    if rows:
+        findings.append(
+            advisor.upgrade_finding(
+                "upgrade_non_innodb_partitions",
+                "critical",
+                f"{len(rows)} partitioned table(s) use an engine without native partitioning",
+                rows,
+                "MySQL 8.0 supports partitioning only in InnoDB; ALTER TABLE ... ENGINE=InnoDB "
+                "or remove the partitioning before the upgrade.",
+            )
+        )
+
+
 def health_check(s: Session) -> dict[str, Any]:
     """One ranked report across status, configuration, replication, transactions, locks, accounts.
 
@@ -2519,6 +3173,23 @@ _BLOCKED_WORDS = (
 _WRITE_WORDS = re.compile(r"\b(insert|update|delete|replace)\b")
 
 
+def _quote_end(sql: str, i: int) -> int:
+    """Index of the quote closing the literal opened at ``sql[i]``, or -1 when unterminated."""
+    ch, n = sql[i], len(sql)
+    j = i + 1
+    while j < n:
+        if sql[j] == "\\" and ch != "`":
+            j += 2
+            continue
+        if sql[j] == ch:
+            if j + 1 < n and sql[j + 1] == ch:
+                j += 2
+                continue
+            return j
+        j += 1
+    return -1
+
+
 def _mask_sql(sql: str) -> tuple[str | None, str | None]:
     """Replace comments by a space and literal contents by empty quotes.
 
@@ -2529,18 +3200,8 @@ def _mask_sql(sql: str) -> tuple[str | None, str | None]:
     while i < n:
         ch = sql[i]
         if ch in "'\"`":
-            j = i + 1
-            while j < n:
-                if sql[j] == "\\" and ch != "`":
-                    j += 2
-                    continue
-                if sql[j] == ch:
-                    if j + 1 < n and sql[j + 1] == ch:
-                        j += 2
-                        continue
-                    break
-                j += 1
-            if j >= n:
+            j = _quote_end(sql, i)
+            if j < 0:
                 return None, "unterminated string literal (sample is probably truncated)"
             out.append("`x`" if ch == "`" else ch + ch)
             i = j + 1
@@ -2560,6 +3221,108 @@ def _mask_sql(sql: str) -> tuple[str | None, str | None]:
             out.append(ch)
             i += 1
     return "".join(out), None
+
+
+REDACTED_UNPARSEABLE = "[redacted: statement text is truncated or cannot be parsed]"
+_NUMBER_RE = re.compile(
+    r"0[xX][0-9a-fA-F]+|0[bB][01]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?"
+)
+_WORD_RE = re.compile(r"[\w$]+")
+_IN_LIST_RE = re.compile(r"\b(NOT\s+)?IN\s*\(\s*\?(?:\s*,\s*\?)*\s*\)", re.I)
+
+
+def redact_sql(text: str | None) -> str | None:
+    """Statement text with every literal replaced by ``?`` (pure; never raises).
+
+    Quoted strings, numbers, hex/bit literals and IN-lists are replaced; comments are dropped;
+    backticked identifiers stay. Text that is truncated (unterminated string or comment) is
+    masked completely rather than returned raw.
+    """
+    if text is None:
+        return None
+    sql = str(text)
+    out: list[str] = []
+    i, n = 0, len(sql)
+
+    def prev_is_word() -> bool:
+        return bool(out) and (out[-1][-1:].isalnum() or out[-1][-1:] in "_$`)")
+
+    while i < n:
+        ch = sql[i]
+        if ch in "'\"":
+            j = _quote_end(sql, i)
+            if j < 0:
+                return REDACTED_UNPARSEABLE
+            # X'..', b'..', n'..' prefixes belong to the literal
+            if out and out[-1] in ("x", "X", "b", "B", "n", "N"):
+                before = out[-2][-1:] if len(out) > 1 else ""
+                if not (before.isalnum() or before in "_$"):
+                    out.pop()
+            out.append("?")
+            i = j + 1
+        elif ch == "`":
+            j = _quote_end(sql, i)
+            if j < 0:
+                return REDACTED_UNPARSEABLE
+            out.append(sql[i : j + 1])
+            i = j + 1
+        elif sql.startswith("/*", i):
+            end = sql.find("*/", i + 2)
+            if end < 0:
+                return REDACTED_UNPARSEABLE
+            out.append(" ")
+            i = end + 2
+        elif ch == "#" or (sql.startswith("--", i) and (i + 2 >= n or sql[i + 2] in " \t\r\n")):
+            end = sql.find("\n", i)
+            out.append(" ")
+            i = n if end < 0 else end + 1
+        elif ch.isalpha() or ch in "_$" or ord(ch) > 127:
+            m = _WORD_RE.match(sql, i)
+            assert m is not None
+            out.append(m.group(0))
+            i = m.end()
+        elif ch.isdigit() or (
+            ch == "." and i + 1 < n and sql[i + 1].isdigit() and not prev_is_word()
+        ):
+            m = _NUMBER_RE.match(sql, i)
+            if m is None:  # pragma: no cover - defensive
+                out.append(ch)
+                i += 1
+                continue
+            nxt = m.end()
+            if nxt < n and (sql[nxt].isalnum() or sql[nxt] in "_$"):
+                w = _WORD_RE.match(sql, i)
+                assert w is not None  # identifier that starts with digits
+                out.append(w.group(0))
+                i = w.end()
+            elif prev_is_word() and ch == ".":
+                out.append(ch)
+                i += 1
+            else:
+                out.append("?")
+                i = nxt
+        else:
+            out.append(ch)
+            i += 1
+    return _IN_LIST_RE.sub(lambda m: f"{m.group(1) or ''}IN (?)", "".join(out))
+
+
+def _rd(s: Session, text: Any) -> Any:
+    """``text`` redacted unless the session was opened with MYSQL_REDACT_SQL=false."""
+    if not getattr(s, "redact_sql", True) or not isinstance(text, str):
+        return text
+    return redact_sql(text)
+
+
+def _rd_rows(s: Session, rows: Any, *keys: str) -> Any:
+    if not getattr(s, "redact_sql", True) or not isinstance(rows, list):
+        return rows
+    for row in rows:
+        if isinstance(row, dict):
+            for key in keys:
+                if isinstance(row.get(key), str):
+                    row[key] = redact_sql(row[key])
+    return rows
 
 
 def is_explainable(sql: str | None, max_len: int | None = None) -> tuple[bool, str]:
@@ -2670,6 +3433,18 @@ def _find_digest_sample(s: Session, digest: str) -> tuple[str | None, str, str] 
     return None
 
 
+def _redact_plan(node: Any) -> Any:
+    """EXPLAIN JSON copy whose condition strings (they embed constants) are redacted."""
+    if isinstance(node, dict):
+        return {
+            k: redact_sql(v) if isinstance(v, str) and "condition" in k else _redact_plan(v)
+            for k, v in node.items()
+        }
+    if isinstance(node, list):
+        return [_redact_plan(v) for v in node]
+    return node
+
+
 def explain_digest(s: Session, digest: str) -> dict[str, Any]:
     """EXPLAIN FORMAT=JSON of a statement captured by performance_schema, never of caller SQL."""
     if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
@@ -2713,7 +3488,7 @@ def explain_digest(s: Session, digest: str) -> dict[str, Any]:
     except pymysql.err.MySQLError as exc:
         return {
             "available": False,
-            "reason": f"EXPLAIN failed: {exc.args[-1] if exc.args else exc}",
+            "reason": _rd(s, f"EXPLAIN failed: {exc.args[-1] if exc.args else exc}"),
             **base,
         }
     raw = next(iter(row.values())) if row else None
@@ -2729,7 +3504,7 @@ def explain_digest(s: Session, digest: str) -> dict[str, Any]:
         "available": True,
         **base,
         "sample_source": source,
-        "plan": plan,
+        "plan": _redact_plan(plan) if getattr(s, "redact_sql", True) else plan,
         "summary": summarize_plan(plan),
     }
 
@@ -2832,8 +3607,10 @@ _STMT_COLUMNS = f"""EVENT_NAME AS event_name, CURRENT_SCHEMA AS current_schema,
        ERRORS AS errors"""
 
 
-def _stmt_row(r: dict[str, Any]) -> dict[str, Any]:
+def _stmt_row(r: dict[str, Any], redact: bool = True) -> dict[str, Any]:
     r = dict(r)
+    if redact and isinstance(r.get("query"), str):
+        r["query"] = redact_sql(r["query"])
     r["timer_ms"] = round(_ms(r.pop("timer_wait", None)), 3)
     return r
 
@@ -2873,6 +3650,8 @@ def session_detail(s: Session, pid: int) -> dict[str, Any]:
     )
     if not rows:
         return {"found": False, "pid": pid}
+    redact = bool(getattr(s, "redact_sql", True))
+    _rd_rows(s, rows, "query")
     out: dict[str, Any] = {"found": True, "pid": pid, "processlist": rows[0]}
 
     trx_sql = (
@@ -2954,7 +3733,7 @@ def session_detail(s: Session, pid: int) -> dict[str, Any]:
             f"SELECT {_STMT_COLUMNS} FROM performance_schema.events_statements_current "
             "WHERE THREAD_ID = %s ORDER BY EVENT_ID DESC LIMIT 1",
             [tid],
-            lambda r: _stmt_row(r[0]) if r else None,
+            lambda r: _stmt_row(r[0], redact) if r else None,
             "events_statements_current",
         )
         out["statements_history"] = _session_section(
@@ -2963,7 +3742,7 @@ def session_detail(s: Session, pid: int) -> dict[str, Any]:
             f"SELECT {_STMT_COLUMNS} FROM performance_schema.events_statements_history "
             f"WHERE THREAD_ID = %s ORDER BY EVENT_ID DESC LIMIT {SESSION_HISTORY_ROWS}",
             [tid],
-            lambda r: [_stmt_row(x) for x in r],
+            lambda r: [_stmt_row(x, redact) for x in r],
             "events_statements_history",
         )
         out["wait_current"] = _session_section(
@@ -2974,7 +3753,7 @@ def session_detail(s: Session, pid: int) -> dict[str, Any]:
             "TIMER_WAIT AS timer_wait FROM performance_schema.events_waits_current "
             "WHERE THREAD_ID = %s ORDER BY EVENT_ID DESC LIMIT 1",
             [tid],
-            lambda r: _stmt_row(r[0]) if r else None,
+            lambda r: _stmt_row(r[0], redact) if r else None,
             "events_waits_current",
         )
         out["metadata_locks"] = _session_mdl(s, tid)
