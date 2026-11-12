@@ -169,7 +169,8 @@ are in [docs/tools.md](docs/tools.md).
 
 ```bash
 uv sync
-uv run pytest                                  # unit tests; integration tests skip without a server
+uv run python -I -m pytest -q -m "not slow"   # fast path, all unit tests except the slow sweeps (about 20 s)
+uv run python -I -m pytest -q                  # everything, as CI does (about 2.5 min); integration tests skip without MYSQL_TEST_HOST
 uv run ruff check . && uv run ruff format --check . && uv run mypy src
 DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh
 DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh

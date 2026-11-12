@@ -48,6 +48,26 @@ def _digest_finding(
     }
 
 
+def latency_regression_findings(regressed: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """query_latency_regressed findings from the digest baseline comparison. Pure."""
+    out: list[dict[str, Any]] = []
+    for r in regressed:
+        out.append(
+            _digest_finding(
+                r,
+                "latency_regressed",
+                "warning",
+                f"Statement is {r['latency_ratio']}x slower than before",
+                f"Average latency per execution rose from {r['avg_latency_ms_before']} ms to "
+                f"{r['avg_latency_ms_now']} ms over {r['executions']} executions since the "
+                "previous call (rows examined per row sent: "
+                f"{r['rows_examined_per_sent_before']} before, {r['rows_examined_per_sent_now']} "
+                "now).",
+            )
+        )
+    return out
+
+
 def review_digests(rows: Sequence[dict[str, Any]], limit: int = 20) -> list[dict[str, Any]]:
     """Rank workload findings over events_statements_summary_by_digest rows. Pure.
 

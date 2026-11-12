@@ -426,6 +426,103 @@ def review_schema(
 
 
 # ---------------------------------------------------------------------------
+# Online schema change leftovers (gh-ost, pt-online-schema-change)
+
+_OSC_SUFFIX_TOOL = {
+    "gho": "gh-ost",
+    "ghc": "gh-ost",
+    "del": "gh-ost",
+    "new": "pt-online-schema-change",
+    "old": "pt-online-schema-change",
+}
+_OSC_SHADOW_RE = re.compile(r"^_(?P<table>.+)_(?P<suffix>gho|ghc|del|new|old)$")
+_OSC_TRIGGER_RE = re.compile(r"^pt_osc_.+_(ins|upd|del)$")
+OSC_CHECK_HINT = (
+    "Before dropping anything, verify no migration is running: ddl_progress and the processlist "
+    "(look for gh-ost, pt-online-schema-change, ALTER TABLE) and ask whoever started it. "
+    "DROP TABLE and DROP TRIGGER need an exclusive metadata lock: a long transaction on the "
+    "table makes the DROP wait and every later query on that table queue behind it, so run it "
+    "in a quiet window with a short lock_wait_timeout. Text advice only; this server never "
+    "runs it."
+)
+
+
+def review_osc_leftovers(
+    tables: Iterable[dict[str, Any]], triggers: Iterable[dict[str, Any]], limit: int = 200
+) -> dict[str, Any]:
+    """Shadow tables and triggers left by gh-ost and pt-online-schema-change. Pure.
+
+    ``tables`` rows: TABLE_SCHEMA, TABLE_NAME (+ TABLE_ROWS, DATA_LENGTH, CREATE_TIME);
+    ``triggers`` rows: TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_SCHEMA, EVENT_OBJECT_TABLE.
+    Names are matched again here, so a too-loose SQL filter cannot produce a finding.
+    """
+    shadows: list[dict[str, Any]] = []
+    for r in tables:
+        m = _OSC_SHADOW_RE.match(str(r.get("TABLE_NAME")))
+        if not m:
+            continue
+        shadows.append(
+            {
+                "table_schema": r.get("TABLE_SCHEMA"),
+                "table_name": r.get("TABLE_NAME"),
+                "original_table": m.group("table"),
+                "likely_tool": _OSC_SUFFIX_TOOL[m.group("suffix")],
+                "table_rows": r.get("TABLE_ROWS"),
+                "data_length": r.get("DATA_LENGTH"),
+                "create_time": str(r["CREATE_TIME"]) if r.get("CREATE_TIME") else None,
+            }
+        )
+    trig: list[dict[str, Any]] = [
+        {
+            "trigger_schema": r.get("TRIGGER_SCHEMA"),
+            "trigger_name": r.get("TRIGGER_NAME"),
+            "on_table": f"{r.get('EVENT_OBJECT_SCHEMA')}.{r.get('EVENT_OBJECT_TABLE')}",
+        }
+        for r in triggers
+        if _OSC_TRIGGER_RE.match(str(r.get("TRIGGER_NAME")))
+    ]
+    findings: list[Finding] = []
+    if shadows:
+        names = ", ".join(f"{r['table_schema']}.{r['table_name']}" for r in shadows[:8])
+        more = f" and {len(shadows) - 8} more" if len(shadows) > 8 else ""
+        findings.append(
+            make_finding(
+                "osc_orphan_shadow_table",
+                "warning",
+                "schema",
+                f"{len(shadows)} leftover online-schema-change table(s)",
+                f"Tables named like gh-ost or pt-online-schema-change shadow tables: {names}{more}."
+                " They hold a copy of a table and its disk space; a name like this can also "
+                "belong to a migration that is still running.",
+                OSC_CHECK_HINT,
+            )
+        )
+    if trig:
+        on = sorted({t["on_table"] for t in trig})
+        findings.append(
+            make_finding(
+                "osc_orphan_triggers",
+                "critical",
+                "schema",
+                f"{len(trig)} leftover pt-online-schema-change trigger(s) on live table(s)",
+                f"Triggers named pt_osc_* exist on {', '.join(on[:8])}. Every write to the table "
+                "also writes to the copy table; if that copy was dropped, writes fail.",
+                OSC_CHECK_HINT,
+            )
+        )
+    return {
+        "available": True,
+        "shadow_tables": {
+            "count": len(shadows),
+            "truncated": len(shadows) > limit,
+            "items": shadows[:limit],
+        },
+        "triggers": {"count": len(trig), "truncated": len(trig) > limit, "items": trig[:limit]},
+        "findings": findings,
+    }
+
+
+# ---------------------------------------------------------------------------
 # schema_review: column-level findings (FK type/collation, collation drift, utf8mb3 columns)
 
 _UTF8MB3_NAMES = ("utf8", "utf8mb3")

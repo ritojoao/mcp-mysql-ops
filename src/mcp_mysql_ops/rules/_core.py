@@ -70,8 +70,10 @@ class _Ctx:
         status: dict[str, Any] | None = None,
         platform: dict[str, Any] | None = None,
         plugins: dict[str, Any] | None = None,
+        encryption: dict[str, Any] | None = None,
     ) -> None:
         self.plugins = plugins  # plugin_review result; None = not collected
+        self.encryption = encryption  # encrypted_tables_report result; None = not collected
         self.v = variables
         self.info = info
         self.data = user_data_bytes

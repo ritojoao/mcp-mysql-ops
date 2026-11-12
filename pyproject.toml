@@ -36,7 +36,10 @@ packages = ["src/mcp_mysql_ops"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-markers = ["integration: needs a live MySQL/MariaDB (MYSQL_TEST_* env)"]
+markers = [
+    "integration: needs a live MySQL/MariaDB (MYSQL_TEST_* env); skipped when MYSQL_TEST_HOST is unset",
+    "slow: stdio subprocess and whole-catalog sweeps (about 2 minutes); deselect with -m 'not slow'",
+]
 
 [tool.ruff]
 line-length = 100

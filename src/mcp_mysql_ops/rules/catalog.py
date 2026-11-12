@@ -639,6 +639,18 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "Run query_review, then explain_digest on the digest.",
         "Add or adjust an index (index_advice suggests candidates) as a planned change.",
     ),
+    "query_latency_regressed": (
+        "warning",
+        "queries",
+        "Statement got at least 2x slower since the previous call",
+        "Average latency per execution over the interval between two query_review or "
+        "top_queries calls is at least twice the baseline average, with at least 20 "
+        "executions in both. The baseline is the previous call in this server process.",
+        "Run query_review again later and read the regression block; explain_digest on the "
+        "digest shows the current plan.",
+        "Compare the plan with an earlier one, check for a dropped index, stale statistics, "
+        "a plan flip after an upgrade or data growth, then fix as a planned change.",
+    ),
     "query_rows_examined_per_sent": (
         "warning",
         "queries",
@@ -1517,6 +1529,73 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "IN ('MyISAM','Aria','MEMORY','ARCHIVE','CSV'); schema_review lists them all.",
         "Plan a move to InnoDB per table with ALTER TABLE ... ENGINE=InnoDB, rehearsed on a "
         "replica (ddl_advice operation optimize explains the rebuild cost).",
+    ),
+    "encryption_default_off_with_keyring": (
+        "info",
+        "security",
+        "A keyring is loaded but new tables are not encrypted by default",
+        "default_table_encryption (MySQL 8.0.16+) or innodb_encrypt_tables (MariaDB) is OFF "
+        "while a keyring or key management plugin is loaded. A policy choice, never critical.",
+        "SHOW GLOBAL VARIABLES LIKE 'default_table_encryption'; SHOW PLUGINS.",
+        "If policy requires encryption at rest, turn the default on in the server config; "
+        "existing tables stay unencrypted until rebuilt.",
+    ),
+    "encryption_logs_unencrypted": (
+        "info",
+        "security",
+        "Encryption at rest is in use but server logs are not encrypted",
+        "A keyring is loaded or encrypted tables exist, yet binlog_encryption, "
+        "innodb_redo_log_encrypt, innodb_undo_log_encrypt (MySQL 8.0+) or innodb_encrypt_log, "
+        "encrypt_binlog (MariaDB) is OFF. Warning when encrypted tables exist, info otherwise.",
+        "SHOW GLOBAL VARIABLES LIKE '%encrypt%'; config_review shows encryption_at_rest.",
+        "Enable the log encryption variables as a planned change once the keyring works; some "
+        "need a restart.",
+    ),
+    "encryption_keyring_missing": (
+        "warning",
+        "security",
+        "Encrypted tables exist but no keyring or key management plugin is loaded",
+        "Encrypted tables or tablespaces were counted, and the plugin and component inventory "
+        "shows no keyring or key management plugin to supply the keys.",
+        "SHOW PLUGINS; SELECT component_urn FROM mysql.component (MySQL 8.0+); config_review "
+        "reports the count under encryption_at_rest.",
+        "Load the keyring plugin or component in the server config before the next restart "
+        "and back up the keys with the data.",
+    ),
+    "encryption_key_in_file": (
+        "info",
+        "security",
+        "Encryption keys are kept in a file on the database host",
+        "keyring_file, keyring_encrypted_file, component_keyring_file or file_key_management "
+        "keeps keys in a file next to the data.",
+        "SHOW PLUGINS; SELECT component_urn FROM mysql.component.",
+        "Store the key file apart from the data directory with tight permissions and backups, "
+        "or move to a key server provider.",
+    ),
+    "osc_orphan_shadow_table": (
+        "warning",
+        "schema",
+        "Leftover online-schema-change shadow tables",
+        "Tables named _<t>_gho, _<t>_ghc, _<t>_del (gh-ost) or _<t>_new, _<t>_old "
+        "(pt-online-schema-change) exist. They are copies left by an aborted or finished "
+        "migration and hold disk space; the same names also appear while a migration runs.",
+        "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES WHERE TABLE_NAME "
+        "REGEXP '^_.+_(gho|ghc|del|new|old)$'; confirm no migration runs with ddl_progress.",
+        "Verify no migration is running via ddl_progress and the processlist, then drop the "
+        "tables as a planned change; DROP needs an exclusive metadata lock, so mind long "
+        "transactions on the table and set a short lock_wait_timeout.",
+    ),
+    "osc_orphan_triggers": (
+        "critical",
+        "schema",
+        "Leftover pt-online-schema-change triggers on a live table",
+        "Triggers named pt_osc_<schema>_<table>_ins, _upd or _del are still attached to a "
+        "live table. Each write also goes to the copy table, and fails if the copy is gone.",
+        "SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_TABLE FROM "
+        "information_schema.TRIGGERS WHERE TRIGGER_NAME REGEXP '^pt_osc_.+_(ins|upd|del)$'.",
+        "Verify no migration is running via ddl_progress and the processlist, then drop the "
+        "triggers as a planned change; DROP TRIGGER needs an exclusive metadata lock on the "
+        "table, so mind long transactions and set a short lock_wait_timeout.",
     ),
     "schema_old_row_format": (
         "info",

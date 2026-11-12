@@ -109,6 +109,7 @@ def _raw_hostile(sql: str, value: str) -> bool:
     return value in sql.replace(quoted, "")
 
 
+@pytest.mark.slow
 async def test_hostile_arguments_never_escape_as_exceptions_or_raw_sql(log):
     async with Client(server.mcp) as client:
         tools = await client.list_tools()

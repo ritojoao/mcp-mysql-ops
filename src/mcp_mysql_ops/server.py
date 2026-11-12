@@ -459,7 +459,14 @@ def top_queries(
 ) -> dict[str, Any]:
     """Heaviest normalized statements from performance_schema
     events_statements_summary_by_digest. Latencies in seconds."""
-    return run(tools.top_queries, target=target, order_by=order_by, limit=limit, schema=schema)
+    return run(
+        tools.top_queries,
+        target=target,
+        order_by=order_by,
+        limit=limit,
+        schema=schema,
+        store_key=target or "default",
+    )
 
 
 @_tool
@@ -469,7 +476,13 @@ def query_review(
     """Ranked workload findings per statement digest from performance_schema: full scans,
     rows examined per row sent, on-disk temp tables, sort merge passes, error rate and a
     dominant statement. Each finding names a digest to pass to explain_digest."""
-    return run(tools.query_review, target=target, schema=schema, limit=limit)
+    return run(
+        tools.query_review,
+        target=target,
+        schema=schema,
+        limit=limit,
+        store_key=target or "default",
+    )
 
 
 @_tool

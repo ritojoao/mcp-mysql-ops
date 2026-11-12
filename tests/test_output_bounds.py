@@ -155,6 +155,7 @@ async def test_every_limit_argument_has_a_documented_cap():
                 assert tool.name in CAPS, f"{tool.name} has a limit but no documented cap"
 
 
+@pytest.mark.slow
 async def test_each_tool_response_fits_the_budget_with_a_marker(huge, monkeypatch):
     names = [n for n in await _registered() if n not in NOT_DRIVEN]
     assert len(names) > 25
@@ -169,6 +170,7 @@ async def test_each_tool_response_fits_the_budget_with_a_marker(huge, monkeypatc
             assert out["response_truncated"]["limit_kb"] == BUDGET_KB
 
 
+@pytest.mark.slow
 async def test_limit_above_the_cap_never_reaches_the_database(huge, monkeypatch):
     for name, (param, _default, cap) in CAPS.items():
         if name in NOT_DRIVEN:
@@ -189,6 +191,7 @@ async def test_limit_above_the_cap_never_reaches_the_database(huge, monkeypatch)
         assert cap in ints, f"{name}: {param} not clamped to the cap {cap}: {sorted(set(ints))}"
 
 
+@pytest.mark.slow
 async def test_limit_below_one_is_clamped(huge):
     for name, (param, _default, _cap) in CAPS.items():
         if name in NOT_DRIVEN:

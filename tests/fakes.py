@@ -36,6 +36,15 @@ _TEMP_TABLESPACE_PROBE = re.compile(
     r"TABLESPACE_NAME = 'innodb_temporary'|INNODB_SESSION_TEMP_TABLESPACES", re.I
 )
 
+# schema_review and engine_review look for gh-ost / pt-osc leftovers; none unless scripted
+_OSC_PROBE = re.compile(r"REGEXP '\^(_\.\+_\(gho|pt_osc_)", re.I)
+
+# config_review and schema_review count encrypted tablespaces; unreadable unless scripted
+_ENCRYPTION_PROBE = re.compile(
+    r"INNODB_TABLESPACES_ENCRYPTION|INNODB_TABLESPACES WHERE ENCRYPTION|CREATE_OPTIONS REGEXP",
+    re.I,
+)
+
 _PLUGIN_PROBE = re.compile(
     r"information_schema\.PLUGINS|mysql\.component|FROM mysql\.user WHERE Super_priv", re.I
 )
@@ -83,6 +92,8 @@ class FakeSession(Session):
             or _TEMP_TABLESPACE_PROBE.search(sql)
         ):
             return []  # binary log status / applier filters empty unless a test scripts them
+        if _OSC_PROBE.search(sql) or _ENCRYPTION_PROBE.search(sql):
+            return []
         if _PLUGIN_PROBE.search(sql):
             return []  # plugin inventory unavailable unless a test scripts it
         raise AssertionError(f"FakeSession: unexpected SQL: {sql!r}")

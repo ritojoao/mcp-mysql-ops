@@ -468,6 +468,9 @@ def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> di
     report.update(column_collation_report(s, schema, limit, skipped))
     report["stale_histograms"] = _stale_histogram_report(s, schema, limit, skipped)
     report["stored_objects"] = stored_objects_report(s, schema, limit, skipped)
+    report["osc_leftovers"] = osc_leftovers_report(s, schema, limit, skipped)
+    report["findings"] = report["findings"] + report["osc_leftovers"].get("findings", [])
+    report["encryption_at_rest"] = encrypted_tables_report(s)
     for section in ("fk_type_mismatch", "column_collation_drift"):
         if report[section].get("scan_note"):
             notes.append(report[section]["scan_note"])
@@ -479,6 +482,87 @@ def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> di
         "skipped_checks": skipped,
         **report,
     }
+
+
+_OSC_TABLE_REGEX = "^_.+_(gho|ghc|del|new|old)$"
+_OSC_TRIGGER_REGEX = "^pt_osc_.+_(ins|upd|del)$"
+
+
+def osc_leftovers_report(
+    s: Session, schema: str | None, limit: int, skipped: list[dict[str, str]]
+) -> dict[str, Any]:
+    """Shadow tables and triggers that gh-ost and pt-online-schema-change leave behind.
+
+    Two bounded information_schema scans (TABLES, TRIGGERS), nothing else. Fails soft: a missing
+    privilege or a timeout lands in ``skipped`` and the section reports ``available: False``.
+    """
+    cap = scan_cap(s, "tables")
+    args: list[Any] = list(SYSTEM_SCHEMAS)
+    flt_t, flt_g = "", ""
+    if schema:
+        args.append(schema)
+        flt_t, flt_g = " AND t.TABLE_SCHEMA = %s", " AND g.TRIGGER_SCHEMA = %s"
+    try:
+        tables = s.all(
+            f"""SELECT t.TABLE_SCHEMA AS TABLE_SCHEMA, t.TABLE_NAME AS TABLE_NAME,
+                       t.TABLE_ROWS AS TABLE_ROWS, t.DATA_LENGTH AS DATA_LENGTH,
+                       t.CREATE_TIME AS CREATE_TIME
+                FROM information_schema.TABLES t
+                WHERE t.TABLE_TYPE = 'BASE TABLE' AND t.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS})
+                  AND t.TABLE_NAME REGEXP '{_OSC_TABLE_REGEX}'{flt_t}
+                ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME LIMIT {cap}""",
+            args,
+        )
+        triggers = s.all(
+            f"""SELECT g.TRIGGER_SCHEMA AS TRIGGER_SCHEMA, g.TRIGGER_NAME AS TRIGGER_NAME,
+                       g.EVENT_OBJECT_SCHEMA AS EVENT_OBJECT_SCHEMA,
+                       g.EVENT_OBJECT_TABLE AS EVENT_OBJECT_TABLE,
+                       g.EVENT_MANIPULATION AS EVENT_MANIPULATION
+                FROM information_schema.TRIGGERS g
+                WHERE g.TRIGGER_SCHEMA NOT IN ({_SYS_PLACEHOLDERS})
+                  AND g.TRIGGER_NAME REGEXP '{_OSC_TRIGGER_REGEX}'{flt_g}
+                ORDER BY g.TRIGGER_SCHEMA, g.TRIGGER_NAME LIMIT {cap}""",
+            args,
+        )
+    except pymysql.err.MySQLError as exc:
+        reason = timeout_reason(exc) if is_timeout(exc) else str(exc.args[-1] if exc.args else exc)
+        skipped.append({"check": "schema_review.osc_leftovers", "reason": reason})
+        return {"available": False, "reason": reason}
+    report = advisor.review_osc_leftovers(tables, triggers, limit)
+    report["truncated"] = len(tables) >= cap or len(triggers) >= cap
+    return report
+
+
+def encrypted_tables_report(s: Session) -> dict[str, Any]:
+    """Bounded count of encrypted tablespaces or tables, with the source and the version gate.
+
+    MySQL 5.7.11+ (including 8.0.13+ per-table ENCRYPTION='Y') reads
+    TABLES.CREATE_OPTIONS; MariaDB reads INNODB_TABLESPACES_ENCRYPTION. Fails soft with a reason.
+    """
+    cap = scan_cap(s, "tables")
+    info = s.info
+    args: list[Any] = []
+    if info.is_mariadb:
+        source = "information_schema.INNODB_TABLESPACES_ENCRYPTION"
+        inner = f"SELECT 1 FROM {source} WHERE ENCRYPTION_SCHEME > 0 LIMIT {cap}"
+    elif info.at_least(5, 7, 11):
+        source = "information_schema.TABLES.CREATE_OPTIONS"
+        args = list(SYSTEM_SCHEMAS)
+        inner = (
+            "SELECT 1 FROM information_schema.TABLES "
+            f"WHERE TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}) "
+            f"AND CREATE_OPTIONS REGEXP 'ENCRYPTION=.?Y' LIMIT {cap}"
+        )
+    else:
+        return _unavailable("table encryption needs MySQL 5.7.11+ or MariaDB")
+    try:
+        row = s.one(f"SELECT COUNT(*) AS n FROM ({inner}) e", args)
+    except pymysql.err.MySQLError as exc:
+        return _unavailable(timeout_reason(exc) if is_timeout(exc) else str(exc.args[-1]))
+    if row is None:
+        return _unavailable("no answer from " + source)
+    n = int(_num(row.get("n")))
+    return {"available": True, "count": n, "truncated": n >= cap, "source": source}
 
 
 def engine_review(s: Session, schema: str | None = None) -> dict[str, Any]:
@@ -498,10 +582,11 @@ def engine_review(s: Session, schema: str | None = None) -> dict[str, Any]:
         sch_args,
     )
     binlog = s.variables(["log_bin", "binlog_format", "read_only"])
+    osc = osc_leftovers_report(s, schema, 50, [])
     return {
         "tables_checked": len(rows),
         "truncated": len(rows) >= cap,
-        "findings": advisor.engine_review_findings(rows, s.info, binlog),
+        "findings": advisor.engine_review_findings(rows, s.info, binlog) + osc.get("findings", []),
     }
 
 

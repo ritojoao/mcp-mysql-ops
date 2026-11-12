@@ -10,7 +10,7 @@ from typing import Any
 
 import pymysql
 
-from .. import advisor
+from .. import advisor, digest_baseline
 from ..db import Session
 from ._common import (
     _ACCESS_DENIED,
@@ -45,7 +45,11 @@ TOP_QUERY_ORDER = {
 
 
 def top_queries(
-    s: Session, order_by: str = "total_latency", limit: int = 10, schema: str | None = None
+    s: Session,
+    order_by: str = "total_latency",
+    limit: int = 10,
+    schema: str | None = None,
+    store_key: str | None = None,
 ) -> dict[str, Any]:
     if order_by not in TOP_QUERY_ORDER:
         raise ValueError(f"order_by must be one of {sorted(TOP_QUERY_ORDER)}")
@@ -87,6 +91,8 @@ def top_queries(
     result: dict[str, Any] = {"available": True, "order_by": order_by, "queries": rows}
     if not has_q:
         result["quantiles_note"] = QUANTILES_NOTE
+    if store_key is not None:
+        digest_baseline.attach(result, f"{store_key}:top_queries:{order_by}", rows)
     return result
 
 
@@ -418,7 +424,9 @@ def io_hotspots(s: Session, schema: str | None = None, limit: int = 20) -> dict[
 _REVIEW_FETCH = 1000
 
 
-def query_review(s: Session, schema: str | None = None, limit: int = 20) -> dict[str, Any]:
+def query_review(
+    s: Session, schema: str | None = None, limit: int = 20, store_key: str | None = None
+) -> dict[str, Any]:
     """Ranked workload findings per statement digest (rules in advisor.review_digests)."""
     if not _perf_schema_on(s):
         return _unavailable(
@@ -456,7 +464,7 @@ def query_review(s: Session, schema: str | None = None, limit: int = 20) -> dict
         args,
     )
     findings = advisor.review_digests(rows, limit)
-    return {
+    result: dict[str, Any] = {
         "available": True,
         "digests_examined": len(rows),
         "note": "Computed over the heaviest digests by total latency since the last reset.",
@@ -464,6 +472,9 @@ def query_review(s: Session, schema: str | None = None, limit: int = 20) -> dict
         "workload_mix": advisor.workload_mix(rows),
         "findings": findings,
     }
+    if store_key is not None:
+        digest_baseline.attach(result, f"{store_key}:query_review:{schema or '*'}", rows)
+    return result
 
 
 _DIGEST_RE = re.compile(r"^[0-9a-f]{32,64}$")

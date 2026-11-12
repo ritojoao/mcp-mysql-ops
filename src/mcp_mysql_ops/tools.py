@@ -201,6 +201,7 @@ from .collectors.schema import (
     _storage_report as _storage_report,
     capacity_overview as capacity_overview,
     column_collation_report as column_collation_report,
+    encrypted_tables_report as encrypted_tables_report,
     engine_review as engine_review,
     fk_type_mismatch_report as fk_type_mismatch_report,
     index_sizes as index_sizes,
@@ -1004,6 +1005,7 @@ def config_review(s: Session) -> dict[str, Any]:
     platform = detect_platform(variables)
     rule_skips: list[dict[str, str]] = []
     plugins = plugin_review(s)
+    encryption = encrypted_tables_report(s)
     filter_vals = filter_values(
         replica_rows,
         variables,
@@ -1018,6 +1020,7 @@ def config_review(s: Session) -> dict[str, Any]:
         platform,
         rule_skips,
         plugins,
+        encryption,
     )
     skipped = skipped + rule_skips
     findings = findings + advisor.status_counter_findings(status, variables)
@@ -1031,6 +1034,7 @@ def config_review(s: Session) -> dict[str, Any]:
         "counts_by_severity": advisor.counts_by_severity(findings),
         "platform": platform,
         "plugins": plugins,
+        "encryption_at_rest": encryption,
         "checked_rules": checked,
         "skipped_checks": skipped,
     }

@@ -6,6 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-11-12
+
+### Added
+
+- gh-ost and pt-online-schema-change leftovers: `schema_review` returns `osc_leftovers` (shadow
+  tables `_<t>_gho`, `_ghc`, `_del`, `_new`, `_old` and `pt_osc_*` triggers, from two bounded
+  `information_schema` queries) with findings `osc_orphan_shadow_table` (warning) and
+  `osc_orphan_triggers` (critical); also in `health_check(sections=['engine_review'])`. The fix
+  hint is text only (check `ddl_progress` and the processlist, mind the metadata lock).
+- Encryption-at-rest and keyring posture in `config_review`: `encryption_default_off_with_keyring`,
+  `encryption_logs_unencrypted`, `encryption_keyring_missing` and `encryption_key_in_file`
+  (info or warning, version gated, skipped when a variable is absent), plus an
+  `encryption_at_rest` encrypted table count in `config_review` and `schema_review` (fail-soft).
+- Digest regression detection: `query_review` and `top_queries` return a `regression` block
+  against the previous call of the same target (in process memory only; reset on any counter
+  decrease; `new_digests`) and the warning `query_latency_regressed` (average latency per
+  execution at least 2x with at least 20 executions).
+- `slow` pytest marker: `uv run python -I -m pytest -q -m "not slow"` runs the unit suite in
+  about 15 seconds; CI still runs everything.
+- `tests/integration/test_round28_integration.py` (pending on both flavors, see
+  `docs/VERIFICATION.md`).
+
+### Verified
+
+- Unit suite (`uv run python -I -m pytest -q`): 1515 passed, 101 skipped; `ruff check`, `ruff format
+  --check` and `mypy src` clean. The new integration module `test_round28_integration` was not
+  run: the drive had under 3 GB free, below the `scripts/test-docker.sh` preflight. It is listed
+  as pending in `docs/VERIFICATION.md`.
+
 ## [0.10.0] - 2026-11-12
 
 ### Added
@@ -524,7 +553,8 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.7.0...v0.8.0

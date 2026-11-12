@@ -77,6 +77,13 @@ CONFIG_VARIABLES = (
     "slave_parallel_workers",
     "replica_preserve_commit_order",
     "slave_preserve_commit_order",
+    "default_table_encryption",
+    "binlog_encryption",
+    "innodb_redo_log_encrypt",
+    "innodb_undo_log_encrypt",
+    "innodb_encrypt_tables",
+    "innodb_encrypt_log",
+    "encrypt_binlog",
 )
 
 
@@ -1060,6 +1067,166 @@ PLUGIN_RULES: tuple[tuple[str, Rule], ...] = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Encryption at rest and keyring posture (policy advice: info or warning, never critical)
+#
+# Version gates (a rule is skipped, not guessed, where the variable does not exist):
+#   MySQL   default_table_encryption 8.0.16+; binlog_encryption 8.0.14+;
+#           innodb_redo_log_encrypt and innodb_undo_log_encrypt 8.0.1+; keyring plugin 5.7.11+
+#   MariaDB innodb_encrypt_tables, innodb_encrypt_log, encrypt_binlog and a key management plugin
+#           (file_key_management and others) on every supported 10.x and 11.x release
+# The plugin inventory (config_review only) and the encrypted table count are needed; without them
+# the rules are skipped, so health_check, which collects neither, is unchanged.
+
+_MYSQL_LOG_ENCRYPT_VARS = (
+    ("binlog_encryption", (8, 0, 14), "log_bin"),
+    ("innodb_redo_log_encrypt", (8, 0, 1), None),
+    ("innodb_undo_log_encrypt", (8, 0, 1), None),
+)
+_MARIADB_LOG_ENCRYPT_VARS = (
+    ("innodb_encrypt_log", (10, 1, 0), None),
+    ("encrypt_binlog", (10, 1, 3), "log_bin"),
+)
+_MARIADB_KEY_PLUGINS = (
+    "file_key_management",
+    "aws_key_management",
+    "hashicorp_key_management",
+    "simple_key_management",
+)
+_FILE_KEY_PROVIDERS = ("keyring_file", "keyring_encrypted_file", "file_key_management")
+
+
+def _keyring_loaded(c: _Ctx) -> bool | None:
+    """True/False when the plugin inventory is readable, None when it is not."""
+    if c.managed or not _plugins_ready(c):
+        return None  # managed services hide the keyring; storage encryption is theirs
+    names = _plugin_names(c)
+    wanted = _MARIADB_KEY_PLUGINS if c.info.is_mariadb else ("keyring",)
+    if _have_any(names, wanted):
+        return True
+    if not c.info.is_mariadb and _components_unreadable(c):
+        return None  # a keyring component may be loaded; mysql.component was not readable
+    return False
+
+
+def _encrypted_count(c: _Ctx) -> int | None:
+    enc = c.encryption
+    if not enc or not enc.get("available"):
+        return None
+    return int(enc.get("count") or 0)
+
+
+def _enc_default_off(c: _Ctx) -> Any:
+    if c.info.is_mariadb:
+        name = "innodb_encrypt_tables"
+    elif c.info.at_least(8, 0, 16):
+        name = "default_table_encryption"
+    else:
+        return _SKIP
+    if not c.has(name):
+        return _SKIP
+    loaded = _keyring_loaded(c)
+    if loaded is None:
+        return _SKIP
+    if not loaded or str(c.v[name]).strip().upper() not in ("OFF", "0", "FALSE"):
+        return None
+    where = "key management plugin" if c.info.is_mariadb else "keyring"
+    return make_finding(
+        "encryption_default_off_with_keyring",
+        "info",
+        "security",
+        "A keyring is loaded but new tables are not encrypted by default",
+        f"{name} is OFF while a {where} is available, so tables are created unencrypted unless "
+        "each CREATE TABLE asks for encryption.",
+        f"If policy requires encryption at rest, set {name} = ON (MariaDB: ON or FORCE) in the "
+        "server config; existing tables stay as they are until rebuilt. Skip it if "
+        "encryption is handled at the volume level.",
+    )
+
+
+def _enc_logs_off(c: _Ctx) -> Any:
+    specs = _MARIADB_LOG_ENCRYPT_VARS if c.info.is_mariadb else _MYSQL_LOG_ENCRYPT_VARS
+    if not c.info.is_mariadb and not c.info.at_least(8, 0, 1):
+        return _SKIP  # 5.7 can encrypt tables only
+    present = [(n, gate, dep) for n, gate, dep in specs if c.has(n) and c.info.at_least(*gate)]
+    if not present:
+        return _SKIP
+    loaded = _keyring_loaded(c)
+    count = _encrypted_count(c)
+    if loaded is None and count is None:
+        return _SKIP
+    if not loaded and not count:
+        return None  # encryption at rest is not in use here; nothing to complete
+    off = [
+        n
+        for n, _gate, dep in present
+        if not _is_on(c.v[n]) and (dep is None or _is_on(c.v.get(dep)))
+    ]
+    if not off:
+        return None
+    severity = "warning" if count else "info"
+    return make_finding(
+        "encryption_logs_unencrypted",
+        severity,
+        "security",
+        "Encryption at rest is in use but server logs are not encrypted",
+        f"{', '.join(off)} is OFF while a keyring is loaded or encrypted tables exist, so row "
+        "data can still reach disk in the binary log, redo log or undo log in clear text.",
+        "Enable them as a planned change (binlog_encryption and the log variables need the "
+        "keyring working first; some are static and need a restart). Skip them if volume-level "
+        "encryption covers the log files.",
+    )
+
+
+def _enc_keyring_missing(c: _Ctx) -> Any:
+    count = _encrypted_count(c)
+    loaded = _keyring_loaded(c)
+    if count is None or loaded is None:
+        return _SKIP
+    if not count or loaded:
+        return None
+    return make_finding(
+        "encryption_keyring_missing",
+        "warning",
+        "security",
+        "Encrypted tables exist but no keyring or key management plugin is loaded",
+        f"{count} encrypted table(s) or tablespace(s) were found and the plugin inventory shows "
+        "no keyring plugin, keyring component or key management plugin. After a restart the "
+        "tables may not open and the keys may be gone.",
+        "Confirm which plugin or component provides the keys (SHOW PLUGINS; mysql.component) "
+        "and load it in the server config before the next restart. Back up the key file or "
+        "key server together with the data.",
+    )
+
+
+def _enc_key_in_file(c: _Ctx) -> Any:
+    if c.managed or not _plugins_ready(c):
+        return _SKIP
+    names = _plugin_names(c)
+    found = sorted(n for n in names if any(k in n for k in _FILE_KEY_PROVIDERS))
+    if not found:
+        return None
+    return make_finding(
+        "encryption_key_in_file",
+        "info",
+        "security",
+        "Encryption keys are kept in a file on the database host",
+        f"Key provider(s) {', '.join(found)} read keys from a file on the same host as the data, "
+        "so anyone who copies the data directory and that file can read the data.",
+        "Keep the key file on a separate protected path, back it up apart from the data, and "
+        "consider a key server provider (keyring_okv, keyring_aws, HashiCorp or AWS key "
+        "management plugin).",
+    )
+
+
+ENCRYPTION_RULES: tuple[tuple[str, Rule], ...] = (
+    ("encryption_default_off_with_keyring", _enc_default_off),
+    ("encryption_logs_unencrypted", _enc_logs_off),
+    ("encryption_keyring_missing", _enc_keyring_missing),
+    ("encryption_key_in_file", _enc_key_in_file),
+)
+
+
 # Rules whose advice (edit the server config, set super_read_only, ...) cannot be followed on a
 # managed service; they are reported under skipped_checks, not as findings.
 MANAGED_INAPPLICABLE_RULES = frozenset(
@@ -1082,16 +1249,17 @@ def run_config_rules(
     platform: dict[str, Any] | None = None,
     skipped: list[dict[str, str]] | None = None,
     plugins: dict[str, Any] | None = None,
+    encryption: dict[str, Any] | None = None,
 ) -> tuple[list[Finding], list[str]]:
     """Return (findings, ids of the rules that could be evaluated on this server).
 
     ``role`` ({"replica": bool|None, "source": bool|None}) enables the replication rules; without
     it they are skipped. ``status`` only feeds the write-rate check of binlog_row_image.
     """
-    ctx = _Ctx(variables, info, user_data_bytes, role, status, platform, plugins)
+    ctx = _Ctx(variables, info, user_data_bytes, role, status, platform, plugins, encryption)
     findings: list[Finding] = []
     checked: list[str] = []
-    for rule_id, rule in (*CONFIG_RULES, *PLUGIN_RULES, *REPLICATION_RULES):
+    for rule_id, rule in (*CONFIG_RULES, *PLUGIN_RULES, *ENCRYPTION_RULES, *REPLICATION_RULES):
         if ctx.managed and rule_id in MANAGED_INAPPLICABLE_RULES:
             if skipped is not None:
                 skipped.append(

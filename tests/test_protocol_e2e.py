@@ -11,9 +11,12 @@ import threading
 from pathlib import Path
 
 import anyio
+import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import MCPError
+
+pytestmark = pytest.mark.slow  # every test spawns the server subprocess
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "tests" / "e2e_launcher.py"
