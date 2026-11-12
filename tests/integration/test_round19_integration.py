@@ -59,9 +59,13 @@ def test_config_review_status_transaction_optimizer_and_lifecycle(monitor_settin
         assert f["id"] in catalog.CATALOG or f["id"].startswith("config_drift_"), f["id"]
     assert info["support_status"]["status"] in {"lts", "innovation", "eol", "unknown"}
     assert info["support_status"]["series"].count(".") == 1
-    # the image under test (mysql 8.4, mariadb 11.8) is a supported LTS series
-    assert info["support_status"]["status"] == "lts", info["support_status"]
-    assert not {f["id"] for f in rep["findings"]} & {"version_eol", "version_innovation"}
+    ids = {f["id"] for f in rep["findings"]}
+    if info["support_status"]["series"] in {"5.7", "8.0"}:  # MySQL series past end of life
+        assert info["support_status"]["status"] == "eol", info["support_status"]
+        assert "version_eol" in ids
+    else:  # the other images under test are supported LTS series
+        assert info["support_status"]["status"] == "lts", info["support_status"]
+        assert not ids & {"version_eol", "version_innovation"}
     section = tx.get("transactions")
     assert section is not None or "transactions" in tx.get("errors", {}), tx.keys()
     if section is not None:

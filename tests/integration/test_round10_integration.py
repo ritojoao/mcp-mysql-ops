@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from mcp_mysql_ops import tools
@@ -12,6 +14,14 @@ pytestmark = pytest.mark.integration
 
 def test_histograms_end_to_end(root, monitor_settings):
     with root.cursor() as c:
+        c.execute("SELECT VERSION() AS v")
+        raw = str(c.fetchone()["v"])
+        nums = tuple(int(x) for x in re.match(r"(\d+)\.(\d+)", raw).groups())
+        if "mariadb" in raw.lower():
+            if nums < (10, 7):
+                pytest.skip("MariaDB JSON histograms need 10.7+")
+        elif nums < (8, 0):
+            pytest.skip("MySQL histograms need 8.0+")
         c.execute("DROP TABLE IF EXISTS opsdb.hist_t")
         c.execute("CREATE TABLE opsdb.hist_t (id INT PRIMARY KEY, kind INT) ENGINE=InnoDB")
         c.execute("INSERT INTO opsdb.hist_t VALUES (1, 1), (2, 1), (3, 2), (4, 3)")
@@ -56,6 +66,8 @@ def test_safer_step_text_matches_server_flavor(root, monitor_settings):
     with open_session(monitor_settings) as s:
         review = tools.schema_review(s, schema="opsdb")
         is_maria = s.info.is_mariadb
+        if not is_maria and not s.info.at_least(8, 0):
+            pytest.skip("invisible indexes need MySQL 8.0+")
     items = review["redundant_indexes"]["items"]
     steps = [i["safer_step"] for i in items if "safer_step" in i]
     assert steps, items

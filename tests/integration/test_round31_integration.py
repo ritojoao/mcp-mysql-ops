@@ -48,5 +48,6 @@ def test_replication_status_gtid_and_clone_live(monitor_settings):
     assert "available" in g, g
     if g["available"]:
         assert g["rows_estimate"] is None or g["rows_estimate"] >= 0
-    assert "available" in out["clone"], out["clone"]
+    if info.at_least(8, 0, 17):
+        assert "available" in out["clone"], out["clone"]
     assert "gtid_executed_table_bloat" not in {f["id"] for f in out.get("findings", [])}

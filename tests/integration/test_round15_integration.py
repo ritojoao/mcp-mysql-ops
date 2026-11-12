@@ -42,6 +42,11 @@ def _run(settings: Settings, fn, **kw):
 def role_user(root):
     """A user whose only privilege comes from a default role (SELECT ON mysql.*)."""
     maria = _is_mariadb(root)
+    with root.cursor() as c:
+        c.execute("SELECT VERSION() AS v")
+        raw = str(c.fetchone()["v"])
+    if not maria and raw.startswith("5."):
+        pytest.skip("roles need MySQL 8.0+")
     _drop(root)
     try:
         with root.cursor() as c:

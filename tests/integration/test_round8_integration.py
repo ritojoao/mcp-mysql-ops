@@ -98,7 +98,11 @@ def test_ddl_progress_sees_alter_and_the_queue_behind_it(root, monitor_settings)
             res = tools.ddl_progress(s)
         ours = [d for d in res["ddl"] if d["table"] == "ddl_probe"]
         assert ours, res
-        assert ours[0]["blocked_sessions"] >= 1, ours[0]
+        with open_session(monitor_settings) as s:
+            # MySQL 5.7 ships the metadata-lock instrument disabled, so the queue is invisible
+            queue_visible = s.info.is_mariadb or s.info.at_least(8, 0)
+        if queue_visible:
+            assert ours[0]["blocked_sessions"] >= 1, ours[0]
         assert ours[0]["elapsed_seconds"] >= 1
     finally:
         holder.commit()

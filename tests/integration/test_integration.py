@@ -237,6 +237,8 @@ def test_replication_on_replica(replica_settings):
         assert out["replica"]["statement"] == "SHOW ALL REPLICAS STATUS"
         assert len(out["replica"]["channels"]) >= 1
         assert "Connection_name" in ch and "channel" in ch
+    elif tuple(int(x) for x in out["version"].split(".")) < (8, 0, 0):
+        assert "appliers" not in out  # MySQL 5.7 has no multi-threaded applier tables to report
     else:
         appliers = out["appliers"]
         assert appliers["available"] is True, appliers
@@ -378,7 +380,8 @@ def test_error_log_as_monitor(monitor_settings):
     with open_session(monitor_settings) as s:
         res = tools.error_log(s, since_minutes=10080, min_priority="Note", limit=20)
         flavor = s.info.flavor
-    if flavor == "mariadb":
+        has_error_log = s.info.at_least(8, 0, 22)
+    if flavor == "mariadb" or not has_error_log:
         assert res["available"] is False
         return
     assert res["available"] is True, res

@@ -73,7 +73,8 @@ def _deadlock_count(s: Session, status: dict[str, Any]) -> int | None:
         return None
     try:
         value = s.scalar(
-            "SELECT `COUNT` FROM information_schema.INNODB_METRICS WHERE NAME = 'lock_deadlocks'"
+            "SELECT `COUNT` FROM information_schema.INNODB_METRICS "
+            "WHERE NAME = 'lock_deadlocks' AND STATUS = 'enabled'"
         )
     except pymysql.err.MySQLError:
         return None
