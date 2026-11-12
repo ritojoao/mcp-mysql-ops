@@ -147,7 +147,8 @@ def health_check(
     counts_by_severity and overall keep covering all of them. sections limits the run to the
     named timings keys (status, variables, replication, innodb, long_transactions, lock_waits,
     ddl_progress, deadlock, cluster, users, access, user_data_size, error_log, query_review,
-    schema_columns, clients); the rest are skipped as 'not requested'."""
+    schema_columns, clients, slow_log); the rest are skipped as 'not requested'. slow_log is
+    optional: it runs only when named (it reads mysql.slow_log)."""
     return run(tools.health_check, target=target, min_severity=min_severity, sections=sections)
 
 
@@ -268,6 +269,29 @@ def client_activity(limit: int = 20, target: str | None = None) -> dict[str, Any
     (MySQL) and global Aborted_connects / Connection_errors_*. Sources that are missing or
     disabled are listed in skipped_checks. Host names are sensitive."""
     return run(tools.client_activity, target=target, limit=limit)
+
+
+@_tool
+def slow_log(
+    limit: int = 50,
+    since_minutes: int = 60,
+    min_seconds: float = 0.0,
+    target: str | None = None,
+) -> dict[str, Any]:
+    """Recent statements from mysql.slow_log, newest first (limit up to 500, since_minutes up to
+    10080, min_seconds filters on query_time), plus the same rows grouped by statement text with
+    literals replaced: count, total and max query_time, rows examined per row sent. Works only
+    when log_output includes TABLE and slow_query_log is ON; otherwise it returns
+    available: false with the exact variables an administrator would change (text only, never
+    SET). Without SELECT on mysql.slow_log it is fail-soft (skipped_checks). Statement text is
+    redacted (MYSQL_REDACT_SQL) and truncated; user_host is sensitive."""
+    return run(
+        tools.slow_log,
+        target=target,
+        limit=limit,
+        since_minutes=since_minutes,
+        min_seconds=min_seconds,
+    )
 
 
 @_tool
@@ -678,6 +702,7 @@ TOOL_GROUPS = {
         "error_log",
         "explain_digest",
         "client_activity",
+        "slow_log",
     ),
 }
 
@@ -710,6 +735,7 @@ TOOL_BLURBS: dict[str, str] = {
     "session_detail": "one thread drill-down",
     "deadlock_analysis": "latest deadlock explained",
     "error_log": "recent server errors (MySQL 8.0.22+)",
+    "slow_log": "slow statements from mysql.slow_log (log_output TABLE), grouped",
     "top_queries": "digests ranked by time, with p95/p99 on 8.0+",
     "query_review": "ranked digest-level findings",
     "explain_digest": "plan for one digest",
@@ -764,6 +790,7 @@ INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Workload",
         (
             "top_queries",
+            "slow_log",
             "query_review",
             "explain_digest",
             "index_advice",

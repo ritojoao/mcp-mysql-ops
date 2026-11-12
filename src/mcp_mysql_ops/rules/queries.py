@@ -644,3 +644,84 @@ def index_advice_for_plan(
             }
         )
     return out
+
+
+# ---------------------------------------------------------------------------
+# Slow query log (mysql.slow_log): findings over the grouped result of the slow_log tool
+
+SLOW_LOG_LONG_QUERY_HIGH = 10.0  # long_query_time (s) at or above this catches almost nothing
+SLOW_LOG_RATIO_LIMIT = 1000  # rows examined per row sent
+SLOW_LOG_RATIO_MIN_COUNT = 3  # a ratio over one or two slow executions is noise
+SLOW_LOG_MAX_FINDINGS = 5
+
+
+def slow_log_findings(result: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """Findings from the ``slow_log`` tool result. Pure.
+
+    ``slow_log_disabled`` (info): the slow log is OFF, or ``long_query_time`` is so high that it
+    records almost nothing. ``slow_log_examined_ratio`` (warning): a statement group whose
+    executions examined at least ``SLOW_LOG_RATIO_LIMIT`` rows per row sent. A log that goes to
+    a FILE (or an unreadable ``mysql.slow_log``) is listed in ``skipped_checks`` instead.
+    """
+    out: list[Finding] = []
+    lqt = _to_float(result.get("long_query_time"))
+    log_on = result.get("slow_query_log")
+    off = log_on is not None and str(log_on).strip().upper() in ("0", "OFF", "NO", "FALSE")
+    if off:
+        out.append(
+            make_finding(
+                "slow_log_disabled",
+                "info",
+                "queries",
+                "Slow query log is OFF",
+                "slow_query_log is OFF, so slow statements are not recorded.",
+                "Set slow_query_log = ON, log_output = TABLE (or FILE,TABLE) and a "
+                "long_query_time that fits the workload (for example 1) in the server config.",
+            )
+        )
+    elif lqt is not None and lqt >= SLOW_LOG_LONG_QUERY_HIGH:
+        out.append(
+            make_finding(
+                "slow_log_disabled",
+                "info",
+                "queries",
+                f"long_query_time is {lqt:g} s: the slow log records almost nothing",
+                f"Only statements slower than {lqt:g} s are logged.",
+                "Lower long_query_time (for example 1) to make the slow log useful.",
+            )
+        )
+    reason = _unavailable_reason(result)
+    if reason:
+        if not off:
+            skipped.append(_skipped("slow_log", reason))
+        return out
+    groups = [
+        g
+        for g in result.get("statements") or []
+        if int(g.get("count") or 0) >= SLOW_LOG_RATIO_MIN_COUNT
+    ]
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for g in groups:
+        examined = _to_float(g.get("rows_examined")) or 0.0
+        sent = _to_float(g.get("rows_sent")) or 0.0
+        ratio = examined / max(sent, 1.0)
+        if ratio >= SLOW_LOG_RATIO_LIMIT:
+            scored.append((ratio, g))
+    scored.sort(key=lambda t: -t[0])
+    for ratio, g in scored[:SLOW_LOG_MAX_FINDINGS]:
+        text = str(g.get("statement") or "")
+        if len(text) > QUERY_REVIEW_TEXT_MAX:
+            text = text[:QUERY_REVIEW_TEXT_MAX] + "..."
+        out.append(
+            make_finding(
+                "slow_log_examined_ratio",
+                "warning",
+                "queries",
+                f"Slow statement examines {ratio:.0f} rows per row sent "
+                f"({g.get('count')} executions)",
+                text,
+                "Look for a missing index: explain_digest or index_advice on the matching "
+                "digest from top_queries.",
+            )
+        )
+    return out

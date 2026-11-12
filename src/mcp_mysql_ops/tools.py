@@ -153,6 +153,7 @@ from .collectors.queries import (
     io_hotspots as io_hotspots,
     is_explainable as is_explainable,
     query_review as query_review,
+    slow_log as slow_log,
     summarize_plan as summarize_plan,
     top_queries as top_queries,
     workload_sample as workload_sample,
@@ -1175,8 +1176,11 @@ HEALTH_SECTIONS = (
     "schema_columns",
     "schema_objects",
     "clients",
+    "slow_log",
 )
+OPT_IN_HEALTH_SECTIONS = frozenset({"slow_log"})  # run only when named in ``sections``
 NOT_REQUESTED_REASON = "not requested"
+OPT_IN_REASON = "optional: request it with sections=['slow_log']"
 
 
 def health_check(
@@ -1222,6 +1226,9 @@ def health_check(
         nonlocal exhausted
         if selected is not None and name not in selected:
             skipped.append({"check": name, "reason": NOT_REQUESTED_REASON})
+            return None
+        if selected is None and name in OPT_IN_HEALTH_SECTIONS:
+            skipped.append({"check": name, "reason": OPT_IN_REASON})
             return None
         t0 = clock()
         if budget > 0 and t0 - started >= budget:
@@ -1291,6 +1298,7 @@ def health_check(
         "schema_objects", lambda: stored_objects_report(s, None, 50, skipped)
     )
     inputs["clients"] = gather("clients", lambda: client_activity(s, 20))
+    inputs["slow_log"] = gather("slow_log", lambda: slow_log(s, 20, 60, 0.0))
     inputs["heartbeat_warn_seconds"] = getattr(s, "heartbeat_warn_seconds", 30.0)
     inputs["skipped_checks"] = skipped
     report = advisor.evaluate_health(inputs)

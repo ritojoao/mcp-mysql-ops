@@ -137,3 +137,12 @@ def test_static_audit_every_literal_passes_guard() -> None:
             check_read_only(sql)
         except ReadOnlyViolation as exc:
             pytest.fail(f"{name}: {exc}: {sql[:80]!r}")
+
+
+def test_static_audit_covers_slow_log_select() -> None:
+    hits = [sql for _, sql in _sql_literals() if "mysql.slow_log" in sql]
+    assert hits, "the mysql.slow_log SELECT must be inside the audited literals"
+    for sql in hits:
+        check_read_only(sql)
+        assert re.search(r"\bFROM\s+mysql\.slow_log\b", sql, re.I)
+        assert "%s" in sql and "ORDER BY start_time DESC" in sql

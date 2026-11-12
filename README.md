@@ -12,7 +12,7 @@ Supported servers: MySQL 5.7, 8.0, 8.4 and MariaDB 10.6+ (tested in CI against
 | Tool | What it returns |
 | --- | --- |
 | `list_targets` | Configured database targets: `name`, `host` or `socket`, `port`, `user`, `database` and `tls` mode. `default` is the instance configured through `MYSQL_HOST` and friends; the others come from `MYSQL_TARGETS_FILE` (see Multiple instances). Never returns passwords or password-file contents. Every other tool takes an optional `target` (a name from this list); an unknown name fails with the valid names |
-| `health_check` | **Start here.** One ranked report (`overall` ok/warning/critical): status counters, configuration, replication health, long transactions and history list length, row and metadata lock waits, risky accounts, InnoDB checkpoint age and dirty pages. Checks the account cannot run are listed in `skipped_checks` instead of failing the report. Sections run cheapest first (status, config, replication, transactions, locks, DDL, then accounts, error log, `query_review` and `client_activity`) under a time budget (`MYSQL_HEALTH_BUDGET_SECONDS`, default 20): once it is spent no further section starts, each is listed in `skipped_checks` with reason `time budget exhausted`, and `budget_exhausted` is `true`. `timings` gives `elapsed_ms` per section that ran. Also warns when a DDL has run over 1 hour and is critical when 5 or more sessions queue behind a DDL (`ddl_progress`). Optional `min_severity` (`info` default, `warning` or `critical`) drops lower findings from `findings` while `counts_by_severity` and `overall` still cover all of them. Optional `sections` (list of the `timings` keys: `status`, `variables`, `replication`, `innodb`, `long_transactions`, `lock_waits`, `ddl_progress`, `deadlock`, `cluster`, `users`, `access`, `user_data_size`, `error_log`, `query_review`, `schema_columns`, `clients`) runs only those; the rest are not executed and appear in `skipped_checks` with reason `not requested` (`innodb` also needs `status` and `variables`). Unknown names fail with the list of valid ones. Section `schema_columns` adds the warning `fk_type_mismatch` for foreign keys whose child and parent column differ in type, signedness, length or collation Section `schema_objects` runs the stored-object definer audit (`definer_missing`, `definer_superuser_sql_security_definer`, `events_enabled_scheduler_off`). |
+| `health_check` | **Start here.** One ranked report (`overall` ok/warning/critical): status counters, configuration, replication health, long transactions and history list length, row and metadata lock waits, risky accounts, InnoDB checkpoint age and dirty pages. Checks the account cannot run are listed in `skipped_checks` instead of failing the report. Sections run cheapest first (status, config, replication, transactions, locks, DDL, then accounts, error log, `query_review` and `client_activity`) under a time budget (`MYSQL_HEALTH_BUDGET_SECONDS`, default 20): once it is spent no further section starts, each is listed in `skipped_checks` with reason `time budget exhausted`, and `budget_exhausted` is `true`. `timings` gives `elapsed_ms` per section that ran. Also warns when a DDL has run over 1 hour and is critical when 5 or more sessions queue behind a DDL (`ddl_progress`). Optional `min_severity` (`info` default, `warning` or `critical`) drops lower findings from `findings` while `counts_by_severity` and `overall` still cover all of them. Optional `sections` (list of the `timings` keys: `status`, `variables`, `replication`, `innodb`, `long_transactions`, `lock_waits`, `ddl_progress`, `deadlock`, `cluster`, `users`, `access`, `user_data_size`, `error_log`, `query_review`, `schema_columns`, `clients`, `slow_log`) runs only those; the rest are not executed and appear in `skipped_checks` with reason `not requested` (`innodb` also needs `status` and `variables`). Unknown names fail with the list of valid ones. Section `schema_columns` adds the warning `fk_type_mismatch` for foreign keys whose child and parent column differ in type, signedness, length or collation Section `schema_objects` runs the stored-object definer audit (`definer_missing`, `definer_superuser_sql_security_definer`, `events_enabled_scheduler_off`). |
 | `fleet_overview` | `health_check` summary across every configured target (`list_targets`), worst first. Optional `sections` (as in `health_check`), `min_severity` (default `warning`) and `max_findings_per_target` (default 5). Per target: `name`, `endpoint` (`host:port` or socket path; never the user or a password), `version`, `flavor`, `overall`, `counts_by_severity`, the top findings (`id`, `severity`, `area`, `title`), `findings_not_shown`, `skipped_checks` (count) and `elapsed_ms`. At most 4 targets run at once, each under the `health_check` section budget (`MYSQL_HEALTH_BUDGET_SECONDS`); the whole call stops waiting after that budget times the number of waves of 4 targets, plus the connect timeout. A target that cannot connect, fails authentication or does not finish becomes `status` `unreachable` with the same actionable `hint` as every other tool and never fails the call. Targets are ordered unreachable, critical, warning, ok (then by name); `totals` counts targets per outcome and `counts_by_severity` sums the findings. Takes no `target` argument |
 | `config_drift` | Global variables whose values differ between targets (`targets`, default all; `pattern`, a `SHOW GLOBAL VARIABLES LIKE` pattern, default `%`), for a source against its replicas or between cluster members. Returns only the differing variables with the value per target in `differences`. Instance identity and volatile variables are ignored by a fixed list (`server_id`, `server_uuid`, `hostname`, `report_host`, `port`, `socket`, `pid_file`, paths under the datadir, `gtid_executed`/`gtid_purged`, `gtid_binlog_pos`/`gtid_slave_pos`/`gtid_current_pos`, `log_error`, general and slow log files, timestamp values); only variables present on every compared target are compared (`not_on_all_targets_count` counts the rest). `read_only` / `super_read_only` that differ because the read-only target is a replica are `kind` `expected`, everything else `drift`. Findings: warning for drift in `binlog_format`, `binlog_row_image`, `gtid_mode`, `enforce_gtid_consistency`, `sync_binlog`, `innodb_flush_log_at_trx_commit`, `sql_mode`, `character_set_server`, `collation_server`, `lower_case_table_names`, `transaction_isolation` or a replica `max_allowed_packet` below the source's; one info finding for the others. Values of secret-looking variables are shown as `<redacted>`. An unreachable target is listed in `skipped_checks`. Takes no `target` argument |
 | `config_review` | Rule-based findings over global variables (durability, binlog retention, slow log, `performance_schema`, TLS, `sql_mode`, buffer pool and redo size...), aware of MySQL vs MariaDB and the version. Also role-aware replication/HA rules (replica = `SHOW REPLICA STATUS` returns rows, MariaDB `SHOW ALL REPLICAS STATUS`; source = `log_bin` ON and `SHOW REPLICAS` not empty): replica with `read_only`/`super_read_only` OFF (warning), `relay_log_recovery` OFF (warning), `binlog_format` not ROW on a replica or source (warning), MySQL `gtid_mode` not ON while replicating (info), `log_replica_updates`/`log_slave_updates` OFF on a replica (info), MySQL `replica_parallel_workers` > 1 with `replica_preserve_commit_order` OFF (warning), `binlog_row_image=FULL` on a source above 100 writes/s (info). Nothing fires on a standalone server; an unreadable role is listed in `skipped_checks`. Returns `role`, `findings`, `counts_by_severity`, `checked_rules`, `skipped_checks` Cache sizing and security rules: `table_open_cache_small`, `table_definition_cache_small`, `thread_cache_small` (status counters over uptime, skipped under 10 min of uptime), `open_files_limit_low`, `query_cache_enabled` (5.7 and MariaDB only), `local_infile_on`, `skip_name_resolve_off`, `secure_file_priv_empty`, `innodb_file_per_table_off` and `transaction_isolation_non_default` (info). A rule whose variable is missing on the server (for example the query cache on MySQL 8.0) is skipped, not reported as passed; no new SQL, only more names in the variable and status lists. |
@@ -29,6 +29,7 @@ Supported servers: MySQL 5.7, 8.0, 8.4 and MariaDB 10.6+ (tested in CI against
 | `query_review` | Ranked workload findings per statement digest (no index, rows examined per row sent, disk temp tables, sort merges, error rate, dominant statement); each finding carries a digest for `explain_digest`. Needs `performance_schema` |
 | `error_log` | Recent entries from `performance_schema.error_log` (MySQL 8.0.22+) with counts by priority and top error codes; unavailable on MariaDB and 5.7 |
 | `status_sample` | Two `SHOW GLOBAL STATUS` snapshots `interval_seconds` apart (1-30, default 10; the call blocks that long): per-second rates for the main counters, the interval buffer pool miss ratio and the `Threads_running` / `Threads_connected` gauges. Counter resets are reported in `counter_resets`, never as negative rates |
+| `slow_log` | Recent statements from `mysql.slow_log`, newest first, plus the same rows grouped by statement text (literals replaced): `count`, `total_query_time_s`, `max_query_time_s`, `rows_examined`, `rows_sent`, `examined_per_sent`. Arguments: `limit` (default 50, max 500), `since_minutes` (default 60), `min_seconds` (filter on `query_time`). One fixed `SELECT` with bound parameters. It first reads `@@log_output`, `@@slow_query_log` and `@@long_query_time`; when the log goes to a FILE only or is OFF it returns `available: false` with `advice` naming the variables an administrator would change (`log_output = TABLE` or `FILE,TABLE`, `slow_query_log = ON`, `long_query_time`); the tool never runs `SET`. Without `SELECT` on `mysql.slow_log` it is fail-soft (`skipped_checks`). `sql_text` is redacted (`MYSQL_REDACT_SQL`) and truncated, and the result goes through `MCP_MAX_RESPONSE_KB`. `user_host` is sensitive, so the tool is in the `sensitive` group. `health_check` runs it only when named in `sections` (`slow_log`): `slow_log_disabled` (info: log OFF, or `long_query_time` of 10 s or more) and `slow_log_examined_ratio` (warning: a statement with at least 3 executions examining 1000 or more rows per row sent) |
 | `workload_sample` | What is hurting right now: two reads of `events_statements_summary_by_digest` `interval_seconds` apart (1-60, default 10; the call blocks that long), ranked by the latency added in the window. Per digest (redacted text): calls/s, average latency in the window, rows examined/s, rows sent/s, `no_index_used` and `tmp_disk_tables` deltas. A digest that appears only in the second read counts from zero; one whose counters went down (table truncated in between) is listed in `reset_digests` and dropped. `p95_ms` / `p99_ms` (cumulative `QUANTILE_95` / `QUANTILE_99`) appear on MySQL 8.0+ only; on MariaDB and 5.7 a `quantiles_note` says they are absent. Needs `performance_schema` |
 | `ddl_progress` | Running `ALTER TABLE`, `CREATE`/`DROP INDEX` and `OPTIMIZE TABLE`: pid, redacted statement, stage, `percent_done`, `elapsed_seconds` and a naive `eta_seconds`, plus `blocked_sessions` / `blocked_pids` (sessions waiting for the table's metadata lock, from the `lock_waits` metadata_locks query). MySQL 8.0+ reads `events_stages_current` (`stage/innodb/alter%`); if those instruments or the consumer are disabled they are listed in `skipped_checks` and nothing is changed. MariaDB uses `information_schema.PROCESSLIST` `STAGE` / `MAX_STAGE` / `PROGRESS`. 5.7 uses the stage instruments where enabled, else processlist state only. `health_check` warns when a DDL has run over 1 hour and raises a critical finding when 5 or more sessions queue behind one; advice is text only, nothing is killed |
 | `cluster_status` | Group Replication / InnoDB Cluster members, roles, queues, or Galera state (`wsrep_*`). Returns `type` `group_replication`, `galera` or `none`; a non-clustered server is a normal result. Findings feed `health_check` under the `cluster` area |
@@ -119,6 +120,51 @@ human operator.
 | `replication_lag` | `channel` (optional) | `replication_status`, `status_sample`, `innodb_metrics`, `long_transactions`, `lock_waits`, `error_log` |
 | `lock_contention` | none | `lock_waits`, `processlist`, `long_transactions`, `deadlock_analysis`, `innodb_metrics` |
 
+## Security model
+
+Every claim names the code or test that enforces it.
+
+- **Read-only sessions.** Each connection runs `SET SESSION TRANSACTION READ ONLY`, a per-statement timeout and
+  `lock_wait_timeout` (`MYSQL_LOCK_WAIT_TIMEOUT`, default 5 s) so metadata reads never queue behind DDL
+  (`open_session` in `db.py`; `test_lock_wait_timeout_setting` in `tests/test_readonly_guard.py`).
+- **Statement allow-list.** `check_read_only` in `db.py` lets only `SELECT`, `SHOW`, `WITH` and
+  `EXPLAIN FORMAT=JSON` through, rejects `;`, `INTO OUTFILE/DUMPFILE`, `FOR UPDATE`, `LOCK IN SHARE MODE` and
+  `GET_LOCK`, and raises `ReadOnlyViolation` otherwise (`tests/test_readonly_guard.py`, which also audits every
+  SQL string constant in `collectors/`, `tools.py` and `advisor.py`).
+- **No tool accepts SQL.** Tool arguments are numbers, names, enums and digests (`explain_digest` takes a hex
+  digest, never text). The only identifier ever placed in SQL is `MYSQL_HEARTBEAT_TABLE`, validated at startup
+  (`Settings.from_env`, `tests/test_server.py` checks the tool list against this README).
+- **Raw statement text.** `processlist`, `session_detail`, `lock_waits`, `long_transactions`,
+  `deadlock_analysis`, `top_queries`, `query_review`, `explain_digest` and `slow_log` can return
+  SQL text. With `MYSQL_REDACT_SQL` on (the default) `redact_sql` in `collectors/_common.py` replaces string and numeric
+  literals, hex and bit values and IN-lists with `?` and drops comments (`tests/test_redaction.py`,
+  `tests/test_slow_log.py`). The `sensitive` group (`TOOL_GROUPS` in `server.py`) covers `processlist`, `session_detail`,
+  `explain_digest`, `slow_log` and the account and log readers; `MCP_DISABLED_TOOLS=sensitive` removes them.
+- **Minimal grants.** The block below is what `access_check` expects; `tests/test_security_docs.py` fails if it
+  drifts from `RECOMMENDED_GRANTS` and `assess_grants` in `rules/accounts.py`. `access_check` reports any privilege
+  beyond monitoring as `access_excess_privileges`.
+- **HTTP.** A non-loopback `--host` refuses to start without `MCP_AUTH_TOKEN` (bearer token) unless
+  `--allow-unauthenticated` is passed (`main` in `server.py`; `tests/test_server.py`). stdio has no network
+  surface.
+- **TLS and password.** `MYSQL_SSL_MODE`, `MYSQL_SSL_CA`, `MYSQL_SSL_CERT`/`MYSQL_SSL_KEY` and
+  `MYSQL_SSL_VERIFY_IDENTITY` configure the database connection; `VERIFY_CA` and `VERIFY_IDENTITY` need a CA.
+  `MYSQL_PASSWORD_FILE` keeps the password out of the environment and cannot be combined with `MYSQL_PASSWORD`;
+  error messages never contain it (`Settings.from_env`; `tests/test_db.py`).
+
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+
+```sql
+-- required
+GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'mcp_monitor'@'%';
+GRANT SELECT ON performance_schema.* TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.user TO 'mcp_monitor'@'%';
+-- MariaDB 10.5+ only
+GRANT SLAVE MONITOR ON *.* TO 'mcp_monitor'@'%';
+-- optional
+GRANT SELECT ON sys.* TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.slow_log TO 'mcp_monitor'@'%';
+```
+
 ## Monitoring account
 
 ```sql
@@ -200,7 +246,7 @@ Loopback hosts (`127.0.0.1`, `localhost`, `::1`) do not require a token. stdio i
 | `MYSQL_CONNECT_RETRIES` | `2` | Extra attempts when opening a connection fails with client error 2002, 2003, 2006 or 2013 or a socket error, waiting 0.5 s then 1 s. Connect and version handshake only; never 1045 or 1040, never after a tool's first query. `0` disables |
 | `MCP_MAX_RESPONSE_KB` | `256` | Largest tool response in KiB of JSON; above it the longest lists are halved until it fits (see Response size budget). `0` disables |
 
-Tool lists accept tool names and the group `sensitive` (`users`, `session_detail`, `processlist`, `error_log`, `explain_digest`, `client_activity`). An unknown name exits with code 2 and prints the valid names; setting both lists is an error. Prompts are kept when a tool they mention is removed: each prompt then ends with a line naming the disabled tools, so the client knows why a step is unavailable.
+Tool lists accept tool names and the group `sensitive` (`users`, `session_detail`, `processlist`, `error_log`, `explain_digest`, `client_activity`, `slow_log`). An unknown name exits with code 2 and prints the valid names; setting both lists is an error. Prompts are kept when a tool they mention is removed: each prompt then ends with a line naming the disabled tools, so the client knows why a step is unavailable.
 
 A bad number or inconsistent TLS/password settings stop the server at startup with a one-line message on
 stderr and exit code 2. Secrets are never logged or echoed.
@@ -299,6 +345,16 @@ the version. `.github/workflows/release.yml` builds with `uv build`, smoke-insta
 and `__version__` differ, and publishes to PyPI through trusted publishing (OIDC, `id-token: write`, the
 `pypi` environment); no token is stored in the repository. One-time setup: add this repository and workflow
 as a trusted publisher in the PyPI project settings and create the `pypi` environment on GitHub.
+
+Tag procedure (this repository never tags or pushes for you):
+
+1. Move the `[Unreleased]` entries of `CHANGELOG.md` under a new `## [X.Y.Z] - date` heading and update the
+   compare links at the bottom; set `__version__` to `X.Y.Z`. `tests/test_release.py` fails if the top
+   changelog version and `__version__` differ.
+2. Run `uv run python -I -m pytest -q`, `uv run ruff check .`, `uv run mypy src` and `uv build`.
+3. Optional dry run: start the Release workflow by hand (Actions, Run workflow, `dry_run`). It builds the wheel
+   and sdist and smoke-installs the wheel but skips the publish job.
+4. After merging: `git tag vX.Y.Z && git push origin vX.Y.Z`. Only the tag push publishes.
 
 The idea comes from [MCP-PostgreSQL-Ops](https://github.com/call518/MCP-PostgreSQL-Ops); this is an independent
 implementation for MySQL.

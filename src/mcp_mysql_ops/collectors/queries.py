@@ -755,3 +755,183 @@ def index_advice(
         "note": "Advisory only. Verify each suggestion with EXPLAIN after creating the index; "
         "this server never creates indexes.",
     }
+
+
+# ---------------------------------------------------------------------------
+# Slow query log table (mysql.slow_log)
+
+SLOW_LOG_FETCH_CHARS = 8192  # statement text read per row; the rest is cut by the server
+SLOW_LOG_LIMIT_MAX = 500
+SLOW_LOG_SINCE_MAX_MINUTES = 7 * 24 * 60
+_SLOW_LOG_UNREADABLE = {1044, 1142, 1143, 1146, 1227}  # no privilege / table missing: fail-soft
+
+SLOW_LOG_ADVICE_FILE = (
+    "slow_log reads mysql.slow_log, which is filled only when log_output includes TABLE. "
+    "To use it, an administrator sets (config file, or SET GLOBAL; this tool never runs SET): "
+    "log_output = 'TABLE' (or 'FILE,TABLE') and slow_query_log = 'ON'."
+)
+SLOW_LOG_ADVICE_OFF = (
+    "The slow query log is OFF. An administrator sets (config file, or SET GLOBAL; this tool "
+    "never runs SET): slow_query_log = 'ON', log_output = 'TABLE' (or 'FILE,TABLE') and "
+    "long_query_time to a value that fits the workload (for example 1)."
+)
+
+
+def _slow_seconds(value: Any) -> float | None:
+    """TIME(6) as seconds: pymysql returns timedelta, some drivers a 'HH:MM:SS.ffffff' string."""
+    if value is None:
+        return None
+    if hasattr(value, "total_seconds"):
+        return round(float(value.total_seconds()), 6)
+    text = str(value).strip()
+    m = re.fullmatch(r"(-?)(\d+):(\d{2}):(\d{2}(?:\.\d+)?)", text)
+    if m:
+        secs = int(m.group(2)) * 3600 + int(m.group(3)) * 60 + float(m.group(4))
+        return round(-secs if m.group(1) else secs, 6)
+    try:
+        return round(float(text), 6)
+    except ValueError:
+        return None
+
+
+def _slow_text(value: Any) -> str:
+    """sql_text is a BLOB on MySQL and TEXT on MariaDB."""
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _slow_log_unavailable(
+    reason: str, variables: dict[str, Any], advice: str | None = None
+) -> dict[str, Any]:
+    out = _unavailable(reason)
+    out.update(variables)
+    if advice:
+        out["advice"] = advice
+    return out
+
+
+def group_slow_log(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group slow log rows by statement text with literals replaced (always, for the key).
+
+    Rows carry ``statement`` (already redacted text), ``query_time_s``, ``rows_examined``,
+    ``rows_sent`` and ``start_time``. Result ordered by total query time, then count.
+    """
+    groups: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        key = re.sub(r"\s+", " ", str(r.get("statement") or "")).strip()
+        g = groups.setdefault(
+            key,
+            {
+                "statement": key[:QUERY_TEXT_MAX],
+                "count": 0,
+                "total_query_time_s": 0.0,
+                "max_query_time_s": 0.0,
+                "rows_examined": 0,
+                "rows_sent": 0,
+                "last_seen": None,
+            },
+        )
+        qt = _num(r.get("query_time_s"))
+        g["count"] += 1
+        g["total_query_time_s"] = round(g["total_query_time_s"] + qt, 6)
+        g["max_query_time_s"] = max(g["max_query_time_s"], qt)
+        g["rows_examined"] += int(_num(r.get("rows_examined")))
+        g["rows_sent"] += int(_num(r.get("rows_sent")))
+        seen = r.get("start_time")
+        if seen is not None and (g["last_seen"] is None or str(seen) > str(g["last_seen"])):
+            g["last_seen"] = seen
+    out = list(groups.values())
+    for g in out:
+        g["examined_per_sent"] = (
+            round(g["rows_examined"] / g["rows_sent"], 1) if g["rows_sent"] else None
+        )
+    out.sort(key=lambda g: (-g["total_query_time_s"], -g["count"]))
+    return out
+
+
+def slow_log(
+    s: Session, limit: int = 50, since_minutes: int = 60, min_seconds: float = 0.0
+) -> dict[str, Any]:
+    """Recent statements from ``mysql.slow_log`` (log_output includes TABLE) and a grouped view.
+
+    One fixed SELECT with bound parameters. Checks ``log_output`` and ``slow_query_log`` first and
+    answers ``available: false`` with text advice when the log goes to FILE or is OFF; never
+    changes a variable. A missing privilege or table is fail-soft (``skipped_checks``).
+    Statement text is redacted (``MYSQL_REDACT_SQL``) and cut to ``QUERY_TEXT_MAX``.
+    """
+    limit = clamp(limit, 1, SLOW_LOG_LIMIT_MAX)
+    since_minutes = clamp(since_minutes, 1, SLOW_LOG_SINCE_MAX_MINUTES)
+    min_secs = min(max(_num(min_seconds), 0.0), 86400.0)
+    cfg = (
+        s.one(
+            "SELECT @@global.log_output AS log_output, @@global.slow_query_log AS slow_query_log, "
+            "@@global.long_query_time AS long_query_time"
+        )
+        or {}
+    )
+    variables = {
+        "log_output": cfg.get("log_output"),
+        "slow_query_log": cfg.get("slow_query_log"),
+        "long_query_time": cfg.get("long_query_time"),
+    }
+    outputs = {p.strip().upper() for p in str(variables["log_output"] or "").split(",")}
+    if str(variables["slow_query_log"]).strip().upper() not in ("1", "ON"):
+        return _slow_log_unavailable("slow_query_log is OFF", variables, SLOW_LOG_ADVICE_OFF)
+    if "TABLE" not in outputs:
+        return _slow_log_unavailable(
+            f"log_output is {variables['log_output']!s}: the slow log goes to a file, not to "
+            "mysql.slow_log",
+            variables,
+            SLOW_LOG_ADVICE_FILE,
+        )
+    try:
+        rows = s.all(
+            f"""SELECT start_time, user_host, query_time, lock_time, rows_sent, rows_examined, db,
+                       LEFT(sql_text, {SLOW_LOG_FETCH_CHARS}) AS sql_text
+                FROM mysql.slow_log
+                WHERE start_time >= NOW(6) - INTERVAL %s MINUTE AND query_time >= SEC_TO_TIME(%s)
+                ORDER BY start_time DESC
+                LIMIT %s""",
+            [since_minutes, min_secs, limit],
+        )
+    except pymysql.err.MySQLError as exc:
+        if exc.args and exc.args[0] in _SLOW_LOG_UNREADABLE:
+            msg = str(exc.args[-1]) if exc.args else str(exc)
+            out = _slow_log_unavailable(msg, variables)
+            out["skipped_checks"] = [{"check": "slow_log", "reason": msg}]
+            return out
+        raise
+    entries: list[dict[str, Any]] = []
+    for r in rows:
+        text = redact_sql(_slow_text(r.get("sql_text"))) or ""
+        shown = _rd(s, _slow_text(r.get("sql_text"))) or ""
+        entries.append(
+            {
+                "start_time": r.get("start_time"),
+                "user_host": r.get("user_host"),
+                "query_time_s": _slow_seconds(r.get("query_time")),
+                "lock_time_s": _slow_seconds(r.get("lock_time")),
+                "rows_sent": int(_num(r.get("rows_sent"))),
+                "rows_examined": int(_num(r.get("rows_examined"))),
+                "db": r.get("db"),
+                "sql_text": shown[:QUERY_TEXT_MAX],
+                "statement": text,
+            }
+        )
+    statements = group_slow_log(entries)
+    for e in entries:
+        del e["statement"]  # grouping key only; sql_text is the shown text
+    return {
+        "available": True,
+        **variables,
+        "since_minutes": since_minutes,
+        "min_seconds": min_secs,
+        "limit": limit,
+        "returned": len(entries),
+        "truncated": len(entries) >= limit,
+        "statements": statements,
+        "entries": entries,
+    }

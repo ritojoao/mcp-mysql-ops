@@ -586,13 +586,6 @@ GALERA_STATUS = (
 )
 
 
-def _int_or_none(v: Any) -> int | None:
-    try:
-        return int(float(v))
-    except (TypeError, ValueError):
-        return None
-
-
 def _float_or_none(v: Any) -> float | None:
     try:
         return float(v)

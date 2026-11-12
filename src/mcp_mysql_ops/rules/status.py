@@ -26,7 +26,7 @@ from .innodb import (
     _transaction_findings,
     innodb_findings,
 )
-from .queries import _query_review_health
+from .queries import _query_review_health, slow_log_findings
 from .replication import _replication_findings, cluster_findings, role_from_replication
 from .schema import fk_mismatch_findings, stored_object_findings
 
@@ -225,7 +225,7 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
     ``{"available": False, "reason": ...}`` moves the check to ``skipped_checks``.
     Keys: server, info, variables, status, user_data_bytes, replication, innodb, long_transactions,
     lock_waits, ddl, deadlock, users, cluster, access, error_log, query_review, clients,
-    skipped_checks.
+    slow_log (optional), skipped_checks.
     """
     skipped: list[dict[str, str]] = list(inputs.get("skipped_checks") or [])
     findings: list[Finding] = []
@@ -300,6 +300,8 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         findings += stored_object_findings(inputs["schema_objects"], skipped)
     if inputs.get("clients") is not None:
         findings += client_findings(inputs["clients"], skipped)
+    if inputs.get("slow_log") is not None:
+        findings += slow_log_findings(inputs["slow_log"], skipped)
     if variables.get("performance_schema") is not None and not _is_on(
         variables["performance_schema"]
     ):
