@@ -28,7 +28,7 @@ All notable changes to this project are documented here. The format follows
 ### Verified
 
 - Unit suite: 1785 passed, 110 skipped (integration skipped without a server).
-- `test_round33_integration` passed on `mysql:8.4` (5 passed, 1 skipped, 2026-11-12). `mariadb:11.8` was not run: `/c` fell to 2 GB free, below the 3 GB preflight. Pending: docs/VERIFICATION.md.
+- `test_round33_integration` passed on `mysql:8.4` and `mariadb:11.8` (5 passed, 1 skipped each, 2026-11-12). No MariaDB-specific differences found; no collector change needed. The ledger has no pending modules.
 
 ## [0.15.0] - 2026-11-12
 

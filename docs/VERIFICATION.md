@@ -11,12 +11,12 @@ lists them. `tests/integration/VERIFIED.json` is the ledger (module -> flavors t
 Output of `python -I scripts/verification_status.py` (a unit test keeps this block equal to it):
 
 ```text
-test_round33_integration: mariadb:11.8
+all verified
 ```
 
-Every module except `test_round33_integration` ran on both `mysql:8.4` and `mariadb:11.8` (ledger dates 2026-11-12).
-`test_round33_integration` (failover_readiness) passed on `mysql:8.4` on 2026-11-12; `mariadb:11.8` is
-pending because the disk preflight (3 GB free on `/c`) failed after the first run.
+Every module ran on both `mysql:8.4` and `mariadb:11.8` (ledger dates 2026-11-12).
+`test_round33_integration` (failover_readiness) passed on `mysql:8.4` and on `mariadb:11.8` (5 passed,
+1 skipped each, 2026-11-12).
 `test_round31_integration` (TLS inputs, session defaults, GTID table and clone blocks) ran on both in
 round 32.
 `test_round28_integration` (osc leftovers, encryption-at-rest count, digest regression block) ran on
@@ -32,11 +32,7 @@ DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh -k test_round31_inte
 DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh -k test_round31_integration
 ```
 
-Pending at the time of writing (needs the 3 GB preflight, see Disk requirement):
-
-```bash
-DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh -k test_round33_integration
-```
+Nothing is pending at the time of writing.
 
 On Windows with Docker inside WSL:
 
@@ -56,9 +52,7 @@ removes its own containers, network and anonymous volumes on exit and prunes unt
 never prunes named volumes.
 
 `python -I scripts/verification_status.py` exits 1 (with a `NOT VERIFIED:` line on stderr) while any
-module is pending, so a release or CI step can use it as a gate: it cannot pass while
-`test_round33_integration` has not run on both flavors. Round 34 had 2.5 GB free on `/c`, below
-the 3 GB preflight, so Docker was not started and the ledger is unchanged.
+module is pending, so a release or CI step can use it as a gate. It currently exits 0.
 
 ## After a run
 
