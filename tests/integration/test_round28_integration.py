@@ -17,6 +17,8 @@ def test_osc_leftovers_live(root, monitor_settings):
         c.execute("DROP TABLE IF EXISTS opsdb.osc_t")
         c.execute("CREATE TABLE opsdb._x_gho (id INT PRIMARY KEY) ENGINE=InnoDB")
         c.execute("CREATE TABLE opsdb.osc_t (id INT PRIMARY KEY) ENGINE=InnoDB")
+        # information_schema.TRIGGERS only lists triggers the caller holds TRIGGER on.
+        c.execute("GRANT TRIGGER ON opsdb.* TO 'mcp_monitor'@'%'")
         c.execute(
             "CREATE TRIGGER opsdb.pt_osc_opsdb_osc_t_ins AFTER INSERT ON opsdb.osc_t "
             "FOR EACH ROW SET @pt_osc = 1"
@@ -36,6 +38,7 @@ def test_osc_leftovers_live(root, monitor_settings):
     finally:
         with root.cursor() as c:
             c.execute("DROP TRIGGER IF EXISTS opsdb.pt_osc_opsdb_osc_t_ins")
+            c.execute("REVOKE TRIGGER ON opsdb.* FROM 'mcp_monitor'@'%'")
             c.execute("DROP TABLE IF EXISTS opsdb._x_gho")
             c.execute("DROP TABLE IF EXISTS opsdb.osc_t")
 

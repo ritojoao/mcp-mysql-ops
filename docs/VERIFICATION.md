@@ -11,14 +11,13 @@ lists them. `tests/integration/VERIFIED.json` is the ledger (module -> flavors t
 Output of `python -I scripts/verification_status.py` (a unit test keeps this block equal to it):
 
 ```text
-test_round28_integration: mysql:8.4, mariadb:11.8
+all verified
 ```
 
-`test_round28_integration` (gh-ost and pt-online-schema-change leftovers, encryption-at-rest
-count, digest regression block) is checked in but has not run: the drive had under 3 GB free
-when round 28 was cut, below the `test-docker.sh` preflight. Every other module ran on both
-`mysql:8.4` and `mariadb:11.8` (ledger dates 2026-11-12). Run the two commands below with
-`-k test_round28_integration`, then add the module to the ledger.
+Every module ran on both `mysql:8.4` and `mariadb:11.8` (ledger dates 2026-11-12).
+`test_round28_integration` (osc leftovers, encryption-at-rest count, digest regression block) ran on
+both in round 29. The osc trigger scan needs the TRIGGER privilege: `information_schema.TRIGGERS`
+hides triggers from a user without it, so the test grants it on `opsdb`.
 
 ## Commands
 
