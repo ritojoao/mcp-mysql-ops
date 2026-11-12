@@ -65,4 +65,5 @@ jobs:
         env:
           DB_IMAGE: ${{ matrix.image }}
           WITH_REPLICA: "1"
+          PULL_OK: "1"
         run: bash scripts/test-docker.sh -q
