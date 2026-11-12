@@ -31,6 +31,7 @@ HUGE_LIMIT = 10**9
 CAPS: dict[str, tuple[str, int, int]] = {
     "processlist": ("limit", 50, 1000),
     "client_activity": ("limit", 20, 200),
+    "account_workload": ("limit", 20, 200),
     "slow_log": ("limit", 50, 500),
     "long_transactions": ("limit", 50, 1000),
     "lock_waits": ("limit", 50, 1000),
@@ -61,7 +62,7 @@ NOT_DRIVEN = {
 }
 
 # `limit` is applied in Python to a fixed-size fetch, so it is not a SQL bound.
-IN_MEMORY = {"query_review", "workload_sample", "schema_review"}
+IN_MEMORY = {"query_review", "workload_sample", "schema_review", "account_workload"}
 
 ARGS: dict[str, Any] = {
     "pid": 1,

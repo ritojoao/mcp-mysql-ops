@@ -14,6 +14,7 @@ from typing import Any
 import pymysql
 
 from . import advisor, changes
+from .budget import response_budget_kb
 from .collectors._common import (
     _ACCESS_DENIED as _ACCESS_DENIED,
     _IN_LIST_RE as _IN_LIST_RE,
@@ -68,7 +69,10 @@ from .collectors.activity import (
     session_detail as session_detail,
 )
 from .collectors.backup import backup_signals as backup_signals
-from .collectors.clients import client_activity as client_activity
+from .collectors.clients import (
+    account_workload as account_workload,
+    client_activity as client_activity,
+)
 from .collectors.ddl_advice import ddl_advice as ddl_advice
 from .collectors.histograms import (
     histograms_by_column as histograms_by_column,
@@ -151,6 +155,7 @@ from .collectors.queries import (
     _table_io_row as _table_io_row,
     _wait_row as _wait_row,
     compute_digest_deltas as compute_digest_deltas,
+    digest_detail as digest_detail,
     explain_digest as explain_digest,
     index_advice as index_advice,
     io_hotspots as io_hotspots,
@@ -214,6 +219,7 @@ from .collectors.upgrade import (
 )
 from .compat import PLATFORM_VARIABLES, detect_platform, support_status
 from .db import Session
+from .report import render_health_markdown
 
 # ---------------------------------------------------------------------------
 # Server
@@ -1237,6 +1243,7 @@ HEALTH_SECTIONS = (
     "query_review",
     "schema_columns",
     "schema_objects",
+    "account_workload",
     "clients",
     "slow_log",
     "capacity",
@@ -1261,6 +1268,7 @@ def health_check(
     sections: list[str] | None = None,
     since_last: bool = False,
     store_key: str | None = None,
+    format: str = "json",
 ) -> dict[str, Any]:
     """One ranked report across status, configuration, replication, transactions, locks, accounts.
 
@@ -1279,7 +1287,12 @@ def health_check(
     ``store_key`` (the target name; a few targets at most, nothing on disk). ``since_last=True``
     adds a ``changes`` block against the previous call: ``new``, ``resolved``, ``worsened``
     (severity went up) and ``previous_run_at``; a first run returns it empty with a ``note``.
+
+    ``format="markdown"`` adds the key ``markdown`` (see report.render_health_markdown) and keeps
+    every other key; ``"json"`` (default) returns the result unchanged.
     """
+    if format not in ("json", "markdown"):
+        raise ValueError(f"unknown format {format!r}. Valid values: json, markdown")
     if min_severity not in advisor.SEVERITIES:
         raise ValueError(
             f"unknown min_severity {min_severity!r}. Valid values: {', '.join(advisor.SEVERITIES)}"
@@ -1377,6 +1390,7 @@ def health_check(
     inputs["schema_objects"] = gather(
         "schema_objects", lambda: stored_objects_report(s, None, 50, skipped)
     )
+    inputs["account_workload"] = gather("account_workload", lambda: account_workload(s, 10))
     inputs["clients"] = gather("clients", lambda: client_activity(s, 20))
     inputs["slow_log"] = gather("slow_log", lambda: slow_log(s, 20, 60, 0.0))
     inputs["capacity"] = gather("capacity", lambda: capacity_overview(s))
@@ -1403,4 +1417,9 @@ def health_check(
     report["timings"] = timings
     report["budget_exhausted"] = exhausted
     report["budget_seconds"] = budget if budget > 0 else None
+    if format == "markdown":
+        kb = response_budget_kb()
+        report["markdown"] = render_health_markdown(
+            report, max_bytes=int(kb * 1024 * 0.4) if kb > 0 else None
+        )
     return report

@@ -39,6 +39,7 @@ UNBOUNDED_OK = {
     "innodb_metrics": "fixed metric list",
     "table_detail": "one table; partition list capped by PARTITION_DETAIL_LIMIT",
     "explain_digest": "one digest",
+    "digest_detail": "one digest; at most 50 schema rows and 500 histogram buckets",
     "variables": "name filter required, response budget applies",
     "users": "capped in SQL and by the response budget",
 }

@@ -148,6 +148,33 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "Run connection_summary and client_activity.",
         "Check the application pool size and that other clients still fit in max_connections.",
     ),
+    "account_latency_dominant": (
+        "info",
+        "queries",
+        "One account causes most of the statement latency",
+        "A single account accounts for more than 70% of the total statement latency recorded "
+        "in performance_schema, so its workload shapes the whole server.",
+        "Run account_workload and compare latency_share_pct; then top_queries and query_review.",
+        "Identify the application behind the account and its heaviest statements; consider a "
+        "separate account per workload and per-account limits applied by the operator.",
+    ),
+    "account_error_rate_high": (
+        "warning",
+        "queries",
+        "Account with a high share of failing statements",
+        "More than 5% of an account's statements end in an error (duplicate keys, deadlocks, "
+        "lock wait timeouts, missing objects).",
+        "Run account_workload (errors, error_pct), then top_queries order_by=errors and error_log.",
+        "Fix the failing statements in the application; retry storms multiply the load.",
+    ),
+    "account_no_index_high": (
+        "warning",
+        "queries",
+        "Account whose statements mostly use no index",
+        "More than half of an account's statements ran without a usable index (full scans).",
+        "Run account_workload (no_index_pct), then query_review and index_advice.",
+        "Add the missing indexes after checking them on a replica; this server never runs DDL.",
+    ),
     # configuration
     "sync_binlog_not_durable": (
         "warning",

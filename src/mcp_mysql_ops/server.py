@@ -190,6 +190,7 @@ def health_check(
     sections: list[str] | None = None,
     target: str | None = None,
     since_last: bool = False,
+    format: Literal["json", "markdown"] = "json",
 ) -> dict[str, Any]:
     """Start here. One ranked findings report (overall ok/warning/critical) across status,
     configuration, replication, long transactions, lock waits and risky accounts.
@@ -204,7 +205,11 @@ def health_check(
     since_last=true adds a changes block against the previous health_check of the same target in
     this server process: new, resolved and worsened (severity up) findings (matched by code and
     subject) and previous_run_at. A first run returns it empty with a note. The previous finding
-    sets are kept in memory only (a few targets, nothing on disk, lost on restart)."""
+    sets are kept in memory only (a few targets, nothing on disk, lost on restart).
+    format=markdown adds the key markdown: a ticket-ready report (findings table ordered by
+    severity with trimmed evidence and fix hints, the changes block, skipped checks, section
+    timings, truncation notes) rendered from the same result, no extra SQL; every other key stays.
+    The default json adds nothing."""
     return run(
         tools.health_check,
         target=target,
@@ -212,6 +217,7 @@ def health_check(
         sections=sections,
         since_last=since_last,
         store_key=target or "default",
+        format=format,
     )
 
 
@@ -350,6 +356,19 @@ def client_activity(limit: int = 20, target: str | None = None) -> dict[str, Any
     (MySQL) and global Aborted_connects / Connection_errors_*. Sources that are missing or
     disabled are listed in skipped_checks. Host names are sensitive."""
     return run(tools.client_activity, target=target, limit=limit)
+
+
+@_tool
+def account_workload(limit: int = 20, target: str | None = None) -> dict[str, Any]:
+    """Statement load per account (user@host) from performance_schema
+    events_statements_summary_by_account_by_event_name (MySQL 5.7+, MariaDB 10.5+): executions,
+    total and average latency in seconds, share of total latency, rows examined against rows
+    sent, errors, warnings, statements without an index, on-disk temporary tables and the top
+    statement type. Findings: one account causing over 70% of latency, accounts with over 5%
+    failing statements, accounts where over half the statements use no index. With statement
+    instrumentation off or no privilege the answer is available=false with a reason. Account
+    names are sensitive."""
+    return run(tools.account_workload, target=target, limit=limit)
 
 
 @_tool
@@ -608,6 +627,41 @@ def findings_resource() -> list[dict[str, str]]:
     return catalog.all_entries()
 
 
+@mcp.resource("mysqlops://finding/{code}", mime_type="application/json")
+def finding_resource(code: str) -> dict[str, Any]:
+    """One finding code explained (the same payload as the explain_finding tool; flavor-neutral,
+    no database access). An unknown code is an error that lists the closest codes."""
+    entry = catalog.explain(code)
+    if not entry.get("found"):
+        close = ", ".join(entry.get("closest") or []) or "none"
+        raise ValueError(
+            f"unknown finding code {code!r}. Closest codes: {close}. "
+            "The full list is the resource mysqlops://findings."
+        )
+    return entry
+
+
+def _summary(description: str | None, limit: int = 200) -> str:
+    """First sentence of a tool description on one line."""
+    text = " ".join((description or "").split())
+    cut = text.find(". ")
+    if 0 < cut < limit:
+        return text[: cut + 1]
+    return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+
+
+@mcp.resource("mysqlops://tools", mime_type="application/json")
+def tools_resource() -> list[dict[str, str]]:
+    """The tools enabled on this server (after MCP_ENABLED_TOOLS / MCP_DISABLED_TOOLS) with a
+    one-line summary each."""
+    out = []
+    for key, component in sorted(mcp.local_provider._components.items()):
+        if key.startswith("tool:"):
+            name = str(getattr(component, "name", key[5:].split("@")[0]))
+            out.append({"name": name, "summary": _summary(getattr(component, "description", ""))})
+    return sorted(out, key=lambda e: e["name"])
+
+
 @_tool
 def memory_usage(limit: int = 20, target: str | None = None) -> dict[str, Any]:
     """Memory allocated now from performance_schema instrumentation: total, top event names with
@@ -726,6 +780,18 @@ def table_detail(schema: str, table: str, target: str | None = None) -> dict[str
     Names are bind parameters checked
     against information_schema.TABLES; an unknown table returns {found: false}."""
     return run(tools.table_detail, target=target, schema=schema, table=table)
+
+
+@_tool
+def digest_detail(digest: str, target: str | None = None) -> dict[str, Any]:
+    """Drill into one statement digest (the digest value from top_queries or query_review):
+    all counters from events_statements_summary_by_digest (totals plus one row per schema), first
+    and last seen, latency p50/p95/p99 estimates from the statement histogram (MySQL 8.0+ only,
+    a note elsewhere), a sample statement with literals redacted (unless MYSQL_REDACT_SQL=false)
+    and the query_review findings for this digest. index_advice is not run here and no EXPLAIN is
+    executed: the result points at explain_digest. The digest must be 32 to 64 lowercase hex
+    characters and is checked before any SQL; an unknown digest answers found=false."""
+    return run(tools.digest_detail, target=target, digest=digest)
 
 
 @_tool
@@ -950,6 +1016,7 @@ TOOL_GROUPS = {
         "error_log",
         "explain_digest",
         "client_activity",
+        "account_workload",
         "slow_log",
     ),
 }
@@ -979,6 +1046,7 @@ TOOL_BLURBS: dict[str, str] = {
     "processlist": "running threads",
     "connection_summary": "connections by user, host and state",
     "client_activity": "connections per account, connect errors vs max_connect_errors",
+    "account_workload": "statement load, errors and full scans per account",
     "long_transactions": "old open transactions",
     "lock_waits": "blocking tree and idle-in-transaction roots",
     "session_detail": "one thread drill-down",
@@ -987,6 +1055,7 @@ TOOL_BLURBS: dict[str, str] = {
     "slow_log": "slow statements from mysql.slow_log (log_output TABLE), grouped",
     "top_queries": "digests ranked by time, with p95/p99 on 8.0+",
     "query_review": "ranked digest-level findings",
+    "digest_detail": "counters, latency percentiles, sample and findings for one digest",
     "explain_digest": "plan for one digest",
     "index_advice": "candidate indexes and histogram notes",
     "workload_sample": "digest deltas over a time window",
@@ -1033,6 +1102,7 @@ INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "processlist",
             "connection_summary",
             "client_activity",
+            "account_workload",
             "long_transactions",
             "lock_waits",
             "session_detail",
@@ -1046,6 +1116,7 @@ INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "top_queries",
             "slow_log",
             "query_review",
+            "digest_detail",
             "explain_digest",
             "index_advice",
             "workload_sample",

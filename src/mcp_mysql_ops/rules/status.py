@@ -27,7 +27,7 @@ from .innodb import (
     _transaction_findings,
     innodb_findings,
 )
-from .queries import _query_review_health, slow_log_findings
+from .queries import _query_review_health, account_workload_findings, slow_log_findings
 from .replication import _replication_findings, cluster_findings, role_from_replication
 from .schema import capacity_findings, fk_mismatch_findings, stored_object_findings
 
@@ -578,6 +578,8 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
             findings += inputs["engine_review"].get("findings") or []
     if inputs.get("clients") is not None:
         findings += client_findings(inputs["clients"], skipped)
+    if inputs.get("account_workload") is not None:
+        findings += account_workload_findings(inputs["account_workload"], skipped)
     if inputs.get("slow_log") is not None:
         findings += slow_log_findings(inputs["slow_log"], skipped)
     if variables.get("performance_schema") is not None and not _is_on(

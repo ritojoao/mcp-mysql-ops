@@ -6,6 +6,40 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `account_workload(limit=20)` tool (collector `collectors/clients.py`, rules in
+  `rules/queries.py`): statement load per `user@host` from
+  `events_statements_summary_by_account_by_event_name` (MySQL 5.7+, MariaDB 10.5+), aggregated in
+  Python over a bounded fetch: executions, total and average latency, latency share, rows
+  examined against rows sent, errors, warnings, `no_index_used`, on-disk temporary tables and
+  the top statement type. Findings `account_latency_dominant`, `account_error_rate_high` and
+  `account_no_index_high` (catalog and `explain_finding` entries), fed into `health_check` as
+  section `account_workload`. Empty table, instrumentation off or missing privilege degrade to a
+  structured note. In the `sensitive` tool group.
+- `digest_detail(digest, target=None)` tool: one-statement drill-down (all counters and one row
+  per schema from `events_statements_summary_by_digest`, first and last seen, p50/p95/p99
+  estimates from `events_statements_histogram_by_digest` on MySQL 8.0+, a redacted sample and the
+  `query_review` rules applied to the digest). The digest is validated before any SQL, nothing
+  is explained or executed (it points at `explain_digest`).
+- `health_check(format="markdown")`: adds a `markdown` key with a ticket-ready report (new
+  `report.py`, pure, no SQL): severity-ordered findings table, trimmed evidence, fix hints,
+  `changes`, skipped checks, section timings and truncation notes, with pipes and newlines
+  escaped and a size cap of 40% of `MCP_MAX_RESPONSE_KB`. `format="json"` is unchanged.
+  `fleet_overview` keeps JSON only.
+- MCP resources `mysqlops://finding/{code}` (same payload as `explain_finding`; an unknown code
+  is an error listing close matches) and `mysqlops://tools` (enabled tools with a one-line
+  summary, honouring `MCP_ENABLED_TOOLS` / `MCP_DISABLED_TOOLS`).
+- `docs/VERIFICATION.md`, `scripts/verification_status.py` and `tests/integration/VERIFIED.json`:
+  a ledger of integration tests written but not yet run on mysql:8.4 and mariadb:11.8, with the
+  command for each, and a unit test that fails when a new `tests/integration/test_*.py` is in
+  neither the ledger nor the pending list.
+
+### Verified
+
+- NOT run against a live server: the `account_workload` and `digest_detail` SQL (fake sessions
+  on MySQL 5.7, 8.4 and MariaDB 11.8 only). No Docker was started this round. Unit suite: 1409 passed, 85 skipped; ruff and mypy clean.
+
 ## [0.8.0] - 2026-11-12
 
 ### Added

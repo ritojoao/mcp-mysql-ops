@@ -784,3 +784,103 @@ def slow_log_findings(result: dict[str, Any], skipped: list[dict[str, str]]) -> 
             )
         )
     return out
+
+
+# ---------------------------------------------------------------------------
+# account_workload: per-account statement load (pure)
+
+ACCOUNT_DOMINANT_SHARE_PCT = 70.0
+ACCOUNT_DOMINANT_MIN_EXEC = 100
+ACCOUNT_ERROR_PCT = 5.0
+ACCOUNT_NO_INDEX_PCT = 50.0
+ACCOUNT_RATIO_MIN_EXEC = 100
+
+
+def _acct(a: dict[str, Any]) -> str:
+    return f"{a.get('user')}@{a.get('host')}"
+
+
+def account_workload_findings(aw: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """Findings from account_workload(): one account causing most latency, accounts with a high
+    error rate, accounts whose statements mostly use no index. Pure."""
+    reason = _unavailable_reason(aw)
+    if reason:
+        skipped.append(_skipped("account_workload", reason))
+        return []
+    accounts = [a for a in aw.get("accounts") or [] if isinstance(a, dict)]
+    out: list[Finding] = []
+    total = _to_float(aw.get("total_latency_s")) or 0.0
+    if total > 0 and int(_to_float(aw.get("accounts_total")) or 0) >= 2:
+        top = max(accounts, key=lambda a: _to_float(a.get("total_latency_s")) or 0.0, default=None)
+        if top:
+            share = 100.0 * (_to_float(top.get("total_latency_s")) or 0.0) / total
+            n = _to_float(top.get("executions")) or 0.0
+            if share > ACCOUNT_DOMINANT_SHARE_PCT and n >= ACCOUNT_DOMINANT_MIN_EXEC:
+                kind = (top.get("top_statement") or {}).get("type")
+                out.append(
+                    make_finding(
+                        "account_latency_dominant",
+                        "info",
+                        "queries",
+                        f"Account {_acct(top)} causes {share:.0f}% of statement latency",
+                        f"{int(n)} executions, {top.get('total_latency_s')} s of {total:g} s "
+                        f"in total; heaviest statement type: {kind or 'unknown'}.",
+                        "Find the application behind this account and its worst statements "
+                        "(top_queries, query_review). If one workload should not dominate, "
+                        "consider a separate account and limits such as MAX_USER_CONNECTIONS "
+                        "(or max_statement_time on MariaDB, max_execution_time on MySQL) "
+                        "applied by the operator.",
+                    )
+                )
+    bad_err = [
+        a
+        for a in accounts
+        if (_to_float(a.get("executions")) or 0) >= ACCOUNT_RATIO_MIN_EXEC
+        and (_to_float(a.get("error_pct")) or 0.0) > ACCOUNT_ERROR_PCT
+    ]
+    if bad_err:
+        bad_err.sort(key=lambda a: -(_to_float(a.get("error_pct")) or 0.0))
+        out.append(
+            make_finding(
+                "account_error_rate_high",
+                "warning",
+                "queries",
+                f"{len(bad_err)} account(s) with more than {ACCOUNT_ERROR_PCT:g}% failing "
+                "statements",
+                "; ".join(
+                    f"{_acct(a)}: {a.get('errors')} errors in {a.get('executions')} statements "
+                    f"({a.get('error_pct')}%)"
+                    for a in bad_err[:5]
+                )
+                + ".",
+                "Look at the error log and at the digests with errors (query_review, "
+                "top_queries order_by=errors); typical causes are duplicate keys, deadlocks, "
+                "lock wait timeouts and statements against dropped objects.",
+            )
+        )
+    bad_idx = [
+        a
+        for a in accounts
+        if (_to_float(a.get("executions")) or 0) >= ACCOUNT_RATIO_MIN_EXEC
+        and (_to_float(a.get("no_index_pct")) or 0.0) > ACCOUNT_NO_INDEX_PCT
+    ]
+    if bad_idx:
+        bad_idx.sort(key=lambda a: -(_to_float(a.get("no_index_pct")) or 0.0))
+        out.append(
+            make_finding(
+                "account_no_index_high",
+                "warning",
+                "queries",
+                f"{len(bad_idx)} account(s) where over {ACCOUNT_NO_INDEX_PCT:g}% of statements "
+                "use no index",
+                "; ".join(
+                    f"{_acct(a)}: {a.get('no_index_used')} of {a.get('executions')} "
+                    f"({a.get('no_index_pct')}%)"
+                    for a in bad_idx[:5]
+                )
+                + ".",
+                "Find the full-scan statements with query_review and index_advice, then add "
+                "the missing indexes as the operator after checking them on a replica.",
+            )
+        )
+    return out

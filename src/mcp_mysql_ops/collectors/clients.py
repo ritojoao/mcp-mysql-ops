@@ -173,3 +173,137 @@ def client_activity(s: Session, limit: int = 20) -> dict[str, Any]:
             skip("status_by_account", _msg(exc))
     result["skipped_checks"] = skipped
     return result
+
+
+ACCOUNT_WORKLOAD_FETCH = 5000
+_WORKLOAD_DENIED = {1044, 1142, 1143, 1227}
+_WORKLOAD_MISSING = {1146, 1109}  # table (older server) or schema absent
+ACCOUNT_WORKLOAD_EMPTY_NOTE = (
+    "events_statements_summary_by_account_by_event_name has no rows: statement instrumentation "
+    "is off (setup_instruments 'statement/%' and setup_consumers "
+    "'global_instrumentation' / 'statements_digest') or the counters were just reset."
+)
+
+
+def _statement_type(event_name: Any) -> str:
+    name = str(event_name or "")
+    for prefix in ("statement/sql/", "statement/com/", "statement/sp/", "statement/abstract/"):
+        if name.startswith(prefix):
+            return name[len(prefix) :]
+    return name.rsplit("/", 1)[-1] or "unknown"
+
+
+def aggregate_account_workload(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One entry per user@host from per-event-name rows. Pure; sorted by total latency."""
+    by: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in rows:
+        if r.get("user") is None:
+            continue  # background threads
+        key = (str(r["user"]), str(r.get("host") or ""))
+        a = by.setdefault(
+            key,
+            {
+                "user": key[0],
+                "host": key[1],
+                "executions": 0,
+                "total_latency_s": 0.0,
+                "rows_examined": 0,
+                "rows_sent": 0,
+                "errors": 0,
+                "warnings": 0,
+                "no_index_used": 0,
+                "tmp_disk_tables": 0,
+                "_types": {},
+            },
+        )
+        n = int(_num(r.get("executions")))
+        latency = _num(r.get("total_latency_s"))
+        a["executions"] += n
+        a["total_latency_s"] += latency
+        a["rows_examined"] += int(_num(r.get("rows_examined")))
+        a["rows_sent"] += int(_num(r.get("rows_sent")))
+        a["errors"] += int(_num(r.get("errors")))
+        a["warnings"] += int(_num(r.get("warnings")))
+        a["no_index_used"] += int(_num(r.get("no_index_used")))
+        a["tmp_disk_tables"] += int(_num(r.get("tmp_disk_tables")))
+        t = a["_types"].setdefault(_statement_type(r.get("event_name")), [0, 0.0])
+        t[0] += n
+        t[1] += latency
+    out: list[dict[str, Any]] = []
+    for a in by.values():
+        types = a.pop("_types")
+        n = a["executions"]
+        top = max(types.items(), key=lambda kv: (kv[1][1], kv[1][0]), default=None)
+        a["avg_latency_s"] = round(a["total_latency_s"] / n, 6) if n else 0.0
+        a["total_latency_s"] = round(a["total_latency_s"], 6)
+        a["rows_examined_per_sent"] = (
+            round(a["rows_examined"] / a["rows_sent"], 1) if a["rows_sent"] else None
+        )
+        a["error_pct"] = round(100.0 * a["errors"] / n, 2) if n else 0.0
+        a["no_index_pct"] = round(100.0 * a["no_index_used"] / n, 2) if n else 0.0
+        a["top_statement"] = (
+            {"type": top[0], "executions": top[1][0], "latency_s": round(top[1][1], 6)}
+            if top
+            else None
+        )
+        out.append(a)
+    out.sort(key=lambda a: (-a["total_latency_s"], -a["executions"], a["user"], a["host"]))
+    return out
+
+
+def account_workload(s: Session, limit: int = 20) -> dict[str, Any]:
+    """Statement load, errors and full scans per account, from
+    performance_schema.events_statements_summary_by_account_by_event_name (MySQL 5.7+, MariaDB
+    10.5+). Aggregated in Python over a bounded fetch; ``limit`` caps the accounts returned."""
+    limit = clamp(limit, 1, 200)
+    try:
+        if not _perf_schema_on(s):
+            return {"available": False, "reason": "performance_schema is OFF"}
+        rows = s.all(
+            """SELECT USER AS user, HOST AS host, EVENT_NAME AS event_name,
+                      COUNT_STAR AS executions,
+                      ROUND(SUM_TIMER_WAIT / 1e12, 6) AS total_latency_s,
+                      SUM_ROWS_EXAMINED AS rows_examined, SUM_ROWS_SENT AS rows_sent,
+                      SUM_ERRORS AS errors, SUM_WARNINGS AS warnings,
+                      SUM_NO_INDEX_USED AS no_index_used,
+                      SUM_CREATED_TMP_DISK_TABLES AS tmp_disk_tables
+               FROM performance_schema.events_statements_summary_by_account_by_event_name
+               WHERE USER IS NOT NULL AND COUNT_STAR > 0
+               ORDER BY SUM_TIMER_WAIT DESC
+               LIMIT %s""",
+            [ACCOUNT_WORKLOAD_FETCH],
+        )
+    except pymysql.err.MySQLError as exc:
+        code = exc.args[0] if exc.args else None
+        if code in _WORKLOAD_DENIED:
+            return {
+                "available": False,
+                "reason": f"privilege missing: {_msg(exc)} (consumers or SELECT on "
+                "performance_schema not available to this account)",
+            }
+        if code in _WORKLOAD_MISSING:
+            return {
+                "available": False,
+                "reason": f"events_statements_summary_by_account_by_event_name not available on "
+                f"{s.info.flavor} {s.info.version_str}: {_msg(exc)}",
+            }
+        raise
+    accounts = aggregate_account_workload(rows)
+    total_latency = round(sum(a["total_latency_s"] for a in accounts), 6)
+    total_exec = sum(a["executions"] for a in accounts)
+    for a in accounts:
+        a["latency_share_pct"] = (
+            round(100.0 * a["total_latency_s"] / total_latency, 1) if total_latency else 0.0
+        )
+    result: dict[str, Any] = {
+        "available": True,
+        "accounts_total": len(accounts),
+        "total_executions": total_exec,
+        "total_latency_s": total_latency,
+        "accounts": accounts[:limit],
+        "fetch_truncated": len(rows) >= ACCOUNT_WORKLOAD_FETCH,
+        "note": "Counters since the last reset of performance_schema or server start.",
+    }
+    if not accounts:
+        result["note"] = ACCOUNT_WORKLOAD_EMPTY_NOTE
+    return result

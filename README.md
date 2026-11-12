@@ -39,6 +39,9 @@ uv run mcp-mysql-ops --doctor                                 # pre-flight: conn
 Put the password in a file and point `MYSQL_PASSWORD_FILE` at it. All variables are in
 [docs/configuration.md](docs/configuration.md#environment).
 
+Integration tests written but not yet run on both flavors are listed in
+[docs/VERIFICATION.md](docs/VERIFICATION.md).
+
 Claude Desktop (`claude_desktop_config.json`):
 
 ```json
@@ -105,7 +108,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | Tool | What it returns |
 |---|---|
 | `list_targets` | Configured database targets (name, host, port, user, TLS); no passwords. |
-| `health_check` | Start here: ranked findings across config, workload, replication and storage, with `skipped_checks`. `since_last=true` adds `changes` (new, resolved, worsened findings) against the previous run in the same server process (memory only). |
+| `health_check` | Start here: ranked findings across config, workload, replication and storage, with `skipped_checks`. `format=markdown` adds a ticket-ready `markdown` report. `since_last=true` adds `changes` (new, resolved, worsened findings) against the previous run in the same server process (memory only). |
 | `fleet_overview` | `health_check` summary for every configured target, worst first. |
 | `config_drift` | Global variables whose values differ between targets. |
 | `schema_diff` | Table, column and index differences between two named targets. |
@@ -116,6 +119,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `processlist` | Current sessions, longest running first, with filters. |
 | `connection_summary` | Session counts by user, host, db and command against `max_connections`. |
 | `client_activity` | Connections per account and connect errors per client host. |
+| `account_workload` | Statement load, errors and full scans per account (`user@host`), with findings for a dominant, failing or index-less account. |
 | `slow_log` | Recent `mysql.slow_log` entries (log_output=TABLE), grouped by redacted statement. |
 | `long_transactions` | Open InnoDB transactions older than a threshold, with history list length. |
 | `lock_waits` | Who blocks whom, with the blocking statement. |
@@ -130,7 +134,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `cluster_status` | Group Replication / InnoDB Cluster or Galera state. |
 | `binlog_events` | Bounded `SHOW BINLOG EVENTS` for one validated binary log file: type, position, server_id, end_log_pos, redacted Query text, counts by type and large-transaction flags (MySQL and MariaDB). |
 | `backup_readiness` | Read-only recoverability signals: binary log (point-in-time recovery), retention, durability, GTID, backup source and backup lock. |
-| `explain_finding` | Explains one finding code: meaning, how to verify, text-only fix. Resource `mysqlops://findings` lists all. |
+| `explain_finding` | Explains one finding code: meaning, how to verify, text-only fix. Resource `mysqlops://findings` lists all; the template `mysqlops://finding/{code}` returns one entry and `mysqlops://tools` lists the enabled tools. |
 | `access_check` | What the connected account can do, missing and excess privileges. |
 | `memory_usage` | Memory allocated now by `performance_schema` instrumentation. |
 | `replication_status` | Replica and source side: threads, lag, errors, GTID, semi-sync, appliers, relay log space and purge risk. |
@@ -144,6 +148,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `schema_review` | Design review: keys, types, fragmentation, stale statistics, partitions. |
 | `ddl_advice` | Before an ALTER: best ALGORITHM and LOCK for the server version, rebuild, replica-lag and metadata-lock risks. Advice only; no DDL is run. |
 | `table_detail` | One table in depth: columns, indexes, size, usage. |
+| `digest_detail` | One digest: all counters, per-schema rows, p50/p95/p99 (MySQL 8.0+), redacted sample and review findings; no EXPLAIN. |
 | `explain_digest` | `EXPLAIN FORMAT=JSON` for a captured digest sample (never caller SQL). |
 | `variables` | Global variables, optionally filtered by pattern. |
 | `users` | Accounts with auth plugin, lock/expiry state and risk flags. |

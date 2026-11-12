@@ -660,6 +660,232 @@ def explain_digest(s: Session, digest: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# digest_detail
+
+DIGEST_DETAIL_SCHEMAS = 50
+HISTOGRAM_BUCKETS_MAX = 500
+_DIGEST_SUMS = (
+    "exec_count",
+    "total_latency_s",
+    "lock_latency_s",
+    "errors",
+    "warnings",
+    "rows_affected",
+    "rows_sent",
+    "rows_examined",
+    "tmp_tables",
+    "tmp_disk_tables",
+    "full_joins",
+    "full_range_joins",
+    "select_range",
+    "select_range_check",
+    "select_scan",
+    "sort_merge_passes",
+    "sort_rows",
+    "sort_scan",
+    "no_index_used",
+    "no_good_index_used",
+)
+
+
+def _iso(value: Any) -> Any:
+    return value.isoformat(sep=" ") if hasattr(value, "isoformat") else value
+
+
+def histogram_percentiles(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """p50/p95/p99 estimates (upper bound of the bucket holding the quantile, in ms) from
+    events_statements_histogram_by_digest rows (``bucket``, ``timer_high_ps``, ``count``). Pure.
+    Buckets of several schemas with the same number are added."""
+    buckets: dict[int, list[float]] = {}
+    for r in rows:
+        slot = buckets.setdefault(int(_num(r.get("bucket"))), [0.0, 0.0])
+        slot[0] = max(slot[0], _num(r.get("timer_high_ps")))
+        slot[1] += _num(r.get("count"))
+    total = sum(v[1] for v in buckets.values())
+    out: dict[str, Any] = {
+        "samples": int(total),
+        "buckets_used": sum(1 for v in buckets.values() if v[1]),
+    }
+    for name, q in (("p50_ms", 0.5), ("p95_ms", 0.95), ("p99_ms", 0.99)):
+        value = None
+        if total > 0:
+            running = 0.0
+            for _bucket, (high, count) in sorted(buckets.items()):
+                running += count
+                if running >= q * total:
+                    value = round(high / _PS_TO_MS, 3)
+                    break
+        out[name] = value
+    return out
+
+
+def digest_detail(s: Session, digest: str) -> dict[str, Any]:
+    """Everything performance_schema knows about one statement digest: all counters (summed over
+    schemas, plus one row per schema), first/last seen, latency percentiles from the histogram
+    (MySQL 8.0+), a redacted sample and the query_review findings for it. Read-only: runs no
+    EXPLAIN (use explain_digest) and no caller-supplied SQL; the digest is validated first."""
+    if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
+        raise ValueError("digest must be 32-64 lowercase hex characters (see top_queries)")
+    if not _perf_schema_on(s):
+        return _unavailable("performance_schema is OFF")
+    skipped: list[dict[str, str]] = [
+        {
+            "check": "index_advice",
+            "reason": "index_advice runs EXPLAIN on a captured sample; call index_advice for "
+            "candidate indexes",
+        }
+    ]
+    rows = s.all(
+        f"""SELECT SCHEMA_NAME AS db, DIGEST AS digest,
+                   LEFT(DIGEST_TEXT, {QUERY_TEXT_MAX}) AS query,
+                   COUNT_STAR AS exec_count,
+                   ROUND(SUM_TIMER_WAIT / 1e12, 6) AS total_latency_s,
+                   ROUND(MIN_TIMER_WAIT / 1e12, 6) AS min_latency_s,
+                   ROUND(AVG_TIMER_WAIT / 1e12, 6) AS avg_latency_s,
+                   ROUND(MAX_TIMER_WAIT / 1e12, 6) AS max_latency_s,
+                   ROUND(SUM_LOCK_TIME / 1e12, 6) AS lock_latency_s,
+                   SUM_ERRORS AS errors, SUM_WARNINGS AS warnings,
+                   SUM_ROWS_AFFECTED AS rows_affected, SUM_ROWS_SENT AS rows_sent,
+                   SUM_ROWS_EXAMINED AS rows_examined,
+                   SUM_CREATED_TMP_TABLES AS tmp_tables,
+                   SUM_CREATED_TMP_DISK_TABLES AS tmp_disk_tables,
+                   SUM_SELECT_FULL_JOIN AS full_joins,
+                   SUM_SELECT_FULL_RANGE_JOIN AS full_range_joins,
+                   SUM_SELECT_RANGE AS select_range,
+                   SUM_SELECT_RANGE_CHECK AS select_range_check,
+                   SUM_SELECT_SCAN AS select_scan,
+                   SUM_SORT_MERGE_PASSES AS sort_merge_passes,
+                   SUM_SORT_ROWS AS sort_rows, SUM_SORT_SCAN AS sort_scan,
+                   SUM_NO_INDEX_USED AS no_index_used,
+                   SUM_NO_GOOD_INDEX_USED AS no_good_index_used,
+                   FIRST_SEEN AS first_seen, LAST_SEEN AS last_seen
+            FROM performance_schema.events_statements_summary_by_digest
+            WHERE DIGEST = %s
+            ORDER BY SUM_TIMER_WAIT DESC
+            LIMIT %s""",
+        [digest, DIGEST_DETAIL_SCHEMAS],
+    )
+    pointer = {
+        "tool": "explain_digest",
+        "arguments": {"digest": digest},
+        "note": "digest_detail does not run EXPLAIN; explain_digest does, on a captured sample "
+        "only.",
+    }
+    if not rows:
+        return {
+            "available": True,
+            "found": False,
+            "digest": digest,
+            "reason": "no row for this digest in events_statements_summary_by_digest (never "
+            "seen, aged out of the table, or the table was truncated)",
+            "explain": pointer,
+            "skipped_checks": skipped,
+        }
+    sums: dict[str, float] = {k: 0.0 for k in _DIGEST_SUMS}
+    for r in rows:
+        for k in _DIGEST_SUMS:
+            sums[k] += _num(r.get(k))
+    totals: dict[str, Any] = {
+        k: (round(v, 6) if k.endswith("_s") else int(v)) for k, v in sums.items()
+    }
+    n = totals["exec_count"]
+    totals["avg_latency_s"] = round(totals["total_latency_s"] / n, 6) if n else 0.0
+    totals["max_latency_s"] = max((_num(r.get("max_latency_s")) for r in rows), default=0.0)
+    totals["min_latency_s"] = min((_num(r.get("min_latency_s")) for r in rows), default=0.0)
+    totals["rows_examined_per_sent"] = (
+        round(totals["rows_examined"] / totals["rows_sent"], 1) if totals["rows_sent"] else None
+    )
+    firsts = [r["first_seen"] for r in rows if r.get("first_seen") is not None]
+    lasts = [r["last_seen"] for r in rows if r.get("last_seen") is not None]
+    per_schema = [
+        {
+            "db": r.get("db"),
+            "exec_count": int(_num(r.get("exec_count"))),
+            "total_latency_s": r.get("total_latency_s"),
+            "avg_latency_s": r.get("avg_latency_s"),
+            "rows_examined": int(_num(r.get("rows_examined"))),
+            "rows_sent": int(_num(r.get("rows_sent"))),
+            "errors": int(_num(r.get("errors"))),
+            "no_index_used": int(_num(r.get("no_index_used"))),
+            "first_seen": _iso(r.get("first_seen")),
+            "last_seen": _iso(r.get("last_seen")),
+        }
+        for r in rows
+    ]
+    result: dict[str, Any] = {
+        "available": True,
+        "found": True,
+        "digest": digest,
+        "query": _rd(s, rows[0].get("query")),
+        "schemas": [r.get("db") for r in rows],
+        "totals": totals,
+        "first_seen": _iso(min(firsts)) if firsts else None,
+        "last_seen": _iso(max(lasts)) if lasts else None,
+        "per_schema": per_schema,
+    }
+
+    # latency histogram: MySQL 8.0+ only
+    if s.info.is_mariadb or not s.info.at_least(8, 0, 0):
+        result["latency"] = {
+            "available": False,
+            "reason": "events_statements_histogram_by_digest needs MySQL 8.0+ "
+            f"(not {s.info.flavor} {s.info.version_str})",
+        }
+    else:
+        try:
+            buckets = s.all(
+                """SELECT BUCKET_NUMBER AS bucket, BUCKET_TIMER_HIGH AS timer_high_ps,
+                          COUNT_BUCKET AS count
+                   FROM performance_schema.events_statements_histogram_by_digest
+                   WHERE DIGEST = %s
+                   ORDER BY BUCKET_NUMBER
+                   LIMIT %s""",
+                [digest, HISTOGRAM_BUCKETS_MAX],
+            )
+            if buckets:
+                result["latency"] = {
+                    "available": True,
+                    "estimate": "upper bound of the histogram bucket holding the quantile",
+                    **histogram_percentiles(buckets),
+                }
+            else:
+                result["latency"] = {
+                    "available": False,
+                    "reason": "the histogram has no buckets for this digest (statement "
+                    "histograms are collected only while the digest consumer is on)",
+                }
+        except pymysql.err.MySQLError as exc:
+            result["latency"] = {
+                "available": False,
+                "reason": str(exc.args[-1]) if exc.args else str(exc),
+            }
+
+    sample = _find_digest_sample(s, digest)
+    if sample is None:
+        result["sample"] = None
+        skipped.append(
+            {
+                "check": "sample",
+                "reason": "no captured statement text (consumer events_statements_history_long "
+                "or events_statements_history is off, or the statement aged out)",
+            }
+        )
+    else:
+        schema, text, source = sample
+        result["sample"] = {
+            "schema": schema,
+            "sql": _rd(s, text),
+            "redacted": bool(getattr(s, "redact_sql", True)),
+            "source": source,
+        }
+
+    result["findings"] = advisor.review_digests(rows, 20)
+    result["explain"] = pointer
+    result["skipped_checks"] = skipped
+    return result
+
+
+# ---------------------------------------------------------------------------
 # index_advice
 
 INDEX_ADVICE_DEFAULT = 10
