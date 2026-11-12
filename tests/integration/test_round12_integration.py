@@ -59,13 +59,16 @@ def fixture_schema(root):
     with root.cursor() as c:
         c.execute(f"DROP DATABASE IF EXISTS {SCHEMA}")
         c.execute(f"CREATE DATABASE {SCHEMA}")
-        c.execute(f"CREATE TABLE {SCHEMA}.parent (id INT PRIMARY KEY) ENGINE=InnoDB")
+        # MySQL and MariaDB reject type/signedness mismatches in a FOREIGN KEY, but accept a
+        # shorter child VARCHAR: that is the mismatch the review reports here.
+        c.execute(f"CREATE TABLE {SCHEMA}.parent (id VARCHAR(30) PRIMARY KEY) ENGINE=InnoDB")
         c.execute(
             f"""CREATE TABLE {SCHEMA}.child (
                    id INT PRIMARY KEY,
-                   parent_id BIGINT NOT NULL,
+                   parent_id VARCHAR(20) NOT NULL,
                    label VARCHAR(20) CHARACTER SET utf8mb3 NOT NULL,
-                   KEY idx_parent (parent_id)
+                   KEY idx_parent (parent_id),
+                   CONSTRAINT fk_child_parent FOREIGN KEY (parent_id) REFERENCES parent (id)
                ) ENGINE=InnoDB"""
         )
     try:
@@ -135,7 +138,7 @@ def test_schema_review_and_health_check_report_column_findings(root_settings, fi
     assert any("parent_id" in json.dumps(i) for i in fk["items"])
     utf = rep["utf8mb3_columns"]
     assert utf["count"] >= 1 and any("label" in json.dumps(i) for i in utf["items"])
-    assert any(f["id"].startswith("fk_type_mismatch") for f in rep["findings"])
+    assert any(f["id"].startswith("fk_type_mismatch") for f in hc["findings"])
     assert "schema_columns" in json.dumps(hc) or hc["overall"] in ("ok", "warning", "critical")
     assert not any(s["check"] == "schema_columns" for s in hc["skipped_checks"])
 

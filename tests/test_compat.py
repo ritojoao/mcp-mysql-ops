@@ -151,3 +151,43 @@ def test_normalize_replication_key(old, new):
 )
 def test_processlist_source(raw, comment, source):
     assert parse_version(raw, comment).processlist_source == source
+
+
+def test_detect_platform_signals():
+    from mcp_mysql_ops.compat import detect_platform
+
+    assert detect_platform({"basedir": "/rdsdbbin/mysql/"})["name"] == "rds"
+    assert (
+        detect_platform({"basedir": "/rdsdbbin/mysql/", "aurora_version": "3.05.2"})["name"]
+        == "aurora"
+    )
+    assert detect_platform({"version_comment": "(Google)"})["name"] == "cloud_sql"
+    assert detect_platform({"hostname": "x.mysql.database.azure.com"})["name"] == "azure"
+    assert detect_platform({"aad_auth_only": "OFF"})["name"] == "azure"
+    plain = detect_platform({"basedir": "/usr/", "version_comment": "MySQL Community Server"})
+    assert plain == {"name": None, "managed": False, "signals": []}
+    assert detect_platform(None)["managed"] is False
+    assert detect_platform({"basedir": None, "hostname": None})["managed"] is False
+
+
+def test_provider_accounts_and_binlog_hint_on_managed_platform():
+    from mcp_mysql_ops import advisor
+
+    platform = {"name": "rds", "managed": True, "signals": []}
+    users = {
+        "accounts": [
+            {"User": "rdsadmin", "Host": "localhost", "flags": ["remote_superuser"]},
+            {"User": "anon", "Host": "%", "flags": ["empty_password"]},
+        ]
+    }
+    skipped: list = []
+    ids = {f["id"] for f in advisor._account_findings(users, skipped, None, platform)}
+    assert "account_remote_superuser" not in ids and "account_empty_password" in ids
+    assert any(
+        i["check"] == "users.provider_accounts" and "managed platform" in i["reason"]
+        for i in skipped
+    )
+    rep = {"binlog_files": {"available": True, "total_bytes": 100 * 1024**3, "count": 5}}
+    (f,) = [x for x in advisor.binlog_findings(rep, platform) if x["id"] == "binlog_disk_usage"]
+    assert "rds_set_configuration" in f["recommendation"]
+    assert "PURGE BINARY LOGS only" not in f["recommendation"]

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
+
+import pymysql
 
 from mcp_mysql_ops.compat import ServerInfo
 from mcp_mysql_ops.db import Session, check_read_only
@@ -12,6 +15,9 @@ from mcp_mysql_ops.db import Session, check_read_only
 MYSQL84 = ServerInfo("mysql", (8, 4, 0), "8.4.0")
 MYSQL57 = ServerInfo("mysql", (5, 7, 44), "5.7.44")
 MARIADB118 = ServerInfo("mariadb", (11, 8, 2), "11.8.2-MariaDB")
+
+
+_SEMI_SYNC_PROBE = re.compile(r"^\s*SHOW\s+GLOBAL\s+STATUS\s+LIKE\s+'Rpl_semi_sync%'\s*$", re.I)
 
 
 class FakeSession(Session):
@@ -44,6 +50,8 @@ class FakeSession(Session):
                 if isinstance(answer, BaseException):
                     raise answer
                 return [dict(r) for r in answer]
+        if _SEMI_SYNC_PROBE.search(sql):
+            return []  # plugin not loaded unless a test scripts the counters
         raise AssertionError(f"FakeSession: unexpected SQL: {sql!r}")
 
     def all(self, sql: str, args: Sequence[Any] | None = None) -> list[dict[str, Any]]:
@@ -61,3 +69,343 @@ class FakeSession(Session):
     def sql_seen(self, pattern: str) -> list[str]:
         rx = re.compile(pattern, re.S | re.I)
         return [q for q, _ in self.queries if rx.search(q)]
+
+
+# --- version profiles -----------------------------------------------------------------------
+#
+# One ServerInfo plus the variables it reports and the objects it lacks. ``missing`` entries are
+# ``(sql regex, errno, message)``: any statement matching raises that MySQL error, the way an old
+# server answers for a table or column it does not have.
+
+_NO_TABLE = 1146
+_BAD_FIELD = 1054
+_UNKNOWN_VAR = 1193
+_SYNTAX = 1064
+
+
+@dataclass(frozen=True)
+class VersionProfile:
+    id: str
+    info: ServerInfo
+    variables: dict[str, str]
+    missing: tuple[tuple[str, int, str], ...] = ()
+    replica_row: dict[str, Any] | None = None
+    status: dict[str, str] | None = None  # extra SHOW GLOBAL STATUS counters (semi-sync, ...)
+
+
+_COMMON_VARS = {
+    "performance_schema": "ON",
+    "max_connections": "151",
+    "event_scheduler": "OFF",
+    "innodb_buffer_pool_size": str(1024**3),
+    "table_open_cache": "2000",
+    "innodb_max_dirty_pages_pct": "75",
+    "read_only": "0",
+    "performance_schema_max_sql_text_length": "1024",
+    "max_digest_length": "1024",
+}
+
+_NO_ERROR_LOG = (
+    (
+        r"performance_schema\.error_log",
+        _NO_TABLE,
+        "Table 'performance_schema.error_log' doesn't exist",
+    ),
+)
+_NO_DATA_LOCKS = (
+    (
+        r"performance_schema\.data_lock",
+        _NO_TABLE,
+        "Table 'performance_schema.data_locks' doesn't exist",
+    ),
+)
+_NO_IS_LOCKS = (
+    (
+        r"information_schema\.INNODB_LOCK",
+        _NO_TABLE,
+        "Table 'information_schema.INNODB_LOCKS' doesn't exist",
+    ),
+)
+_OLD_REPLICA_SYNTAX = (
+    (
+        r"^\s*SHOW\s+(REPLICA|REPLICAS|BINARY\s+LOG|BINLOG)\b",
+        _SYNTAX,
+        "You have an error in your SQL syntax",
+    ),
+)
+_NO_SAMPLE_TEXT = (
+    (r"QUERY_SAMPLE_TEXT", _BAD_FIELD, "Unknown column 'QUERY_SAMPLE_TEXT' in 'field list'"),
+)
+_NO_QUANTILES = ((r"QUANTILE_9", _BAD_FIELD, "Unknown column 'QUANTILE_95' in 'field list'"),)
+_NO_MAX_STATEMENT_TIME = (
+    (r"@@(session\.)?max_statement_time", _UNKNOWN_VAR, "Unknown system variable"),
+)
+_NO_MAX_EXECUTION_TIME = (
+    (r"@@(session\.)?max_execution_time", _UNKNOWN_VAR, "Unknown system variable"),
+)
+_NO_MYSQL8_ONLY = (
+    (r"user_attributes|password_lock|authentication_policy", _BAD_FIELD, "Unknown column"),
+    (
+        r"replication_group_members|replication_applier_status_by_worker",
+        _NO_TABLE,
+        "Table doesn't exist",
+    ),
+)
+
+_LEGACY_REPLICA = {
+    "Master_Host": "src.example",
+    "Slave_IO_Running": "Yes",
+    "Slave_SQL_Running": "Yes",
+    "Seconds_Behind_Master": 3,
+    "Last_IO_Errno": 0,
+    "Last_SQL_Errno": 0,
+}
+
+PROFILES: tuple[VersionProfile, ...] = (
+    VersionProfile(
+        "mysql-5.7.44",
+        MYSQL57,
+        {**_COMMON_VARS, "version": "5.7.44-log", "max_execution_time": "0", "tx_read_only": "0"},
+        _NO_ERROR_LOG
+        + _NO_DATA_LOCKS
+        + _OLD_REPLICA_SYNTAX
+        + _NO_SAMPLE_TEXT
+        + _NO_MYSQL8_ONLY
+        + _NO_QUANTILES
+        + _NO_MAX_STATEMENT_TIME,
+        _LEGACY_REPLICA,
+    ),
+    VersionProfile(
+        "mysql-8.0.21",
+        ServerInfo("mysql", (8, 0, 21), "8.0.21"),
+        {
+            **_COMMON_VARS,
+            "version": "8.0.21",
+            "max_execution_time": "0",
+            "transaction_read_only": "0",
+        },
+        _NO_ERROR_LOG
+        + _OLD_REPLICA_SYNTAX
+        + _NO_SAMPLE_TEXT
+        + _NO_IS_LOCKS
+        + _NO_MAX_STATEMENT_TIME,
+        _LEGACY_REPLICA,
+    ),
+    VersionProfile(
+        "mysql-8.0.36",
+        ServerInfo("mysql", (8, 0, 36), "8.0.36"),
+        {
+            **_COMMON_VARS,
+            "version": "8.0.36",
+            "max_execution_time": "0",
+            "transaction_read_only": "0",
+        },
+        _NO_IS_LOCKS + _NO_MAX_STATEMENT_TIME,
+    ),
+    VersionProfile(
+        "mariadb-10.6.18",
+        ServerInfo("mariadb", (10, 6, 18), "10.6.18-MariaDB"),
+        {
+            **_COMMON_VARS,
+            "version": "10.6.18-MariaDB",
+            "performance_schema": "OFF",
+            "max_statement_time": "0",
+            "tx_read_only": "0",
+        },
+        _NO_ERROR_LOG
+        + _NO_DATA_LOCKS
+        + _NO_SAMPLE_TEXT
+        + _NO_MYSQL8_ONLY
+        + _NO_QUANTILES
+        + _NO_MAX_EXECUTION_TIME
+        + (
+            (
+                r"^\s*SHOW\s+BINARY\s+LOG\s+STATUS\b",
+                _SYNTAX,
+                "You have an error in your SQL syntax",
+            ),
+        ),
+        {**_LEGACY_REPLICA, "Connection_name": ""},
+    ),
+)
+
+PROFILES += (
+    VersionProfile(
+        "mariadb-10.6.18-ps-on",
+        PROFILES[-1].info,
+        {**PROFILES[-1].variables, "performance_schema": "ON"},
+        PROFILES[-1].missing,
+        PROFILES[-1].replica_row,
+    ),
+)
+
+
+_SEMI_SYNC_84 = {
+    "rpl_semi_sync_source_enabled": "ON",
+    "rpl_semi_sync_source_timeout": "10000",
+    "rpl_semi_sync_source_wait_point": "AFTER_SYNC",
+    "rpl_semi_sync_source_wait_for_replica_count": "1",
+}
+_SEMI_SYNC_84_STATUS = {
+    "Rpl_semi_sync_source_status": "ON",
+    "Rpl_semi_sync_source_clients": "1",
+    "Rpl_semi_sync_source_yes_tx": "5000",
+    "Rpl_semi_sync_source_no_tx": "0",
+}
+
+PROFILES += (
+    VersionProfile(
+        "mysql-8.0.36-semisync",
+        ServerInfo("mysql", (8, 0, 36), "8.0.36"),
+        {
+            **_COMMON_VARS,
+            "version": "8.0.36",
+            "max_execution_time": "0",
+            "transaction_read_only": "0",
+            **_SEMI_SYNC_84,
+        },
+        _NO_IS_LOCKS + _NO_MAX_STATEMENT_TIME,
+        None,
+        _SEMI_SYNC_84_STATUS,
+    ),
+    VersionProfile(
+        "mysql-5.7.44-semisync",
+        MYSQL57,
+        {
+            **PROFILES[0].variables,
+            "rpl_semi_sync_master_enabled": "ON",
+            "rpl_semi_sync_master_timeout": "10000",
+            "rpl_semi_sync_master_wait_point": "AFTER_SYNC",
+        },
+        PROFILES[0].missing,
+        PROFILES[0].replica_row,
+        {
+            "Rpl_semi_sync_master_status": "ON",
+            "Rpl_semi_sync_master_clients": "1",
+            "Rpl_semi_sync_master_yes_tx": "10",
+            "Rpl_semi_sync_master_no_tx": "0",
+        },
+    ),
+    VersionProfile(
+        "mariadb-10.6.18-semisync",
+        PROFILES[3].info,
+        {
+            **PROFILES[3].variables,
+            "rpl_semi_sync_master_enabled": "ON",
+            "rpl_semi_sync_master_timeout": "10000",
+            "rpl_semi_sync_master_wait_point": "AFTER_SYNC",
+        },
+        PROFILES[3].missing,
+        PROFILES[3].replica_row,
+        {
+            "Rpl_semi_sync_master_status": "ON",
+            "Rpl_semi_sync_master_clients": "1",
+            "Rpl_semi_sync_master_yes_tx": "10",
+            "Rpl_semi_sync_master_no_tx": "0",
+        },
+    ),
+)
+
+# Managed services: same server, plus the variables that give the platform away.
+_RDS_VARS = {
+    "basedir": "/rdsdbbin/mysql-8.0.36.R1/",
+    "version_comment": "Source distribution",
+    "local_infile": "ON",
+    "secure_file_priv": "",
+    "log_bin": "ON",
+    "binlog_expire_logs_seconds": "0",
+}
+PROFILES += (
+    VersionProfile(
+        "rds-mysql-8.0",
+        ServerInfo("mysql", (8, 0, 36), "8.0.36"),
+        {
+            **_COMMON_VARS,
+            "version": "8.0.36",
+            "max_execution_time": "0",
+            "transaction_read_only": "0",
+            **_RDS_VARS,
+        },
+        _NO_IS_LOCKS + _NO_MAX_STATEMENT_TIME + _NO_ERROR_LOG,
+    ),
+    VersionProfile(
+        "aurora-mysql-3",
+        ServerInfo("mysql", (8, 0, 36), "8.0.36"),
+        {
+            **_COMMON_VARS,
+            "version": "8.0.36",
+            "max_execution_time": "0",
+            "transaction_read_only": "0",
+            **_RDS_VARS,
+            "aurora_version": "3.05.2",
+        },
+        _NO_IS_LOCKS + _NO_MAX_STATEMENT_TIME + _NO_ERROR_LOG,
+    ),
+)
+
+
+def _names(args: Any) -> set[str]:
+    return {str(a).lower() for a in (args or ())}
+
+
+def profile_session(profile: VersionProfile) -> FakeSession:
+    """A FakeSession that answers like ``profile``: variables, status, errors for absent objects.
+
+    Everything not scripted returns no rows, so a tool that sends an unexpected statement still
+    runs; the test then inspects ``queries``.
+    """
+    variables = profile.variables
+    status = {
+        "Uptime": "864000",
+        "Threads_connected": "5",
+        "Threads_running": "2",
+        "Max_used_connections": "20",
+        "Questions": "1000000",
+        **(profile.status or {}),
+    }
+
+    def show(table: dict[str, str]) -> Any:
+        def answer(sql: str, args: Any) -> list[dict[str, Any]]:
+            wanted = _names(args)
+            return [
+                {"Variable_name": k, "Value": v}
+                for k, v in table.items()
+                if not wanted or k.lower() in wanted
+            ]
+
+        return answer
+
+    def at_var(sql: str, args: Any) -> list[dict[str, Any]]:
+        m = re.search(r"@@(?:session\.|global\.)?(\w+)", sql)
+        value = variables.get(m.group(1)) if m else None
+        return [{"v": {"ON": 1, "OFF": 0}.get(str(value), value)}]
+
+    def replica(sql: str, args: Any) -> list[dict[str, Any]]:
+        return [dict(profile.replica_row)] if profile.replica_row else []
+
+    responses: list[tuple[str, Any]] = [
+        (pattern, pymysql.err.OperationalError(code, msg)) for pattern, code, msg in profile.missing
+    ]
+    responses += [
+        (r"^\s*SHOW\s+GLOBAL\s+VARIABLES", show(variables)),
+        (r"^\s*SHOW\s+GLOBAL\s+STATUS", show(status)),
+        (r"^\s*SELECT\s+VERSION\(\)", [{"v": variables["version"]}]),
+        (r"^\s*SELECT\s+CURRENT_USER\(\)", [{"u": "svc@%"}]),
+        (r"^\s*SELECT\s+@@", at_var),
+        (r"^\s*SHOW\s+(ALL\s+)?(SLAVES?|REPLICAS?)\s+STATUS", replica),
+        (
+            r"^\s*SHOW\s+GRANTS",
+            [
+                {"g": "GRANT USAGE ON *.* TO `svc`@`%`"},
+                {"g": "GRANT SELECT, PROCESS ON *.* TO `svc`@`%`"},
+            ],
+        ),
+        (
+            r"events_statements_history",
+            [{"schema_name": "db1", "sample": "SELECT 1 FROM t WHERE a = 1"}],
+        ),
+        (r"SELECT\s+LEFT\(DIGEST_TEXT, %s\) AS t", [{"t": "SELECT ? FROM t WHERE a = ?"}]),
+        (r"^\s*EXPLAIN", [{"EXPLAIN": '{"query_block": {"select_id": 1}}'}]),
+        (r".", []),
+    ]
+    return FakeSession(profile.info, responses)

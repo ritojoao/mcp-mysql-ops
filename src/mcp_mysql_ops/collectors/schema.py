@@ -194,6 +194,7 @@ def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> di
     report["fk_type_mismatch"] = fk_type_mismatch_report(s, schema, limit, skipped)
     report.update(column_collation_report(s, schema, limit, skipped))
     report["stale_histograms"] = _stale_histogram_report(s, schema, limit, skipped)
+    report["stored_objects"] = stored_objects_report(s, schema, limit, skipped)
     return {"schema": schema, "tables_checked": len(tables), "skipped_checks": skipped, **report}
 
 
@@ -741,3 +742,100 @@ def table_detail(s: Session, schema: str, table: str) -> dict[str, Any]:
     report = advisor.review_schema(base, [] if has_pk else [base[0]], s_rows, autoinc, 50, s.info)
     out["findings"] = {k: v["items"] for k, v in report.items() if v.get("items")}
     return out
+
+
+def _definer_rows(s: Session, sql: str, args: list[Any], object_type: str) -> list[dict[str, Any]]:
+    rows = s.all(sql, args)
+    return [{"object_type": object_type, **r} for r in rows]
+
+
+def stored_objects_report(
+    s: Session, schema: str | None, limit: int, skipped: list[dict[str, str]]
+) -> dict[str, Any]:
+    """Definer audit of views, routines, triggers and events (fixed SELECTs, fail-soft).
+
+    Reads DEFINER and SECURITY_TYPE from information_schema, the user/host pairs and the SUPER
+    flag from mysql.user and ``event_scheduler``. Without SELECT on mysql.user the definer rules
+    are not evaluated and ``skipped`` says so; the events-versus-scheduler rule still runs.
+    """
+    args: list[Any] = list(SYSTEM_SCHEMAS)
+    where = f"NOT IN ({_SYS_PLACEHOLDERS})"
+    if schema:
+        args.append(schema)
+
+    def flt(column: str) -> str:
+        return f"{column} {where}" + (f" AND {column} = %s" if schema else "")
+
+    queries = (
+        (
+            "view",
+            f"""SELECT TABLE_SCHEMA AS object_schema, TABLE_NAME AS object_name,
+                       DEFINER AS definer, SECURITY_TYPE AS security_type
+                FROM information_schema.VIEWS
+                WHERE {flt("TABLE_SCHEMA")}
+                ORDER BY TABLE_SCHEMA, TABLE_NAME LIMIT 20000""",
+        ),
+        (
+            "routine",
+            f"""SELECT ROUTINE_SCHEMA AS object_schema, ROUTINE_NAME AS object_name,
+                       DEFINER AS definer, SECURITY_TYPE AS security_type
+                FROM information_schema.ROUTINES
+                WHERE {flt("ROUTINE_SCHEMA")}
+                ORDER BY ROUTINE_SCHEMA, ROUTINE_NAME LIMIT 20000""",
+        ),
+        (
+            "trigger",
+            f"""SELECT TRIGGER_SCHEMA AS object_schema, TRIGGER_NAME AS object_name,
+                       DEFINER AS definer
+                FROM information_schema.TRIGGERS
+                WHERE {flt("TRIGGER_SCHEMA")}
+                ORDER BY TRIGGER_SCHEMA, TRIGGER_NAME LIMIT 20000""",
+        ),
+        (
+            "event",
+            f"""SELECT EVENT_SCHEMA AS object_schema, EVENT_NAME AS object_name,
+                       DEFINER AS definer, STATUS AS status
+                FROM information_schema.EVENTS
+                WHERE {flt("EVENT_SCHEMA")}
+                ORDER BY EVENT_SCHEMA, EVENT_NAME LIMIT 20000""",
+        ),
+    )
+    objects: list[dict[str, Any]] = []
+    failures: list[str] = []
+    for kind, sql in queries:
+        try:
+            objects += _definer_rows(s, sql, args, kind)
+        except pymysql.err.MySQLError as exc:
+            failures.append(f"information_schema {kind}s: {exc.args[-1] if exc.args else exc}")
+    if len(failures) == len(queries):
+        return _missing_section("schema_objects", "; ".join(failures), skipped)
+    for reason in failures:
+        skipped.append({"check": "schema_objects", "reason": reason})
+
+    accounts: list[dict[str, Any]] | None
+    try:
+        if s.info.is_mariadb:
+            accounts = s.all(
+                "SELECT User AS user, Host AS host, Super_priv AS super, is_role AS is_role "
+                "FROM mysql.user LIMIT 100000"
+            )
+        else:
+            accounts = s.all(
+                "SELECT User AS user, Host AS host, Super_priv AS super FROM mysql.user "
+                "LIMIT 100000"
+            )
+    except pymysql.err.MySQLError as exc:
+        accounts = None
+        skipped.append(
+            {
+                "check": "schema_objects.definers",
+                "reason": "definer accounts not checked, mysql.user not readable (needs SELECT "
+                f"on mysql.user): {exc.args[-1] if exc.args else exc}",
+            }
+        )
+    scheduler: Any = None
+    try:
+        scheduler = s.variables(["event_scheduler"]).get("event_scheduler")
+    except pymysql.err.MySQLError:
+        pass
+    return advisor.review_stored_objects(objects, accounts, scheduler, limit)

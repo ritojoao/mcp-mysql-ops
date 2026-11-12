@@ -9,9 +9,26 @@ from typing import Any
 from ..compat import ServerInfo
 from ._core import Finding, _skipped, _to_float, _unavailable_reason, make_finding
 
+# Accounts the provider owns on a managed service: the customer cannot lock, drop or re-grant them.
+PROVIDER_ACCOUNTS = frozenset(
+    {
+        "rdsadmin",
+        "rdsrepladmin",
+        "cloudsqladmin",
+        "cloudsqlreplica",
+        "cloudsqlimport",
+        "cloudsqlsuperuser",
+        "azure_superuser",
+        "azuresu",
+    }
+)
+
 
 def _account_findings(
-    users: dict[str, Any], skipped: list[dict[str, str]], info: ServerInfo | None = None
+    users: dict[str, Any],
+    skipped: list[dict[str, str]],
+    info: ServerInfo | None = None,
+    platform: dict[str, Any] | None = None,
 ) -> list[Finding]:
     reason = _unavailable_reason(users)
     if reason:
@@ -21,9 +38,17 @@ def _account_findings(
     native: list[str] = []
     remote_no_tls: list[str] = []
     never_expires: list[str] = []
+    provider_skipped: list[str] = []
     for a in users.get("accounts") or []:
         if a.get("account_locked") == "Y" or a.get("is_role") == "Y":
             continue  # cannot log in
+        if (
+            platform
+            and platform.get("managed")
+            and str(a.get("User", "")).lower() in PROVIDER_ACCOUNTS
+        ):
+            provider_skipped.append(f"'{a.get('User')}'@'{a.get('Host')}'")
+            continue
         who = f"'{a.get('User')}'@'{a.get('Host')}'"
         flags = set(a.get("flags") or [])
         if "anonymous_user" in flags:
@@ -76,6 +101,14 @@ def _account_findings(
         if "password_never_expires" in flags:
             never_expires.append(who)
     out += _grouped_account_findings(native, remote_no_tls, never_expires, info)
+    if provider_skipped:
+        skipped.append(
+            _skipped(
+                "users.provider_accounts",
+                f"managed platform: provider-owned account(s) not assessed: "
+                f"{', '.join(provider_skipped[:5])}",
+            )
+        )
     return out
 
 

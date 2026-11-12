@@ -169,6 +169,17 @@ from .collectors.replication import (
     replication_status as replication_status,
     summarize_binlog_files as summarize_binlog_files,
 )
+from .collectors.roles import (
+    MAX_USING_ROLES,
+    ROLE_EXPANSION_LIMIT as ROLE_EXPANSION_LIMIT,
+    default_roles_of,
+    expand_roles as expand_roles,
+    quote_account,
+    quote_ident,
+    read_role_graph,
+    roles_reachable,
+    split_current_user,
+)
 from .collectors.schema import (
     _guarded as _guarded,
     _partition_report as _partition_report,
@@ -179,6 +190,7 @@ from .collectors.schema import (
     fk_type_mismatch_report as fk_type_mismatch_report,
     index_sizes as index_sizes,
     schema_review as schema_review,
+    stored_objects_report as stored_objects_report,
     table_detail as table_detail,
     table_sizes as table_sizes,
     unused_indexes as unused_indexes,
@@ -193,6 +205,7 @@ from .collectors.upgrade import (
     _upgrade_variables as _upgrade_variables,
     upgrade_check as upgrade_check,
 )
+from .compat import PLATFORM_VARIABLES, detect_platform
 from .db import Session
 
 # ---------------------------------------------------------------------------
@@ -220,6 +233,7 @@ SERVER_INFO_VARS = (
     "collation_server",
     "time_zone",
     "system_time_zone",
+    *PLATFORM_VARIABLES,
 )
 
 
@@ -253,6 +267,7 @@ def server_info(s: Session) -> dict[str, Any]:
             "total_bytes": sizes.get("total_bytes"),
             "total_size": fmt_bytes(sizes.get("total_bytes")),
         },
+        "platform": detect_platform(variables),
         "sys_schema_installed": bool(sys_schema),
         "compat": {
             "replica_status": s.info.replica_status_sql()[0],
@@ -649,7 +664,6 @@ def users(s: Session) -> dict[str, Any]:
 
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-ROLE_EXPANSION_LIMIT = 20000  # role_edges rows read
 
 
 def _priv_state(row: dict[str, Any], priv_cols: Sequence[str]) -> dict[str, bool]:
@@ -662,54 +676,19 @@ def _priv_state(row: dict[str, Any], priv_cols: Sequence[str]) -> dict[str, bool
     }
 
 
-def expand_roles(
-    edges: Sequence[tuple[tuple[str, str], tuple[str, str]]],
-) -> dict[tuple[str, str], list[tuple[str, str]]]:
-    """Transitive role closure from (role, grantee) edges; cycle-safe (pure).
-
-    Returns ``{account: [role, ...]}`` with every role the account holds directly or through
-    other roles, sorted, never including the account itself.
-    """
-    direct: dict[tuple[str, str], list[tuple[str, str]]] = {}
-    for role, grantee in edges:
-        direct.setdefault(grantee, []).append(role)
-    out: dict[tuple[str, str], list[tuple[str, str]]] = {}
-    for account in direct:
-        seen: set[tuple[str, str]] = set()
-        stack = list(direct[account])
-        while stack:
-            role = stack.pop()
-            if role in seen:
-                continue
-            seen.add(role)
-            stack.extend(direct.get(role, []))
-        seen.discard(account)
-        out[account] = sorted(seen)
-    return out
-
-
 def _role_expansion(s: Session, cols: Sequence[str]) -> dict[str, Any]:
     empty: dict[str, Any] = {"by_account": {}, "edges": 0}
     if s.info.is_mariadb or not s.info.at_least(8, 0, 0) or "is_role" not in cols:
         return empty
-    try:
-        rows = s.all(
-            "SELECT FROM_USER, FROM_HOST, TO_USER, TO_HOST FROM mysql.role_edges "
-            f"LIMIT {ROLE_EXPANSION_LIMIT}"
-        )
-    except pymysql.err.MySQLError as exc:
-        return {**empty, "error": f"mysql.role_edges not readable: {exc.args[-1]}"}
-    edges = [((r["FROM_USER"], r["FROM_HOST"]), (r["TO_USER"], r["TO_HOST"])) for r in rows]
+    graph = read_role_graph(s)
+    if graph["edges"] is None:
+        return {**empty, "error": graph["error"]}
+    edges = graph["edges"]
     result: dict[str, Any] = {"by_account": expand_roles(edges), "edges": len(edges)}
-    try:
-        defaults = s.all(
-            "SELECT USER, HOST, DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST FROM mysql.default_roles"
-        )
-        result["default_roles"] = {
-            (r["USER"], r["HOST"], r["DEFAULT_ROLE_USER"], r["DEFAULT_ROLE_HOST"]) for r in defaults
-        }
-    except pymysql.err.MySQLError as exc:
-        result["error"] = f"mysql.default_roles not readable: {exc.args[-1]}"
+    if graph["defaults"] is not None:
+        result["default_roles"] = graph["defaults"]
+    if graph["error"]:
+        result["error"] = graph["error"]
     return result
 
 
@@ -929,16 +908,31 @@ def detect_role(
     return role, skipped
 
 
-_CONFIG_STATUS = ("Uptime", "Com_insert", "Com_update", "Com_delete", "Com_replace")
+_CONFIG_STATUS = (
+    "Uptime",
+    "Com_insert",
+    "Com_update",
+    "Com_delete",
+    "Com_replace",
+    "Opened_tables",
+    "Opened_table_definitions",
+    "Open_table_definitions",
+    "Table_open_cache_overflows",
+    "Threads_created",
+    "Connections",
+)
 
 
 def config_review(s: Session) -> dict[str, Any]:
-    variables = s.variables(advisor.CONFIG_VARIABLES)
+    variables = s.variables((*advisor.CONFIG_VARIABLES, *PLATFORM_VARIABLES))
     status = s.status(_CONFIG_STATUS)
     role, skipped = detect_role(s, variables)
+    platform = detect_platform(variables)
+    rule_skips: list[dict[str, str]] = []
     findings, checked = advisor.run_config_rules(
-        variables, status, s.info, _user_data_bytes(s), role
+        variables, status, s.info, _user_data_bytes(s), role, platform, rule_skips
     )
+    skipped = skipped + rule_skips
     return {
         "role": {
             "replica": role["replica"],
@@ -947,6 +941,7 @@ def config_review(s: Session) -> dict[str, Any]:
         },
         "findings": advisor.sort_findings(findings),
         "counts_by_severity": advisor.counts_by_severity(findings),
+        "platform": platform,
         "checked_rules": checked,
         "skipped_checks": skipped,
     }
@@ -1000,6 +995,100 @@ def _instrumentation_state(
     return out
 
 
+def _expand_own_roles(
+    s: Session,
+    result: dict[str, Any],
+    parsed: dict[str, Any],
+    skipped: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Fold the privileges of the account's active roles into ``parsed`` (fail-soft).
+
+    MySQL 8.0+: read the role graph (shared with ``users``), take the default roles and run one
+    ``SHOW GRANTS FOR CURRENT_USER() USING <roles>`` built from validated, quoted identifiers.
+    MariaDB: ``CURRENT_ROLE()`` names the active role; its grants come from ``SHOW GRANTS FOR``.
+    On any failure the plain SHOW GRANTS result is kept and ``skipped`` says why.
+    """
+    check = "access_check.role_expansion"
+    if s.info.is_mariadb:
+        return _expand_mariadb_role(s, result, parsed, skipped, check)
+    if not s.info.at_least(8, 0, 0):
+        skipped.append(_skip(check, "roles need MySQL 8.0+"))
+        return parsed
+    graph = read_role_graph(s)
+    if graph["edges"] is None:
+        skipped.append(_skip(check, f"{graph['error']}; role privileges are not expanded"))
+        return parsed
+    if graph["error"]:
+        skipped.append(_skip(check, f"{graph['error']}; default roles unknown"))
+        return parsed
+    account = split_current_user(result.get("user"))
+    if account is None:
+        skipped.append(_skip(check, "CURRENT_USER() could not be parsed"))
+        return parsed
+    edges = graph["edges"]
+    activate_all = False
+    try:
+        flag = s.variables(["activate_all_roles_on_login"]).get("activate_all_roles_on_login")
+        activate_all = str(flag).upper() in ("ON", "1")
+    except pymysql.err.MySQLError:
+        pass
+    active, inactive = default_roles_of(account, edges, graph["defaults"], activate_all)
+    result["roles_expanded"] = {
+        "default_roles": [f"'{u}'@'{h}'" for u, h in active],
+        "inactive_roles": [f"'{u}'@'{h}'" for u, h in inactive],
+        "effective_roles": [f"'{u}'@'{h}'" for u, h in roles_reachable(active, edges)],
+    }
+    if not active:
+        return parsed
+    try:
+        names = ", ".join(quote_account(u, h) for u, h in active[:MAX_USING_ROLES])
+    except ValueError as exc:
+        skipped.append(_skip(check, f"{exc}; role privileges are not expanded"))
+        return parsed
+    try:
+        rows = s.all(f"SHOW GRANTS FOR CURRENT_USER() USING {names}")
+    except pymysql.err.MySQLError as exc:
+        skipped.append(
+            _skip(check, f"SHOW GRANTS ... USING failed: {exc.args[-1] if exc.args else exc}")
+        )
+        return parsed
+    lines = [str(next(iter(r.values()))) for r in rows if r]
+    result["grant_statements"] = lines
+    return advisor.parse_grants(lines)
+
+
+def _expand_mariadb_role(
+    s: Session,
+    result: dict[str, Any],
+    parsed: dict[str, Any],
+    skipped: list[dict[str, str]],
+    check: str,
+) -> dict[str, Any]:
+    try:
+        current = s.scalar("SELECT CURRENT_ROLE()")
+    except pymysql.err.MySQLError as exc:
+        skipped.append(_skip(check, f"CURRENT_ROLE() failed: {exc.args[-1] if exc.args else exc}"))
+        return parsed
+    if not current or str(current).upper() == "NONE":
+        result["roles_expanded"] = {"current_role": None}
+        return parsed
+    result["roles_expanded"] = {"current_role": str(current)}
+    try:
+        quoted = quote_ident(str(current))
+        rows = s.all(f"SHOW GRANTS FOR {quoted}")
+    except (ValueError, pymysql.err.MySQLError) as exc:
+        skipped.append(_skip(check, f"grants of role {current} not readable: {exc}"))
+        return parsed
+    lines = [str(next(iter(r.values()))) for r in rows if r]
+    merged = advisor.parse_grants([*result.get("grant_statements", []), *lines])
+    result["grant_statements"] = [*result.get("grant_statements", []), *lines]
+    return merged
+
+
+def _skip(check: str, reason: str) -> dict[str, str]:
+    return {"check": check, "reason": reason}
+
+
 def access_check(s: Session) -> dict[str, Any]:
     """What this account may do: excess and missing grants, instrumentation, session safety."""
     errors: dict[str, str] = {}
@@ -1013,8 +1102,9 @@ def access_check(s: Session) -> dict[str, Any]:
     except pymysql.err.MySQLError as exc:
         _record(result, errors, "grants", exc)
     result["roles"] = parsed["roles"]
+    skipped_checks: list[dict[str, str]] = []
     if parsed["roles"]:
-        result["roles_note"] = "privileges granted through roles are not expanded"
+        parsed = _expand_own_roles(s, result, parsed, skipped_checks)
     assessment = advisor.assess_grants(parsed["grants"], s.info)
     result["excess_privileges"] = assessment["excess"]
     result["missing_grants"] = assessment["missing"]
@@ -1047,6 +1137,8 @@ def access_check(s: Session) -> dict[str, Any]:
     result["findings"] = advisor.grant_findings(assessment) + advisor.instrumentation_findings(
         instr
     )
+    if skipped_checks:
+        result["skipped_checks"] = skipped_checks
     if errors:
         result["errors"] = errors
     return result
@@ -1081,6 +1173,7 @@ HEALTH_SECTIONS = (
     "error_log",
     "query_review",
     "schema_columns",
+    "schema_objects",
     "clients",
 )
 NOT_REQUESTED_REASON = "not requested"
@@ -1150,7 +1243,9 @@ def health_check(
     variables = gather(
         "variables",
         lambda: s.variables(
-            tuple(advisor.CONFIG_VARIABLES) + ("table_open_cache", "innodb_max_dirty_pages_pct")
+            tuple(advisor.CONFIG_VARIABLES)
+            + ("table_open_cache", "innodb_max_dirty_pages_pct")
+            + PLATFORM_VARIABLES
         ),
         as_input=False,
     )
@@ -1162,6 +1257,7 @@ def health_check(
             "version": s.info.version_str,
             "uptime_seconds": uptime,
             "uptime": _human_duration(uptime),
+            "platform": detect_platform(variables),
         },
         "status": status,
         "variables": variables,
@@ -1190,6 +1286,9 @@ def health_check(
     inputs["query_review"] = gather("query_review", lambda: query_review(s, limit=5))
     inputs["schema_columns"] = gather(
         "schema_columns", lambda: fk_type_mismatch_report(s, None, 50, skipped)
+    )
+    inputs["schema_objects"] = gather(
+        "schema_objects", lambda: stored_objects_report(s, None, 50, skipped)
     )
     inputs["clients"] = gather("clients", lambda: client_activity(s, 20))
     inputs["heartbeat_warn_seconds"] = getattr(s, "heartbeat_warn_seconds", 30.0)

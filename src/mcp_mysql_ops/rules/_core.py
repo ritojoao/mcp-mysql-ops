@@ -68,12 +68,19 @@ class _Ctx:
         user_data_bytes: int | None,
         role: dict[str, Any] | None = None,
         status: dict[str, Any] | None = None,
+        platform: dict[str, Any] | None = None,
     ) -> None:
         self.v = variables
         self.info = info
         self.data = user_data_bytes
         self.role = role  # {"replica": bool|None, "source": bool|None}; None = not detected
         self.status = status or {}
+        self.platform = platform or {}
+
+    @property
+    def managed(self) -> str | None:
+        """Managed-service name (rds, aurora, cloud_sql, azure) or None."""
+        return self.platform.get("name") if self.platform.get("managed") else None
 
     def has(self, *names: str) -> bool:
         return all(self.v.get(n) not in (None, "") for n in names)

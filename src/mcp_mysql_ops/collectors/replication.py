@@ -197,6 +197,87 @@ def heartbeat_status(s: Session, table: str) -> dict[str, Any]:
     return {"table": checked, "rows": out, "note": note}
 
 
+# Cover both MySQL 8.0.26+ source/replica names and legacy master/slave names (MariaDB too).
+SEMI_SYNC_VARIABLES = (
+    "rpl_semi_sync_source_enabled",
+    "rpl_semi_sync_master_enabled",
+    "rpl_semi_sync_source_timeout",
+    "rpl_semi_sync_master_timeout",
+    "rpl_semi_sync_source_wait_point",
+    "rpl_semi_sync_master_wait_point",
+    "rpl_semi_sync_source_wait_for_replica_count",
+    "rpl_semi_sync_master_wait_for_slave_count",
+    "rpl_semi_sync_replica_enabled",
+    "rpl_semi_sync_slave_enabled",
+)
+SEMI_SYNC_STATUS_SQL = "SHOW GLOBAL STATUS LIKE 'Rpl_semi_sync%'"
+
+
+def _first_of(table: dict[str, Any], *names: str) -> Any:
+    for n in names:
+        if table.get(n) not in (None, ""):
+            return table[n]
+    return None
+
+
+def _on(value: Any) -> bool:
+    return str(value).strip().upper() in ("ON", "1", "YES", "TRUE")
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def build_semi_sync(variables: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
+    """The ``semi_sync`` block from variables and ``Rpl_semi_sync%`` counters. Pure.
+
+    ``enabled`` is false when the plugin is not loaded (no variable, no counter).
+    """
+    var = {str(k).lower(): v for k, v in variables.items()}
+    st = {str(k).lower(): v for k, v in status.items() if str(k).lower().startswith("rpl_semi")}
+    enabled_raw = _first_of(var, "rpl_semi_sync_source_enabled", "rpl_semi_sync_master_enabled")
+    replica_raw = _first_of(var, "rpl_semi_sync_replica_enabled", "rpl_semi_sync_slave_enabled")
+    out: dict[str, Any] = {
+        "plugin_loaded": enabled_raw is not None or replica_raw is not None or bool(st),
+        "enabled": enabled_raw is not None and _on(enabled_raw),
+        "replica_enabled": replica_raw is not None and _on(replica_raw),
+    }
+    status_raw = _first_of(st, "rpl_semi_sync_source_status", "rpl_semi_sync_master_status")
+    out["status"] = None if status_raw is None else ("ON" if _on(status_raw) else "OFF")
+    out["clients"] = _int_or_none(
+        _first_of(st, "rpl_semi_sync_source_clients", "rpl_semi_sync_master_clients")
+    )
+    out["yes_tx"] = _int_or_none(
+        _first_of(st, "rpl_semi_sync_source_yes_tx", "rpl_semi_sync_master_yes_tx")
+    )
+    out["no_tx"] = _int_or_none(
+        _first_of(st, "rpl_semi_sync_source_no_tx", "rpl_semi_sync_master_no_tx")
+    )
+    out["timeout_ms"] = _int_or_none(
+        _first_of(var, "rpl_semi_sync_source_timeout", "rpl_semi_sync_master_timeout")
+    )
+    wp = _first_of(var, "rpl_semi_sync_source_wait_point", "rpl_semi_sync_master_wait_point")
+    out["wait_point"] = None if wp is None else str(wp).upper()
+    out["wait_for_count"] = _int_or_none(
+        _first_of(
+            var,
+            "rpl_semi_sync_source_wait_for_replica_count",
+            "rpl_semi_sync_master_wait_for_slave_count",
+        )
+    )
+    return out
+
+
+def semi_sync_status(s: Session, variables: dict[str, Any]) -> dict[str, Any]:
+    """Semi-sync health from one fixed SHOW GLOBAL STATUS LIKE; no plugin gives enabled false."""
+    rows = s.all(SEMI_SYNC_STATUS_SQL)
+    status = {r["Variable_name"]: r["Value"] for r in rows}
+    return build_semi_sync(variables, status)
+
+
 def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
     result: dict[str, Any] = {"flavor": s.info.flavor, "version": s.info.version_str}
     errors: dict[str, str] = {}
@@ -265,8 +346,7 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
             "gtid_current_pos",
             "sync_binlog",
             "innodb_flush_log_at_trx_commit",
-            "rpl_semi_sync_source_enabled",
-            "rpl_semi_sync_master_enabled",
+            *SEMI_SYNC_VARIABLES,
             "server_uuid",
             "gtid_slave_pos",
             "gtid_binlog_pos",
@@ -281,6 +361,10 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
         ]
     )
     result["gtid"] = gtid_status(s.info, all_channels, result["variables"])
+    try:
+        result["semi_sync"] = semi_sync_status(s, result["variables"])
+    except pymysql.err.MySQLError as exc:
+        _record(result, errors, "semi_sync", exc)
     hb_table = getattr(s, "heartbeat_table", None)
     if hb_table:
         try:

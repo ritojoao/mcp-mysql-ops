@@ -280,7 +280,10 @@ def heartbeat_findings(rep: dict[str, Any], warn_seconds: float = 30.0) -> list[
 
 
 def _replication_findings(
-    rep: dict[str, Any], skipped: list[dict[str, str]], heartbeat_warn: float = 30.0
+    rep: dict[str, Any],
+    skipped: list[dict[str, str]],
+    heartbeat_warn: float = 30.0,
+    platform: dict[str, Any] | None = None,
 ) -> list[Finding]:
     out: list[Finding] = []
     for section in ("replica", "binlog", "appliers", "binlog_files"):
@@ -290,8 +293,9 @@ def _replication_findings(
             skipped.append(_skipped(f"replication.{section}", reason))
     for key, msg in (rep.get("errors") or {}).items():
         skipped.append(_skipped(f"replication.{key}", msg))
-    out += binlog_findings(rep)
+    out += binlog_findings(rep, platform)
     out += heartbeat_findings(rep, heartbeat_warn)
+    out += semi_sync_findings(rep.get("semi_sync"))
     replica = rep.get("replica")
     if not isinstance(replica, dict) or _unavailable_reason(replica):
         return out
@@ -352,6 +356,93 @@ def _replication_findings(
                 )
     out += _applier_findings(rep.get("appliers"))
     out += _errant_gtid_findings(rep.get("gtid"))
+    return out
+
+
+SEMI_SYNC_NO_TX_MIN = 1000  # yes_tx + no_tx before the fallback ratio means anything
+SEMI_SYNC_NO_TX_RATIO = 0.01
+SEMI_SYNC_TIMEOUT_HIGH_MS = 10000
+
+
+def semi_sync_findings(semi: Any) -> list[Finding]:
+    """Findings from the replication_status ``semi_sync`` block. Pure; advice is text only.
+
+    Nothing is reported when the plugin is absent or semi-sync is not enabled on the source.
+    """
+    if not isinstance(semi, dict) or not semi.get("enabled"):
+        return []
+    out: list[Finding] = []
+    clients = semi.get("clients")
+    wait_for = semi.get("wait_for_count") or 1
+    if semi.get("status") == "OFF":
+        out.append(
+            make_finding(
+                "semi_sync_fell_back_async",
+                "critical",
+                "replication",
+                "Semi-synchronous replication fell back to asynchronous",
+                "Semi-sync is enabled but the source status is OFF: commits are no longer "
+                "acknowledged by a replica, so a source failure can lose committed "
+                f"transactions. Connected semi-sync replicas: {clients}.",
+                "Check that a semi-sync replica is connected and running with "
+                "rpl_semi_sync_replica_enabled (rpl_semi_sync_slave_enabled) ON, and compare "
+                "network latency with the timeout.",
+            )
+        )
+    if clients is not None and clients < wait_for:
+        out.append(
+            make_finding(
+                "semi_sync_no_replicas",
+                "warning",
+                "replication",
+                "Too few semi-synchronous replicas connected",
+                f"{clients} semi-sync replica(s) connected, {wait_for} required to acknowledge "
+                "each commit.",
+                "Reconnect the replica, enable semi-sync on it and restart its IO thread, or "
+                "lower the required replica count.",
+            )
+        )
+    yes_tx, no_tx = semi.get("yes_tx"), semi.get("no_tx")
+    if yes_tx is not None and no_tx is not None:
+        total = yes_tx + no_tx
+        if total >= SEMI_SYNC_NO_TX_MIN and no_tx / total > SEMI_SYNC_NO_TX_RATIO:
+            out.append(
+                make_finding(
+                    "semi_sync_no_tx_high",
+                    "warning",
+                    "replication",
+                    "Many commits were not acknowledged by a semi-sync replica",
+                    f"{no_tx} of {total} commits ({100 * no_tx / total:.1f}%) timed out waiting "
+                    "for a replica acknowledgement.",
+                    "Check replica load and network latency; the timeout may be too low or the "
+                    "replica too slow.",
+                )
+            )
+    timeout = semi.get("timeout_ms")
+    if timeout is not None and timeout > SEMI_SYNC_TIMEOUT_HIGH_MS:
+        out.append(
+            make_finding(
+                "semi_sync_timeout_high",
+                "info",
+                "replication",
+                "Semi-sync timeout is very long",
+                f"The timeout is {timeout} ms: when the replica stops answering, every commit "
+                "stalls that long before the source falls back to asynchronous.",
+                "Consider a timeout of a few seconds so a lost replica does not stall writes.",
+            )
+        )
+    if semi.get("wait_point") == "AFTER_COMMIT":
+        out.append(
+            make_finding(
+                "semi_sync_wait_point_after_commit",
+                "info",
+                "replication",
+                "Semi-sync wait point is AFTER_COMMIT",
+                "With AFTER_COMMIT other sessions can see a transaction before the replica has "
+                "it, and a failover can lose a transaction clients already read.",
+                "Prefer rpl_semi_sync_source_wait_point = AFTER_SYNC (lossless).",
+            )
+        )
     return out
 
 
@@ -588,7 +679,28 @@ def _retention_seconds(variables: dict[str, Any]) -> float | None:
     return seconds if seconds else (days or 0.0) * 86400
 
 
-def binlog_findings(rep: dict[str, Any]) -> list[Finding]:
+MANAGED_BINLOG_HINTS = {
+    "rds": "On Amazon RDS set the retention with the stored procedure "
+    "mysql.rds_set_configuration('binlog retention hours', N) and read it back with "
+    "mysql.rds_show_configuration (advice only; this server never calls them). "
+    "PURGE BINARY LOGS is not available there.",
+    "cloud_sql": "On Cloud SQL binary log retention follows the instance backup / point-in-time "
+    "recovery settings (log retention days); change it in the console or gcloud, not with "
+    "PURGE BINARY LOGS.",
+    "azure": "On Azure Database for MySQL set binlog_expire_logs_seconds in the server "
+    "parameters; PURGE BINARY LOGS is not permitted.",
+}
+MANAGED_BINLOG_HINTS["aurora"] = MANAGED_BINLOG_HINTS["rds"].replace("Amazon RDS", "Aurora MySQL")
+
+
+def managed_binlog_hint(platform: dict[str, Any] | None, default: str) -> str:
+    """Retention advice: text only. Replaces PURGE BINARY LOGS advice on managed services."""
+    if platform and platform.get("managed"):
+        return MANAGED_BINLOG_HINTS.get(str(platform.get("name")), default)
+    return default
+
+
+def binlog_findings(rep: dict[str, Any], platform: dict[str, Any] | None = None) -> list[Finding]:
     """Binlog size, file count and retention-vs-lag findings from replication_status. Pure."""
     bf = rep.get("binlog_files")
     if not isinstance(bf, dict) or bf.get("available") is not True:
@@ -611,8 +723,12 @@ def binlog_findings(rep: dict[str, Any]) -> list[Finding]:
                 "storage",
                 "Binary logs use a lot of disk",
                 f"{count} binlog file(s) hold {_mib(total)} ({reason}).",
-                "Lower binlog_expire_logs_seconds, or find the replica or backup that needs the "
-                "old files; PURGE BINARY LOGS only after checking replicas have read them.",
+                managed_binlog_hint(
+                    platform,
+                    "Lower binlog_expire_logs_seconds, or find the replica or backup that needs "
+                    "the old files; PURGE BINARY LOGS only after checking replicas have read "
+                    "them.",
+                ),
             )
         )
     if count > BINLOG_FILE_COUNT_LIMIT:

@@ -33,6 +33,23 @@ GOOD = {
     "read_rnd_buffer_size": "262144",
     "thread_stack": "1048576",
     "binlog_cache_size": "32768",
+    "table_open_cache": "4000",
+    "table_definition_cache": "2000",
+    "thread_cache_size": "100",
+    "open_files_limit": "65535",
+    "local_infile": "OFF",
+    "skip_name_resolve": "ON",
+    "secure_file_priv": "/var/lib/mysql-files/",
+    "innodb_file_per_table": "ON",
+    "transaction_isolation": "REPEATABLE-READ",
+}
+GOOD_STATUS = {
+    "Uptime": "86400",
+    "Opened_tables": "10",
+    "Opened_table_definitions": "10",
+    "Table_open_cache_overflows": "0",
+    "Threads_created": "10",
+    "Connections": "5000",
 }
 
 DATA = 100 * 1024**2
@@ -48,7 +65,11 @@ def checked(variables, info=MYSQL84, data=DATA):
 
 def test_good_config_has_no_findings():
     assert ids(GOOD) == set()
-    assert len(checked(GOOD)) == len(advisor.CONFIG_RULES)
+    findings, evaluated = advisor.run_config_rules(GOOD, GOOD_STATUS, MYSQL84, DATA)
+    assert findings == []
+    # query_cache_enabled has no variables on MySQL 8.4 and is skipped
+    assert len(evaluated) == len(advisor.CONFIG_RULES) - 1
+    assert "query_cache_enabled" not in evaluated
 
 
 # (rule id, variable overrides that fire it, overrides that keep it quiet)

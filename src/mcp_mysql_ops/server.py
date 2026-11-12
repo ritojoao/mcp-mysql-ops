@@ -414,8 +414,8 @@ def access_check(target: str | None = None) -> dict[str, Any]:
     """What the connected account can do: parsed SHOW GRANTS, privileges beyond monitoring
     (high severity), recommended grants it lacks mapped to the tools that degrade,
     performance_schema consumers and instruments readiness, and the session safety state
-    (read-only transaction, statement timeout). Privileges granted through roles are listed
-    but not expanded."""
+    (read-only transaction, statement timeout). Privileges of the account's default roles are
+    expanded (MySQL 8.0+ via mysql.role_edges, MariaDB via CURRENT_ROLE())."""
     return run(tools.access_check, target=target)
 
 
@@ -508,7 +508,9 @@ def schema_review(
     their type, tablespace fragmentation (file-per-table, DATA_FREE of at least 1 GiB and 25%),
     stale InnoDB statistics (older than 30 days and row count off by 50% or more) and column
     level problems: fk_type_mismatch (FK column differs from the column it references),
-    column_collation_drift and utf8mb3_columns."""
+    column_collation_drift and utf8mb3_columns, and stored_objects (definer audit of views,
+    routines, triggers and events: missing definer account, SUPER definer with SQL SECURITY
+    DEFINER, enabled events with the scheduler off)."""
     return run(tools.schema_review, target=target, schema=schema, limit=limit)
 
 
@@ -697,7 +699,7 @@ TOOL_BLURBS: dict[str, str] = {
     "server_info": "version, flavor, uptime, key settings",
     "server_status": "global status counters",
     "variables": "configuration variables",
-    "config_review": "configuration findings against the workload and role",
+    "config_review": "config, cache sizing and security findings for the workload and role",
     "upgrade_check": "readiness for the next MySQL version",
     "status_sample": "per-second rates over a short interval",
     "processlist": "running threads",
@@ -719,7 +721,7 @@ TOOL_BLURBS: dict[str, str] = {
     "table_sizes": "largest tables",
     "index_sizes": "index size per table",
     "unused_indexes": "never-read indexes with a safer INVISIBLE/IGNORED step",
-    "schema_review": "design, partition, fragmentation, statistics findings",
+    "schema_review": "design, partition, fragmentation, statistics, stored-object definers",
     "table_detail": "one-table drill-down",
     "ddl_progress": "running ALTER/CREATE INDEX with ETA and queued sessions",
     "innodb_status": "InnoDB engine status sections",

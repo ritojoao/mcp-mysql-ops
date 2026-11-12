@@ -6,6 +6,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Round 15
+
+- Semi-sync replication health: `replication_status` returns a `semi_sync` block (`enabled`,
+  `status`, `clients`, `yes_tx`, `no_tx`, `timeout_ms`, `wait_point`) from the fixed
+  `SHOW GLOBAL STATUS LIKE 'Rpl_semi_sync%'` plus the timeout, wait point, wait-for-count and
+  replica variables (source/replica, legacy master/slave and MariaDB names). Absent plugin:
+  `enabled: false`, no findings. Findings `semi_sync_fell_back_async` (critical),
+  `semi_sync_no_replicas`, `semi_sync_no_tx_high` (above 1% of at least 1000 commits) (warning),
+  `semi_sync_timeout_high` (above 10000 ms) and `semi_sync_wait_point_after_commit` (info), fed
+  into `health_check` and re-exported from `advisor`. Tests in `tests/test_semi_sync.py` and
+  semi-sync version-matrix profiles.
+- Managed-cloud awareness: `compat.detect_platform` (pure; RDS, Aurora, Cloud SQL, Azure) and
+  `platform` in `server_info`, `config_review` and `health_check`. On a managed platform
+  `local_infile_on`, `secure_file_priv_empty` and `replica_not_read_only` are reported in
+  `skipped_checks` as `managed platform (<name>)`, provider accounts are left out of the account
+  findings and binlog retention advice becomes provider text (never calls the RDS procedures). No
+  new SQL. Profiles `rds-mysql-8.0` and `aurora-mysql-3` in the version matrix.
+- `access_check` expands the roles of the monitoring account (shared `collectors/roles.py`, also
+  used by `users`): default roles from `mysql.role_edges`/`mysql.default_roles` and one
+  `SHOW GRANTS FOR CURRENT_USER() USING <quoted roles>` on MySQL 8.0+, `CURRENT_ROLE()` on MariaDB.
+  Without SELECT on `mysql.role_edges` the plain grants are used and `skipped_checks` says so.
+  The "not expanded" caveat is gone. Tests in `tests/test_access_roles.py`.
+- `tests/integration/test_round14_integration.py`: definer view/procedure, root SQL SECURITY
+  DEFINER routine and enabled event with the scheduler off, checked in `schema_review` and
+  `health_check`; `config_review` defaults. Run (`WITH_REPLICA=1 scripts/test-docker.sh -q -m
+  integration`): mysql:8.4 55 passed, 0 skipped; mariadb:11.8 54 passed, 1 skipped (round 7 errant
+  GTID). Unit: 1033 passed, 55 skipped. No product bug exposed.
+
 ### Round 13
 
 - `fleet_overview`: health_check summary for every configured target (worst first, at most 4
@@ -15,11 +43,50 @@ All notable changes to this project are documented here. The format follows
 - `advisor.py` split into the `rules/` subpackage (`status`, `config`, `replication`, `innodb`,
   `schema`, `accounts`, `upgrade`, `queries`); `advisor` re-exports every name, no behaviour change.
 - Auto-increment exhaustion: skipped, already covered by `auto_increment_risks` (75% threshold).
-- Integration tests `tests/integration/test_round12_integration.py` (targets file, unknown target,
-  1045 mapping without retry, schema_review fk/utf8mb3, response budget, fleet/config_drift on a
-  replica). NOT RUN to completion: a first mysql:8.4 run lost the DB connection mid-run and free
-  space on C: then fell below the 5 GB preflight (3.5 GB), so the mysql:8.4 and mariadb:11.8
-  pass counts are pending.
+- Integration tests `tests/integration/test_round12_integration.py` now run: see Round 14.
+
+### Round 14
+
+- Version-matrix contract tests (`tests/test_version_matrix.py`, 80 tests): `tests/fakes.py` gains
+  `VersionProfile` / `profile_session` for MySQL 5.7.44, 8.0.21, 8.0.36 and MariaDB 10.6.18
+  (also with `performance_schema` on). The fake answers like the old server (missing tables raise
+  1146, missing columns 1054, new syntax 1064). Each of the 9 tools (`health_check`, `processlist`,
+  `lock_waits`, `replication_status`, `error_log`, `top_queries`, `explain_digest`,
+  `upgrade_check`, `access_check`) is checked on every profile for: no exception, unavailable
+  areas carry a reason, `skipped_checks` entries are well formed, every SQL passes the read-only
+  guard, and the version-dependent SQL is the one `compat.py` selects. Bugs found: none, no
+  product code changed for this item.
+- `schema_review` section `stored_objects` and `health_check` section `schema_objects`: definer
+  audit of views, routines, triggers and events (four fixed `information_schema` SELECTs, `mysql.user`
+  user/host/SUPER, `event_scheduler`). Findings `definer_missing` (critical for triggers and
+  enabled events, warning otherwise), `definer_superuser_sql_security_definer` (warning for
+  routines, info for views) and `events_enabled_scheduler_off`. Fail-soft: without SELECT on
+  `mysql.user` the definer rules are skipped and listed in `skipped_checks`. Hosts match exactly or
+  against account wildcards (the server itself requires an exact account, so this is lenient);
+  MariaDB role definers are supported; mysql.sys, mysql.session, mysql.infoschema and mariadb.sys
+  are skipped.
+- `config_review` cache sizing and security rules: `table_open_cache_small`,
+  `table_definition_cache_small`, `thread_cache_small`, `open_files_limit_low`,
+  `query_cache_enabled`, `local_infile_on`, `skip_name_resolve_off`, `secure_file_priv_empty`,
+  `innodb_file_per_table_off`, `transaction_isolation_non_default` (info). No new SQL: only more
+  names in the variable and status lists. Rate rules need 10 minutes of uptime
+  (`thread_cache_small`: 1 hour and 1000 connections) and a missing variable skips the rule.
+  `tests/test_advisor.py` GOOD config extended with the new variables and a status sample (the
+  rule-count assertion now expects every rule except `query_cache_enabled` on MySQL 8.4).
+- `scripts/test-docker.sh`: `MIN_FREE_GB` defaults to 3 when `mysql:8.4` and `mariadb:11.8` are both
+  cached, otherwise 5. Mid-run loss diagnosed: the database containers got SIGTERM
+  ("Received SHUTDOWN from user <via user signal>", exit 0, no OOM, `dmesg` clean) while other
+  sessions used the same WSL VM; twice the VM itself restarted (uptime 0 min). It was not memory
+  (about 700 MiB per container of a 5.9 GiB VM). As a safeguard against a runaway datadir the
+  datadir tmpfs is now `size=${TMPFS_SIZE:-1g}` (`/tmp` 256m) and each container has
+  `--memory ${DB_MEMORY:-1536m}` (`DB_MEMORY=0` disables). Runs interrupted by the VM restart
+  were repeated.
+- Integration run (`WITH_REPLICA=1 scripts/test-docker.sh -q -m integration`): mysql:8.4 53 passed,
+  0 skipped; mariadb:11.8 52 passed, 1 skipped (round 7 errant GTID, MariaDB uses domain-server-seq
+  GTIDs). Two Round 13 integration test bugs fixed (the run exposed them): the
+  `fixture_schema` fixture created no FOREIGN KEY (and MySQL/MariaDB reject INT vs BIGINT FKs, so
+  the mismatch is now VARCHAR(20) child to VARCHAR(30) parent), and the test read `findings` from
+  `schema_review`, which has none (it reads `health_check` findings now). No product failures.
 
 ### Round 12
 

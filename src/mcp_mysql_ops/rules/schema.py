@@ -727,3 +727,178 @@ def review_partitions(rows: Sequence[dict[str, Any]], limit: int = 200) -> dict[
             "skew_min_rows": PARTITION_SKEW_MIN_ROWS,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# schema_review: stored-object definer audit (views, routines, triggers, events)
+
+SYSTEM_DEFINER_USERS = frozenset({"mysql.sys", "mysql.session", "mysql.infoschema", "mariadb.sys"})
+_EVENTS_OFF = ("OFF", "0", "DISABLED", "FALSE")
+
+
+def split_definer(definer: Any) -> tuple[str, str | None]:
+    """``app@10.0.%`` -> ``("app", "10.0.%")``; a role definer (MariaDB) has no host. Pure."""
+    text = str(definer or "").replace("`", "").replace("'", "").strip()
+    if "@" not in text:
+        return text, None
+    user, _, host = text.rpartition("@")
+    return user, host
+
+
+def _host_regex(pattern: str) -> re.Pattern[str]:
+    out = []
+    for ch in pattern:
+        out.append(".*" if ch == "%" else "." if ch == "_" else re.escape(ch))
+    return re.compile("".join(out) + r"\Z", re.I | re.S)
+
+
+def find_account(
+    definer: Any, accounts: Iterable[dict[str, Any]]
+) -> tuple[dict[str, Any] | None, str]:
+    """Account row a definer maps to and how: ``exact``, ``wildcard`` (host with % or _) or
+    ``role`` (MariaDB role, no host); ``(None, "missing")`` when nothing matches. Pure."""
+    user, host = split_definer(definer)
+    same_user = [a for a in accounts if str(a.get("user") or "") == user]
+    if host is None:
+        return (same_user[0], "role") if same_user else (None, "missing")
+    for a in same_user:
+        if str(a.get("host") or "").lower() == host.lower():
+            return a, "exact"
+    for a in same_user:
+        acct_host = str(a.get("host") or "") or "%"
+        if ("%" in acct_host or "_" in acct_host) and _host_regex(acct_host).match(host):
+            return a, "wildcard"
+    return None, "missing"
+
+
+def _is_super(account: dict[str, Any] | None) -> bool:
+    return account is not None and str(account.get("super") or "").upper() in ("Y", "1")
+
+
+def review_stored_objects(
+    objects: Sequence[dict[str, Any]],
+    accounts: Sequence[dict[str, Any]] | None,
+    event_scheduler: Any = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Definer audit over views, routines, triggers and events. Pure.
+
+    objects: object_type (view/routine/trigger/event), object_schema, object_name, definer,
+    security_type (DEFINER/INVOKER or None), status (events: ENABLED/DISABLED/SLAVESIDE_DISABLED)
+    accounts: user, host, super ('Y'/'N'), is_role; ``None`` when mysql.user is not readable
+    (the definer rules are then not evaluated).
+    """
+    orphans: list[dict[str, Any]] = []
+    escalation: list[dict[str, Any]] = []
+    checked = 0
+    for o in objects:
+        user, _host = split_definer(o.get("definer"))
+        if not user or user.lower() in SYSTEM_DEFINER_USERS:
+            continue
+        checked += 1
+        if accounts is None:
+            continue
+        account, how = find_account(o.get("definer"), accounts)
+        base = {
+            "object_type": o.get("object_type"),
+            "schema": o.get("object_schema"),
+            "name": o.get("object_name"),
+            "definer": o.get("definer"),
+        }
+        if account is None:
+            enabled_event = str(o.get("status") or "").upper() == "ENABLED"
+            critical = o.get("object_type") == "trigger" or (
+                o.get("object_type") == "event" and enabled_event
+            )
+            orphans.append({**base, "severity": "critical" if critical else "warning"})
+        elif str(o.get("security_type") or "").upper() == "DEFINER" and _is_super(account):
+            sev = "warning" if o.get("object_type") == "routine" else "info"
+            escalation.append({**base, "severity": sev, "account_match": how})
+    enabled = [
+        o
+        for o in objects
+        if o.get("object_type") == "event" and str(o.get("status") or "").upper() == "ENABLED"
+    ]
+    scheduler_off = (
+        bool(enabled)
+        and event_scheduler is not None
+        and str(event_scheduler).strip().upper() in _EVENTS_OFF
+    )
+    return {
+        "available": True,
+        "objects_checked": checked,
+        "definers_verified": accounts is not None,
+        "orphan_definers": _section(orphans, limit),
+        "superuser_security_definer": _section(escalation, limit),
+        "enabled_events": len(enabled),
+        "event_scheduler": event_scheduler,
+        "events_enabled_scheduler_off": scheduler_off,
+        "note": (
+            "Hosts are matched exactly and against account wildcards (%, _). information_schema "
+            "lists only objects the account may see; system accounts (mysql.sys, mysql.session, "
+            "mysql.infoschema, mariadb.sys) are skipped."
+        ),
+    }
+
+
+def _object_names(items: list[dict[str, Any]], n: int = 5) -> str:
+    shown = ", ".join(
+        f"{i['object_type']} {i['schema']}.{i['name']} ({i['definer']})" for i in items[:n]
+    )
+    return shown + (f" and {len(items) - n} more" if len(items) > n else "")
+
+
+def stored_object_findings(section: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """health_check findings from the stored_objects section. Pure."""
+    reason = _unavailable_reason(section)
+    if reason:
+        skipped.append(_skipped("schema_objects", reason))
+        return []
+    out: list[Finding] = []
+    orphans = (section.get("orphan_definers") or {}).get("items") or []
+    if orphans:
+        critical = [i for i in orphans if i["severity"] == "critical"]
+        out.append(
+            make_finding(
+                "definer_missing",
+                "critical" if critical else "warning",
+                "schema",
+                f"{len(orphans)} stored object(s) have a definer account that does not exist",
+                f"{_object_names(critical or orphans)}. Triggers and enabled events fail their "
+                "writes and runs (error 1449); views and routines fail when called, and mysqldump "
+                "and upgrades break on them.",
+                "Recreate the missing account, or recreate the object with an existing definer "
+                "(ALTER DEFINER on views, events and routines; DROP and CREATE for triggers), as a "
+                "planned change by the operator.",
+            )
+        )
+    esc = (section.get("superuser_security_definer") or {}).get("items") or []
+    if esc:
+        warn = any(i["severity"] == "warning" for i in esc)
+        out.append(
+            make_finding(
+                "definer_superuser_sql_security_definer",
+                "warning" if warn else "info",
+                "schema",
+                f"{len(esc)} SQL SECURITY DEFINER object(s) run with a SUPER account's privileges",
+                f"{_object_names(esc)}. Any user who may call or select them acts with the "
+                "definer's privileges: a privilege-escalation surface.",
+                "Use SQL SECURITY INVOKER, or a dedicated definer account holding only the "
+                "privileges the object needs.",
+            )
+        )
+    if section.get("events_enabled_scheduler_off"):
+        out.append(
+            make_finding(
+                "events_enabled_scheduler_off",
+                "warning",
+                "schema",
+                f"{section.get('enabled_events')} ENABLED event(s) but event_scheduler is "
+                f"{section.get('event_scheduler')}",
+                "The events never run while the scheduler is off, so the jobs they implement "
+                "(purges, summaries) silently stop.",
+                "SET GLOBAL event_scheduler = ON and persist event_scheduler=ON in the server "
+                "config, or disable the events deliberately.",
+            )
+        )
+    return out

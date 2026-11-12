@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..compat import detect_platform
 from ._core import (
     _RANK,
     Finding,
@@ -27,7 +28,7 @@ from .innodb import (
 )
 from .queries import _query_review_health
 from .replication import _replication_findings, cluster_findings, role_from_replication
-from .schema import fk_mismatch_findings
+from .schema import fk_mismatch_findings, stored_object_findings
 
 # ---------------------------------------------------------------------------
 # Status findings (turns SHOW GLOBAL STATUS counters into structured findings)
@@ -229,6 +230,7 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
     skipped: list[dict[str, str]] = list(inputs.get("skipped_checks") or [])
     findings: list[Finding] = []
     variables = inputs.get("variables") or {}
+    platform = inputs.get("platform") or detect_platform(variables)
 
     if inputs.get("status") is not None:
         findings += status_findings(inputs["status"], variables)
@@ -250,10 +252,15 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
             inputs["info"],
             inputs.get("user_data_bytes"),
             role,
+            platform,
+            skipped,
         )
     if inputs.get("replication") is not None:
         findings += _replication_findings(
-            inputs["replication"], skipped, float(inputs.get("heartbeat_warn_seconds") or 30.0)
+            inputs["replication"],
+            skipped,
+            float(inputs.get("heartbeat_warn_seconds") or 30.0),
+            platform,
         )
     if inputs.get("innodb") is not None:
         findings += innodb_findings(inputs["innodb"], skipped)
@@ -266,7 +273,7 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
     if inputs.get("deadlock") is not None:
         findings += _deadlock_findings(inputs["deadlock"], skipped)
     if inputs.get("users") is not None:
-        findings += _account_findings(inputs["users"], skipped, inputs.get("info"))
+        findings += _account_findings(inputs["users"], skipped, inputs.get("info"), platform)
     if inputs.get("cluster") is not None:
         findings += cluster_findings(inputs["cluster"], skipped)
     if inputs.get("access") is not None:
@@ -275,12 +282,22 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
             skipped.append(_skipped("access", reason))
         else:
             findings += inputs["access"].get("findings") or []
+            skipped += inputs["access"].get("skipped_checks") or []
     if inputs.get("error_log") is not None:
+        before = len(skipped)
         findings += _error_log_findings(inputs["error_log"], skipped)
+        if platform.get("managed"):  # the server error log is read through the provider
+            for item in skipped[before:]:
+                item["reason"] = (
+                    f"managed platform ({platform['name']}): the error log is available through "
+                    f"the provider console or API; {item['reason']}"
+                )
     if inputs.get("query_review") is not None:
         findings += _query_review_health(inputs["query_review"], findings, skipped)
     if inputs.get("schema_columns") is not None:
         findings += fk_mismatch_findings(inputs["schema_columns"], skipped)
+    if inputs.get("schema_objects") is not None:
+        findings += stored_object_findings(inputs["schema_objects"], skipped)
     if inputs.get("clients") is not None:
         findings += client_findings(inputs["clients"], skipped)
     if variables.get("performance_schema") is not None and not _is_on(
@@ -312,4 +329,5 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
         "findings": ranked,
         "skipped_checks": skipped,
         "server": inputs.get("server") or {},
+        "platform": platform,
     }

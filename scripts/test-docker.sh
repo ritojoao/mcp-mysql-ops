@@ -6,10 +6,14 @@
 #
 # DOCKER overrides the docker command (e.g. DOCKER="wsl -d Ubuntu -e docker").
 # Containers use --rm, tmpfs datadirs (/var/lib/mysql and /tmp) and --log-driver "${LOG_DRIVER:-none}";
-# everything is removed on exit, even on failure.
+# everything is removed on exit, even on failure. tmpfs is page cache charged to the container,
+# so an unbounded datadir can grow until the WSL VM runs out of memory and takes every
+# container with it: the datadir tmpfs is capped (TMPFS_SIZE, default 1g, /tmp 256m) and each
+# container has a memory limit (DB_MEMORY, default 1536m; use DB_MEMORY=0 for none).
 #
 # Preflight (before any container starts, exit 3 on failure):
-#   MIN_FREE_GB (default 5)  free space required on FREE_PATH (default /c)
+#   MIN_FREE_GB (default 3 when both mysql:8.4 and mariadb:11.8 are cached locally, else 5)
+#                            free space required on FREE_PATH (default /c)
 #   image must already be cached; PULL_OK=1 allows a pull. Only mysql:8.4 and mariadb:11.8
 #   are supported without PULL_OK=1.
 # On exit only the anonymous volumes of this run's own containers are removed (never a prune).
@@ -29,7 +33,13 @@ REP=$PREFIX-rep
 d() { $DOCKER "$@"; }
 
 # Preflight: disk first, then image. Nothing below starts a container.
-MIN_FREE_GB=${MIN_FREE_GB:-5}
+if [ -z "${MIN_FREE_GB:-}" ]; then
+  if $DOCKER image inspect mysql:8.4 >/dev/null 2>&1     && $DOCKER image inspect mariadb:11.8 >/dev/null 2>&1; then
+    MIN_FREE_GB=3
+  else
+    MIN_FREE_GB=5
+  fi
+fi
 FREE_PATH=${FREE_PATH:-/c}
 [ -d "$FREE_PATH" ] || FREE_PATH=/mnt/c
 if [ "$MIN_FREE_GB" != 0 ] && command -v df >/dev/null 2>&1; then
@@ -95,12 +105,17 @@ server_args() {
   printf '%s\n' "${args[@]}"
 }
 
+TMPFS_SIZE=${TMPFS_SIZE:-1g}
+DB_MEMORY=${DB_MEMORY:-1536m}
+
 start() {
   local name=$1 port=$2 id=$3
+  local mem=()
+  [ "$DB_MEMORY" = 0 ] || mem=(--memory "$DB_MEMORY" --memory-swap "$DB_MEMORY")
   # shellcheck disable=SC2046
   d run -d ${RUN_RM---rm} --pull never --name "$name" --network "$NET" \
     -p "127.0.0.1:$port:3306" --log-driver "${LOG_DRIVER:-none}" \
-    --tmpfs /var/lib/mysql:rw --tmpfs /tmp:rw \
+    ${mem[@]+"${mem[@]}"} --tmpfs "/var/lib/mysql:rw,size=$TMPFS_SIZE" --tmpfs /tmp:rw,size=256m \
     -e "$PW_ENV=$ROOT_PW" "$DB_IMAGE" $(server_args "$id") >/dev/null
 }
 

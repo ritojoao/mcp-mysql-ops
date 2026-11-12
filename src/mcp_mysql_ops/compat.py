@@ -159,3 +159,60 @@ def normalize_replication_key(key: str) -> str:
     read one set of names regardless of version.
     """
     return key.replace("Master", "Source").replace("Slave", "Replica")
+
+
+# --- managed platforms ---------------------------------------------------------------------------
+
+# Variables the detection reads; all are plain SHOW GLOBAL VARIABLES names.
+PLATFORM_VARIABLES = (
+    "basedir",
+    "aurora_version",
+    "version_comment",
+    "hostname",
+    "innodb_data_home_dir",
+    "aad_auth_only",
+)
+
+PLATFORM_LABELS = {
+    "aurora": "Amazon Aurora MySQL",
+    "rds": "Amazon RDS",
+    "cloud_sql": "Google Cloud SQL",
+    "azure": "Azure Database for MySQL",
+}
+
+
+def detect_platform(variables: dict[str, object] | None) -> dict[str, object]:
+    """Detect a managed service from variables already fetched. Pure; never raises.
+
+    Returns ``{"name": str | None, "managed": bool, "signals": [...]}``. ``name`` is one of
+    ``aurora``, ``rds``, ``cloud_sql``, ``azure`` or None (self-managed or unknown).
+    """
+    v = {str(k).lower(): ("" if val is None else str(val)) for k, val in (variables or {}).items()}
+    basedir = v.get("basedir", "").lower()
+    comment = v.get("version_comment", "").lower()
+    host = v.get("hostname", "").lower()
+    data_dir = v.get("innodb_data_home_dir", "").lower()
+    signals: list[str] = []
+    name: str | None = None
+    if v.get("aurora_version"):
+        name = "aurora"
+        signals.append("aurora_version is set")
+    if basedir.startswith("/rdsdbbin"):
+        signals.append("basedir starts with /rdsdbbin")
+        name = name or "rds"
+    if name is None and ("cloudsql" in basedir or "cloudsql" in data_dir or "(google)" in comment):
+        name = "cloud_sql"
+        signals.append("Cloud SQL basedir/data dir/version_comment")
+    if name is None and (
+        "aad_auth_only" in v or "azure" in comment or host.endswith(".mysql.database.azure.com")
+    ):
+        name = "azure"
+        signals.append("Azure variable, version_comment or hostname")
+    if name is None and "source distribution" not in comment and "rds" in comment.split():
+        name = "rds"
+        signals.append("version_comment mentions rds")
+    return {"name": name, "managed": name is not None, "signals": signals}
+
+
+def is_managed(platform: dict[str, object] | None) -> bool:
+    return bool(platform and platform.get("managed"))
