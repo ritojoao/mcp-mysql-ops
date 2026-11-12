@@ -1,0 +1,207 @@
+"""FastMCP wiring: one tool per function in tools.py, stdio or HTTP transport."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+from collections.abc import Callable
+from typing import Any, Literal
+
+import pymysql
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+
+from . import __version__, tools
+from .db import Session, Settings, open_session
+
+log = logging.getLogger("mcp_mysql_ops")
+
+READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True}
+
+mcp = FastMCP(
+    "mcp-mysql-ops",
+    instructions=(
+        "Read-only operations and monitoring tools for MySQL 5.7/8.0/8.4 and MariaDB. "
+        "Start with server_info, then server_status. Use processlist, lock_waits and "
+        "long_transactions for incidents; top_queries for slow workload; table_sizes, "
+        "index_sizes and unused_indexes for storage; replication_status for replicas."
+    ),
+)
+
+_settings: Settings | None = None
+
+
+def get_settings() -> Settings:
+    global _settings
+    if _settings is None:
+        _settings = Settings.from_env()
+    return _settings
+
+
+def set_settings(settings: Settings | None) -> None:
+    """Override connection settings (tests)."""
+    global _settings
+    _settings = settings
+
+
+def run(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    try:
+        with open_session(get_settings()) as s:
+            return fn(s, *args, **kwargs)
+    except pymysql.err.MySQLError as exc:
+        code = exc.args[0] if exc.args else "?"
+        msg = exc.args[-1] if exc.args else str(exc)
+        raise ToolError(f"MySQL error {code}: {msg}") from exc
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def _tool(fn: Callable[..., Any]) -> Any:
+    return mcp.tool(annotations=READ_ONLY)(fn)
+
+
+@_tool
+def server_info() -> dict[str, Any]:
+    """Version, flavor (mysql/mariadb), uptime, role flags (read_only, gtid, binlog),
+    user data size and which version-specific statements this server needs."""
+    return run(tools.server_info)
+
+
+@_tool
+def server_status(pattern: str | None = None) -> dict[str, Any]:
+    """Health summary from SHOW GLOBAL STATUS: connections, QPS, buffer pool hit ratio,
+    temp tables on disk, row lock waits, plus a list of findings.
+    pattern: optional LIKE filter to also return raw counters (e.g. 'Innodb_row_lock%')."""
+    return run(tools.server_status, pattern=pattern)
+
+
+@_tool
+def processlist(
+    include_sleeping: bool = False, min_time_seconds: int = 0, limit: int = 50
+) -> dict[str, Any]:
+    """Current sessions, longest running first. Sleeping/daemon threads hidden by default."""
+    return run(
+        tools.processlist,
+        include_sleeping=include_sleeping,
+        min_time_seconds=min_time_seconds,
+        limit=limit,
+    )
+
+
+@_tool
+def connection_summary() -> dict[str, Any]:
+    """Session counts grouped by user, client host, db and command, with max_connections use."""
+    return run(tools.connection_summary)
+
+
+@_tool
+def long_transactions(min_seconds: int = 60, limit: int = 50) -> dict[str, Any]:
+    """Open InnoDB transactions older than min_seconds, with their session and InnoDB
+    history list length (purge lag)."""
+    return run(tools.long_transactions, min_seconds=min_seconds, limit=limit)
+
+
+@_tool
+def lock_waits(limit: int = 50) -> dict[str, Any]:
+    """Who blocks whom: InnoDB row lock waits (performance_schema on MySQL 8,
+    information_schema on 5.7/MariaDB) and pending metadata locks (e.g. ALTER waiting)."""
+    return run(tools.lock_waits, limit=limit)
+
+
+@_tool
+def top_queries(
+    order_by: Literal[
+        "total_latency",
+        "avg_latency",
+        "max_latency",
+        "exec_count",
+        "rows_examined",
+        "no_index_used",
+        "tmp_disk_tables",
+        "errors",
+    ] = "total_latency",
+    limit: int = 10,
+    schema: str | None = None,
+) -> dict[str, Any]:
+    """Heaviest normalized statements from performance_schema
+    events_statements_summary_by_digest. Latencies in seconds."""
+    return run(tools.top_queries, order_by=order_by, limit=limit, schema=schema)
+
+
+@_tool
+def replication_status(include_raw: bool = False) -> dict[str, Any]:
+    """Replica side (IO/SQL threads, lag, errors, GTID) and source side (binlog position,
+    connected replicas). Column names normalized to Source/Replica on every version."""
+    return run(tools.replication_status, include_raw=include_raw)
+
+
+@_tool
+def innodb_status(sections: list[str] | None = None) -> dict[str, Any]:
+    """SHOW ENGINE INNODB STATUS split into sections (e.g. 'LATEST DETECTED DEADLOCK',
+    'TRANSACTIONS', 'BUFFER POOL AND MEMORY'). Pass sections to return only those."""
+    return run(tools.innodb_status, sections=sections)
+
+
+@_tool
+def table_sizes(
+    schema: str | None = None, limit: int = 20, fresh_stats: bool = False
+) -> dict[str, Any]:
+    """Largest user tables: data, index and free bytes, row estimate.
+    fresh_stats=true bypasses MySQL 8 statistics cache."""
+    return run(tools.table_sizes, schema=schema, limit=limit, fresh_stats=fresh_stats)
+
+
+@_tool
+def index_sizes(schema: str | None = None, limit: int = 30) -> dict[str, Any]:
+    """Largest InnoDB indexes from mysql.innodb_index_stats."""
+    return run(tools.index_sizes, schema=schema, limit=limit)
+
+
+@_tool
+def unused_indexes(schema: str | None = None, limit: int = 50) -> dict[str, Any]:
+    """Secondary indexes with zero reads/writes since server start (performance_schema)."""
+    return run(tools.unused_indexes, schema=schema, limit=limit)
+
+
+@_tool
+def variables(pattern: str | None = None) -> dict[str, Any]:
+    """Global variables. No pattern: curated list of tuning/safety settings.
+    pattern: LIKE filter, e.g. 'innodb_%'."""
+    return run(tools.variables, pattern=pattern)
+
+
+@_tool
+def users() -> dict[str, Any]:
+    """Accounts from mysql.user with auth plugin, lock/expiry state and risk flags
+    (anonymous, empty password, any host, SUPER). Password hashes are never returned."""
+    return run(tools.users)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="mcp-mysql-ops", description=__doc__)
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "http"],
+        default=os.environ.get("MCP_TRANSPORT", "stdio"),
+    )
+    parser.add_argument("--host", default=os.environ.get("MCP_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("MCP_PORT", "8000")))
+    parser.add_argument("--log-level", default=os.environ.get("MCP_LOG_LEVEL", "WARNING"))
+    parser.add_argument("--version", action="version", version=__version__)
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=args.log_level.upper())
+
+    if args.transport == "http":
+        if args.host not in ("127.0.0.1", "localhost", "::1"):
+            log.warning("HTTP transport has no authentication; %s is reachable from the network", args.host)
+        mcp.run(transport="http", host=args.host, port=args.port, show_banner=False)
+    else:
+        mcp.run(transport="stdio", show_banner=False)
+
+
+__all__ = ["Session", "main", "mcp", "set_settings"]
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,127 @@
+"""Server flavor/version detection and the SQL that differs between versions.
+
+Everything here is pure (no I/O) so it can be unit tested against version
+strings for servers that are not available locally.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+@dataclass(frozen=True)
+class ServerInfo:
+    flavor: str  # "mysql" or "mariadb"
+    version: tuple[int, int, int]
+    raw: str
+
+    @property
+    def is_mariadb(self) -> bool:
+        return self.flavor == "mariadb"
+
+    @property
+    def version_str(self) -> str:
+        return ".".join(str(p) for p in self.version)
+
+    def at_least(self, major: int, minor: int = 0, patch: int = 0) -> bool:
+        return self.version >= (major, minor, patch)
+
+    # --- replication -----------------------------------------------------
+
+    def replica_status_sql(self) -> list[str]:
+        """Statements to try, newest syntax first."""
+        if self.is_mariadb:
+            new = self.at_least(10, 5, 1)
+        else:
+            new = self.at_least(8, 0, 22)
+        return ["SHOW REPLICA STATUS", "SHOW SLAVE STATUS"] if new else ["SHOW SLAVE STATUS"]
+
+    def replica_hosts_sql(self) -> list[str]:
+        if self.is_mariadb:
+            return (
+                ["SHOW REPLICA HOSTS", "SHOW SLAVE HOSTS"]
+                if self.at_least(10, 5, 1)
+                else ["SHOW SLAVE HOSTS"]
+            )
+        return ["SHOW REPLICAS", "SHOW SLAVE HOSTS"] if self.at_least(8, 0, 22) else ["SHOW SLAVE HOSTS"]
+
+    def binlog_status_sql(self) -> list[str]:
+        if self.is_mariadb:
+            return (
+                ["SHOW BINLOG STATUS", "SHOW MASTER STATUS"]
+                if self.at_least(10, 5, 2)
+                else ["SHOW MASTER STATUS"]
+            )
+        # SHOW MASTER STATUS was removed in 8.4.
+        return (
+            ["SHOW BINARY LOG STATUS", "SHOW MASTER STATUS"]
+            if self.at_least(8, 2, 0)
+            else ["SHOW MASTER STATUS"]
+        )
+
+    # --- locks -----------------------------------------------------------
+
+    @property
+    def lock_waits_source(self) -> str:
+        """MySQL 8.0 moved InnoDB lock views to performance_schema.data_lock*.
+
+        MySQL 5.7 and MariaDB (all versions) keep information_schema.INNODB_LOCK*.
+        """
+        if not self.is_mariadb and self.at_least(8, 0, 0):
+            return "performance_schema"
+        return "information_schema"
+
+    # --- session guards --------------------------------------------------
+
+    def statement_timeout_sql(self, seconds: int) -> str | None:
+        if seconds <= 0:
+            return None
+        if self.is_mariadb:
+            if self.at_least(10, 1, 1):
+                return f"SET SESSION max_statement_time = {int(seconds)}"
+            return None
+        if self.at_least(5, 7, 8):
+            return f"SET SESSION max_execution_time = {int(seconds) * 1000}"
+        return None
+
+    @property
+    def has_stats_expiry(self) -> bool:
+        """MySQL 8.0 caches information_schema.TABLES stats (information_schema_stats_expiry)."""
+        return not self.is_mariadb and self.at_least(8, 0, 3)
+
+    @property
+    def has_super_read_only(self) -> bool:
+        return not self.is_mariadb and self.at_least(5, 7, 8)
+
+
+def parse_version(version: str, version_comment: str = "") -> ServerInfo:
+    """Parse ``SELECT VERSION()`` output.
+
+    Examples: ``8.4.3``, ``5.7.44-log``, ``8.0.36-28`` (Percona),
+    ``11.8.2-MariaDB-ubu2404``, ``5.5.5-10.6.18-MariaDB`` (replication prefix).
+    """
+    raw = version.strip()
+    text = f"{raw} {version_comment}".lower()
+    flavor = "mariadb" if "mariadb" in text else "mysql"
+    candidate = raw
+    if flavor == "mariadb" and candidate.startswith("5.5.5-"):
+        candidate = candidate[len("5.5.5-") :]
+    m = _VERSION_RE.search(candidate)
+    if not m:
+        raise ValueError(f"unrecognised server version: {version!r}")
+    major, minor, patch = (int(g) for g in m.groups())
+    return ServerInfo(flavor=flavor, version=(major, minor, patch), raw=raw)
+
+
+def normalize_replication_key(key: str) -> str:
+    """Map legacy column names (Master/Slave) to the current ones (Source/Replica).
+
+    MySQL < 8.0.22 and MariaDB return ``Slave_IO_Running``,
+    ``Seconds_Behind_Master`` and so on; newer MySQL returns
+    ``Replica_IO_Running``/``Seconds_Behind_Source``. Normalising lets callers
+    read one set of names regardless of version.
+    """
+    return key.replace("Master", "Source").replace("Slave", "Replica")

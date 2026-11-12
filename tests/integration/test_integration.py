@@ -1,0 +1,240 @@
+from __future__ import annotations
+
+import json
+import threading
+import time
+
+import pymysql
+import pytest
+from fastmcp import Client
+
+from mcp_mysql_ops import server, tools
+from mcp_mysql_ops.db import open_session
+
+from .conftest import root_connect
+
+pytestmark = pytest.mark.integration
+
+
+def wait_for(predicate, timeout: float = 15, step: float = 0.3):
+    deadline = time.monotonic() + timeout
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            return value
+        time.sleep(step)
+
+
+def test_server_info(monitor_settings):
+    with open_session(monitor_settings) as s:
+        info = tools.server_info(s)
+    assert info["flavor"] in ("mysql", "mariadb")
+    assert info["uptime_seconds"] > 0
+    assert info["user_data"]["tables"] >= 1
+
+
+def test_session_is_read_only(root_settings):
+    # root has UPDATE privilege, so failure proves the session itself is read-only
+    with open_session(root_settings) as s:
+        with pytest.raises(pymysql.err.MySQLError):
+            s.all("UPDATE opsdb.orders SET amount = 0 WHERE id = 1")
+
+
+def test_status_and_variables(monitor_settings):
+    with open_session(monitor_settings) as s:
+        st = tools.server_status(s, pattern="Innodb_row_lock%")
+        var = tools.variables(s)
+        var_pattern = tools.variables(s, pattern="innodb_buffer_pool%")
+    assert st["connections"]["max_connections"] > 0
+    assert isinstance(st["findings"], list)
+    assert "max_connections" in var["variables"]
+    assert "innodb_buffer_pool_size" in var_pattern["variables"]
+
+
+def test_processlist_sees_running_query(monitor_settings):
+    conn = root_connect()
+    t = threading.Thread(target=lambda: conn.cursor().execute("SELECT SLEEP(4)"))
+    t.start()
+    try:
+        def find():
+            with open_session(monitor_settings) as s:
+                rows = tools.processlist(s)["sessions"]
+            return [r for r in rows if r["query"] and "SLEEP(4)" in r["query"]]
+
+        assert wait_for(find, timeout=3)
+        with open_session(monitor_settings) as s:
+            summary = tools.connection_summary(s)
+        assert summary["threads_connected"] >= 2
+    finally:
+        t.join()
+        conn.close()
+
+
+def test_row_lock_wait_and_long_transaction(monitor_settings):
+    holder = root_connect(autocommit=False)
+    waiter = root_connect()
+    with waiter.cursor() as c:
+        c.execute("SET SESSION innodb_lock_wait_timeout = 8")
+    with holder.cursor() as c:
+        c.execute("BEGIN")
+        c.execute("SELECT * FROM opsdb.orders WHERE id = 1 FOR UPDATE")
+
+    def blocked_update():
+        try:
+            waiter.cursor().execute("UPDATE opsdb.orders SET amount = amount + 1 WHERE id = 1")
+        except pymysql.err.MySQLError:
+            pass
+
+    t = threading.Thread(target=blocked_update)
+    t.start()
+    try:
+        def find():
+            with open_session(monitor_settings) as s:
+                waits = tools.lock_waits(s)["row_lock_waits"]
+            return waits if isinstance(waits, list) and waits else None
+
+        waits = wait_for(find, timeout=6)
+        assert waits, "expected a row lock wait"
+        assert waits[0]["blocking_pid"] == holder.thread_id()
+        assert waits[0]["waiting_pid"] == waiter.thread_id()
+
+        with open_session(monitor_settings) as s:
+            trx = tools.long_transactions(s, min_seconds=0)
+        assert any(r["pid"] == holder.thread_id() for r in trx["transactions"])
+    finally:
+        holder.rollback()
+        t.join()
+        holder.close()
+        waiter.close()
+
+
+def test_metadata_lock_wait(monitor_settings):
+    with open_session(monitor_settings) as s:
+        if not tools._perf_schema_on(s):
+            pytest.skip("performance_schema OFF")
+    holder = root_connect(autocommit=False)
+    alter = root_connect()
+    with alter.cursor() as c:
+        c.execute("SET SESSION lock_wait_timeout = 8")
+    with holder.cursor() as c:
+        c.execute("BEGIN")
+        c.execute("SELECT COUNT(*) FROM opsdb.orders")
+
+    def run_alter():
+        try:
+            alter.cursor().execute("ALTER TABLE opsdb.orders COMMENT = 'mdl test'")
+        except pymysql.err.MySQLError:
+            pass
+
+    t = threading.Thread(target=run_alter)
+    t.start()
+    try:
+        def find():
+            with open_session(monitor_settings) as s:
+                mdl = tools.lock_waits(s)["metadata_lock_waits"]
+            if not isinstance(mdl, list):
+                return mdl  # unavailable dict: stop waiting
+            return [m for m in mdl if m["object_name"] == "orders"] or None
+
+        mdl = wait_for(find, timeout=6)
+        if isinstance(mdl, dict):
+            pytest.skip(mdl["reason"])
+        statuses = {m["lock_status"] for m in mdl}
+        assert "PENDING" in statuses and "GRANTED" in statuses
+    finally:
+        holder.rollback()
+        t.join()
+        holder.close()
+        alter.close()
+
+
+def test_top_queries(monitor_settings):
+    conn = root_connect(database="opsdb")  # digests are keyed by the default schema
+    with conn.cursor() as c:
+        for _ in range(5):
+            c.execute("SELECT customer, SUM(amount) FROM orders GROUP BY customer")
+    conn.close()
+    with open_session(monitor_settings) as s:
+        if not tools._perf_schema_on(s):
+            assert tools.top_queries(s)["available"] is False
+            return
+        out = tools.top_queries(s, order_by="exec_count", limit=50, schema="opsdb")
+    assert out["available"]
+    assert any("orders" in (q["query"] or "") and q["exec_count"] >= 5 for q in out["queries"])
+
+
+def test_storage(monitor_settings):
+    with open_session(monitor_settings) as s:
+        tables = tools.table_sizes(s, schema="opsdb", fresh_stats=True)
+        idx = tools.index_sizes(s, schema="opsdb")
+        unused = tools.unused_indexes(s, schema="opsdb")
+    names = [t["table_name"] for t in tables["tables"]]
+    assert "orders" in names
+    assert tables["tables"][0]["total_bytes"] > 0
+    assert idx["available"], idx
+    assert {"PRIMARY", "idx_customer"} <= {i["index_name"] for i in idx["indexes"]}
+    if unused.get("available"):
+        # ANALYZE/stat sampling may read any index, so only the shape is checked here
+        assert isinstance(unused["indexes"], list)
+        assert "PRIMARY" not in {i["index_name"] for i in unused["indexes"]}
+
+
+def test_innodb_status(monitor_settings):
+    with open_session(monitor_settings) as s:
+        out = tools.innodb_status(s, sections=["transactions"])
+    assert "TRANSACTIONS" in out["sections_available"]
+    assert list(out["sections"]) == ["TRANSACTIONS"]
+    assert out["history_list_length"] is not None
+
+
+def test_users_hide_secrets(monitor_settings):
+    with open_session(monitor_settings) as s:
+        out = tools.users(s)
+    dumped = json.dumps(out, default=str).lower()
+    assert "authentication_string" not in dumped
+    assert "monitor-test-only" not in dumped
+    accounts = {(u["User"], u["Host"]) for u in out["accounts"]}
+    assert ("mcp_monitor", "%") in accounts
+
+
+def test_replication_on_source(monitor_settings):
+    with open_session(monitor_settings) as s:
+        out = tools.replication_status(s)
+    assert "errors" not in out, out.get("errors")
+    assert out["replica"]["is_replica"] is False
+    assert out["binlog"]["status"] is not None
+    assert "connected_replicas" in out
+
+
+def test_replication_on_replica(replica_settings):
+    if replica_settings is None:
+        pytest.skip("MYSQL_TEST_REPLICA_PORT not set")
+
+    def healthy():
+        with open_session(replica_settings) as s:
+            out = tools.replication_status(s)
+        ch = out.get("replica", {}).get("channels") or []
+        return out if ch and ch[0]["health"] == "running" else None
+
+    out = wait_for(healthy, timeout=30, step=1)
+    assert out, "replica never reached running state"
+    ch = out["replica"]["channels"][0]
+    assert ch["Replica_IO_Running"] == "Yes"
+    assert ch["Replica_SQL_Running"] == "Yes"
+    assert ch["lag_seconds"] is not None
+
+
+async def test_all_tools_through_mcp(monitor_settings):
+    server.set_settings(monitor_settings)
+    try:
+        async with Client(server.mcp) as client:
+            listed = await client.list_tools()
+            for t in listed:
+                args = {"schema": "opsdb"} if "schema" in (t.input_schema.get("properties") or {}) else {}
+                res = await client.call_tool(t.name, args, raise_on_error=False)
+                assert not res.is_error, (t.name, res.content)
+                assert res.structured_content is not None or res.content
+    finally:
+        server.set_settings(None)
