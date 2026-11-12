@@ -33,6 +33,7 @@ For installation and client configuration see the [README](../README.md); for th
 | `MCP_ENABLED_TOOLS` | none | Comma list: expose only these tools (flag `--enable-tools`) |
 | `MCP_DISABLED_TOOLS` | none | Comma list: hide these tools (flag `--disable-tools`) |
 | `MYSQL_TARGETS_FILE` | none | JSON file of named instances (see [Multiple instances](#multiple-instances)). A bad file stops startup with exit code 2 |
+| `MYSQL_FINDINGS_FILE` | none | TOML (`.toml`, Python 3.11+) or JSON file that suppresses accepted findings and overrides numeric rule thresholds (see [Finding suppression and thresholds](#finding-suppression-and-thresholds)). Path only, never secrets; a bad file stops startup with exit code 2 |
 | `MYSQL_CONNECT_RETRIES` | `2` | Extra attempts when opening a connection fails with client error 2002, 2003, 2006 or 2013 or a socket error, waiting 0.5 s then 1 s. Connect and version handshake only; never 1045 or 1040, never after a tool's first query. `0` disables |
 | `MCP_MAX_RESPONSE_KB` | `256` | Largest tool response in KiB of JSON; above it the longest lists are halved until it fits (see Response size budget). `0` disables |
 
@@ -40,6 +41,43 @@ Tool lists accept tool names and the group `sensitive` (`users`, `session_detail
 
 A bad number or inconsistent TLS/password settings stop the server at startup with a one-line message on
 stderr and exit code 2. Secrets are never logged or echoed.
+
+## Finding suppression and thresholds
+
+`MYSQL_FINDINGS_FILE` points to a read-only TOML or JSON file with two optional sections. It holds no
+secrets and the server never writes it. A file that cannot be read, is not valid, names an unknown
+finding code or threshold key, or has a value of the wrong type stops startup (exit code 2,
+`--doctor` reports it) with a message that names the entry and never prints file contents.
+
+```toml
+suppress = [
+  { code = "account_native_password", reason = "legacy ERP, tracked in OPS-12" },
+  { code = "fk_type_mismatch", target = "shop.legacy_orders", reason = "scheduled for removal" },
+]
+
+[thresholds]
+auto_increment_threshold_pct = 90
+conn_headroom_warn_pct = 85
+```
+
+- `suppress`: each entry needs `code` (a code from `explain_finding`) and `reason`. The optional
+  `target` limits the entry to findings whose title or detail contains that text (a table, schema,
+  variable or account name). Matching findings leave `findings` and are listed in `suppressed`
+  with their fields plus `suppressed_reason`; `counts_by_severity` and `overall` are recomputed
+  without them. Nothing is dropped silently. It applies to every tool that returns a `findings`
+  list, including `health_check`, `config_review`, `schema_review` and `query_review`; without
+  the file results are unchanged and carry no `suppressed` key.
+- `thresholds`: rule key (the constant name in lower case) to a number. Percent keys (`*_pct`) take
+  0 to 100; counters and seconds take a whole number. Keys: `conn_headroom_warn_pct`,
+  `conn_headroom_crit_pct`, `conn_max_used_info_pct`, `conn_max_used_peak_pct`,
+  `thread_cache_miss_warn_pct`, `thread_cache_min_connections`, `conn_errors_crit_count`,
+  `conn_errors_crit_pct`, `binlog_cache_spill_pct`, `binlog_cache_spill_warn_pct`,
+  `thread_cache_miss_pct`, `auto_increment_threshold_pct`, `fragmentation_min_free_pct`,
+  `stale_stats_age_days`, `stale_stats_rows_diff_pct`, `partition_count_warning`,
+  `partition_skew_pct`, `capacity_dominance_pct`, `rollback_warn_pct`,
+  `xa_prepared_warn_seconds`, `xa_prepared_critical_seconds`, `relay_space_warn_pct`,
+  `relay_space_critical_pct`, `client_errors_warning_pct`, `client_dominant_share_pct`,
+  `account_dominant_share_pct`, `account_error_pct` and `account_no_index_pct`.
 
 ## Multiple instances
 

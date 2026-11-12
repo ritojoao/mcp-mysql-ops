@@ -3,6 +3,16 @@
 Full per-tool details. The README has the one-line table; every tool is read-only and none accepts
 free-form SQL.
 
+## Suppressed findings
+
+When `MYSQL_FINDINGS_FILE` is set (see [Finding suppression and thresholds](configuration.md#finding-suppression-and-thresholds)),
+every tool that returns a `findings` list (`health_check`, `config_review`, `schema_review`,
+`query_review` and the others) moves accepted findings to a `suppressed` list. Each entry keeps the
+finding fields and adds `suppressed_reason`; `counts_by_severity` and `overall` are computed without
+them, and `since_last` changes follow the remaining findings. Threshold overrides change when the
+numeric rules (connection saturation, auto-increment, relay log space and similar) fire. Without the
+file nothing changes and results have no `suppressed` key.
+
 ## Tools
 
 | Tool | What it returns |

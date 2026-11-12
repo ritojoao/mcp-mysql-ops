@@ -45,9 +45,15 @@ def auto_increment_usage_pct(column_type: str, next_value: Any) -> float | None:
 
 
 def auto_increment_risks(
-    rows: Iterable[dict[str, Any]], threshold_pct: float = AUTO_INCREMENT_THRESHOLD_PCT
+    rows: Iterable[dict[str, Any]], threshold_pct: float | None = None
 ) -> list[dict[str, Any]]:
-    """rows: TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, AUTO_INCREMENT."""
+    """rows: TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, AUTO_INCREMENT.
+
+    threshold_pct defaults to AUTO_INCREMENT_THRESHOLD_PCT, read at call time so a
+    MYSQL_FINDINGS_FILE override applies.
+    """
+    if threshold_pct is None:
+        threshold_pct = AUTO_INCREMENT_THRESHOLD_PCT
     out = []
     for r in rows:
         pct = auto_increment_usage_pct(r.get("COLUMN_TYPE", ""), r.get("AUTO_INCREMENT"))

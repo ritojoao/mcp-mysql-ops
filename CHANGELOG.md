@@ -6,6 +6,40 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-12
+
+### Added
+
+- `MYSQL_FINDINGS_FILE`: read-only TOML or JSON file (path only, no secrets) with
+  `suppress = [{code, target?, reason}]` and `thresholds = {rule_key: number}`. Suppressed
+  findings move from `findings` to a `suppressed` list with `suppressed_reason` (totals and
+  `overall` recomputed) in every tool result with a `findings` list, applied in one place
+  (`apply_suppressions` in `rules/_core.py`, called from `run` and `health_check`). Codes are
+  validated against the finding catalog (`catalog.known_code`); unknown codes, unknown threshold
+  keys and wrong types stop startup with a `MYSQL_FINDINGS_FILE:` config error. 28 numeric rule
+  thresholds can be overridden (connection saturation, auto-increment, relay log space and
+  others, listed in `docs/configuration.md`). New module `findings_config.py`; without the
+  file nothing changes.
+
+### Changed
+
+- `auto_increment_risks` reads `AUTO_INCREMENT_THRESHOLD_PCT` at call time (its `threshold_pct`
+  default is now `None`), so the override applies.
+
+### Documentation
+
+- `docs/configuration.md` and `docs/tools.md` describe `MYSQL_FINDINGS_FILE`; README mentions it.
+- Not done this round: splitting `server.py` into a `server/` package. The tests read
+  `server.__file__` as source (`test_param_validation`), assert `server.py` in the sdist
+  (`test_packaging`) and monkeypatch module globals (`open_session`, `_settings`, `_REMOVED`),
+  so the split needs test edits beyond import paths.
+
+### Verified
+
+- Unit suite (`uv run python -I -m pytest -q`): 1537 passed, 101 skipped; `ruff check`, `ruff format --check`
+  and `mypy src` clean; `tests/test_findings_config.py` adds 21 tests. Python-only change, no
+  integration run needed.
+
 ## [0.11.0] - 2026-11-12
 
 ### Added
@@ -553,7 +587,8 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.8.0...v0.9.0

@@ -81,6 +81,7 @@ MYSQL_HOST=127.0.0.1 MYSQL_USER=mcp_monitor MYSQL_PASSWORD_FILE=/run/secrets/mys
 Cursor, Claude Desktop with several instances and Windows notes: [docs/clients.md](docs/clients.md).
 
 `MYSQL_TARGETS_FILE` is optional and adds named instances (every tool then takes a `target`).
+`MYSQL_FINDINGS_FILE` is optional too: a TOML or JSON file that suppresses accepted findings (listed under `suppressed` with their reason) and overrides numeric rule thresholds ([details](docs/configuration.md#finding-suppression-and-thresholds)).
 For HTTP: `claude mcp add --transport http mysql-ops http://127.0.0.1:8000/mcp`; a non-loopback bind needs
 `MCP_AUTH_TOKEN` (see [HTTP authentication](docs/configuration.md#http-authentication)).
 

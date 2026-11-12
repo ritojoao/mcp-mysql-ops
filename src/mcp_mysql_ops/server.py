@@ -15,12 +15,13 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 
-from . import __version__, tools
+from . import __version__, findings_config, tools
 from .budget import response_budget_kb, trim_to_budget
 from .collectors import fleet
 from .db import ConfigError, Session, Settings, open_session
 from .report import render_fleet_markdown
 from .rules import catalog
+from .rules._core import apply_suppressions
 
 log = logging.getLogger("mcp_mysql_ops")
 
@@ -122,6 +123,7 @@ def run(
         settings = get_settings().for_target(target)
         with open_session(settings) as s:
             result: dict[str, Any] = fn(s, *args, **kwargs)
+        result = apply_suppressions(result, findings_config.suppress_rules())
         return trim_to_budget(result, response_budget_kb())
     except pymysql.err.MySQLError as exc:
         if exc.args and exc.args[0] in _PRIVILEGE_DENIED:
@@ -1301,6 +1303,7 @@ def run_doctor(out: Any = None) -> int:
     try:
         settings = get_settings()
         response_budget_kb()
+        findings_config.get()
     except (ConfigError, ValueError) as exc:
         print(f"mcp-mysql-ops: configuration error: {exc}", file=sys.stderr)
         return 1
@@ -1358,6 +1361,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         get_settings()
         response_budget_kb()
+        findings_config.get()
     except (ConfigError, ValueError) as exc:
         print(f"mcp-mysql-ops: configuration error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None

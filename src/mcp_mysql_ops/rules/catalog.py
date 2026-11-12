@@ -1648,6 +1648,11 @@ def _resolve(code: str) -> str | None:
     return None
 
 
+def known_code(code: str) -> bool:
+    """True when ``code`` is a catalog finding code (or a config_drift_<variable> code)."""
+    return _resolve(code) is not None and ":" not in code
+
+
 def closest_codes(code: str, limit: int = 5) -> list[str]:
     key = code.strip().lower().split(":", 1)[0]
     found = difflib.get_close_matches(key, list(CATALOG), n=limit, cutoff=0.5)

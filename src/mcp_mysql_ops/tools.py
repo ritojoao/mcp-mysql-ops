@@ -13,7 +13,7 @@ from typing import Any
 
 import pymysql
 
-from . import advisor, changes
+from . import advisor, changes, findings_config
 from .budget import response_budget_kb
 from .collectors._common import (
     _ACCESS_DENIED as _ACCESS_DENIED,
@@ -224,6 +224,7 @@ from .collectors.upgrade import (
 from .compat import PLATFORM_VARIABLES, detect_platform, support_status
 from .db import Session
 from .report import render_health_markdown
+from .rules._core import apply_suppressions
 
 # ---------------------------------------------------------------------------
 # Server
@@ -1427,6 +1428,7 @@ def health_check(
     inputs["heartbeat_warn_seconds"] = getattr(s, "heartbeat_warn_seconds", 30.0)
     inputs["skipped_checks"] = skipped
     report = advisor.evaluate_health(inputs)
+    report = apply_suppressions(report, findings_config.suppress_rules())
     run_changes = changes.record_and_diff(
         store_key,
         report["findings"],
