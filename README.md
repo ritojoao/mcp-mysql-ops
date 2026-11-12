@@ -109,7 +109,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 |---|---|
 | `list_targets` | Configured database targets (name, host, port, user, TLS); no passwords. |
 | `health_check` | Start here: ranked findings across config, workload, replication and storage, with `skipped_checks`. `format=markdown` adds a ticket-ready `markdown` report. `since_last=true` adds `changes` (new, resolved, worsened findings) against the previous run in the same server process (memory only). |
-| `fleet_overview` | `health_check` summary for every configured target, worst first. |
+| `fleet_overview` | `health_check` summary for every configured target, worst first; `format=markdown` adds a one-row-per-target table. |
 | `config_drift` | Global variables whose values differ between targets. |
 | `schema_diff` | Table, column and index differences between two named targets. |
 | `upgrade_check` | Read-only upgrade readiness for 5.7 to 8.0, 8.0 to 8.4 and 8.4 to 9.0. |
@@ -137,7 +137,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `explain_finding` | Explains one finding code: meaning, how to verify, text-only fix. Resource `mysqlops://findings` lists all; the template `mysqlops://finding/{code}` returns one entry and `mysqlops://tools` lists the enabled tools. |
 | `access_check` | What the connected account can do, missing and excess privileges. |
 | `memory_usage` | Memory allocated now by `performance_schema` instrumentation. |
-| `replication_status` | Replica and source side: threads, lag, errors, GTID, semi-sync, appliers, relay log space and purge risk. |
+| `replication_status` | Replica and source side: threads, lag, errors, GTID, semi-sync, appliers, relay log space and purge risk, replica and binlog filters. |
 | `innodb_status` | `SHOW ENGINE INNODB STATUS` split into sections. |
 | `deadlock_analysis` | Structured latest detected deadlock. |
 | `innodb_metrics` | Structured InnoDB metrics with findings. |

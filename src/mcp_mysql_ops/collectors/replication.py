@@ -404,8 +404,17 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
             "slave_parallel_workers",
             "replica_preserve_commit_order",
             "slave_preserve_commit_order",
+            *FILTER_VARIABLES,
         ]
     )
+    try:
+        raw_rows = [c["raw"] for c in all_channels]
+        bstatus = (result.get("binlog") or {}).get("status")
+        result["filters"] = replication_filters(
+            s, raw_rows, result["variables"], bstatus if isinstance(bstatus, dict) else None
+        )
+    except pymysql.err.MySQLError as exc:
+        _record(result, errors, "filters", exc)
     if all_channels:
         result["relay"] = relay_status(all_channels, result["variables"])
     result["gtid"] = gtid_status(s.info, all_channels, result["variables"])
@@ -423,6 +432,145 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
     if errors:
         result["errors"] = errors
     return result
+
+
+# ---------------------------------------------------------------------------
+# Replication and binlog filters
+
+FILTER_VARIABLES = (
+    "replicate_do_db",
+    "replicate_ignore_db",
+    "replicate_do_table",
+    "replicate_ignore_table",
+    "replicate_wild_do_table",
+    "replicate_wild_ignore_table",
+    "replicate_rewrite_db",
+    "binlog_do_db",
+    "binlog_ignore_db",
+)
+_FILTER_COLUMNS = {
+    "Replicate_Do_DB": "replicate_do_db",
+    "Replicate_Ignore_DB": "replicate_ignore_db",
+    "Replicate_Do_Table": "replicate_do_table",
+    "Replicate_Ignore_Table": "replicate_ignore_table",
+    "Replicate_Wild_Do_Table": "replicate_wild_do_table",
+    "Replicate_Wild_Ignore_Table": "replicate_wild_ignore_table",
+    "Replicate_Rewrite_DB": "replicate_rewrite_db",
+}
+_BINLOG_COLUMNS = {"Binlog_Do_DB": "binlog_do_db", "Binlog_Ignore_DB": "binlog_ignore_db"}
+APPLIER_FILTERS_LIMIT = 200
+
+
+def _filter_items(value: Any) -> list[str]:
+    if value is None:
+        return []
+    return [p.strip() for p in str(value).split(",") if p.strip()]
+
+
+def filter_values(
+    replica_rows: Sequence[dict[str, Any]],
+    variables: dict[str, Any],
+    binlog_row: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """The nine filter settings as comma-joined strings ('' = none), merged over every replica
+    channel, the server variables (MariaDB, and MySQL where exposed) and the binary log status
+    row (Binlog_Do_DB, Binlog_Ignore_DB). Pure."""
+    found: dict[str, list[str]] = {n: [] for n in FILTER_VARIABLES}
+    for row in replica_rows:
+        for col, name in _FILTER_COLUMNS.items():
+            if name == "replicate_rewrite_db":
+                raw = str(row.get(col) or "").strip()
+                if raw:
+                    found[name].append(raw)
+            else:
+                found[name] += _filter_items(row.get(col))
+    for name in FILTER_VARIABLES:
+        if name == "replicate_rewrite_db":
+            raw = str(variables.get(name) or "").strip()
+            if raw:
+                found[name].append(raw)
+        else:
+            found[name] += _filter_items(variables.get(name))
+    for col, name in _BINLOG_COLUMNS.items():
+        found[name] += _filter_items((binlog_row or {}).get(col))
+    return {n: ",".join(dict.fromkeys(v)) for n, v in found.items()}
+
+
+def binlog_status_row(s: Session) -> dict[str, Any] | None:
+    """First row of SHOW BINARY LOG STATUS / SHOW MASTER STATUS; None when unreadable or the
+    binary log is off. Never raises a database error."""
+    try:
+        _, rows = s.first_supported(s.info.binlog_status_sql())
+    except pymysql.err.MySQLError:
+        return None
+    return rows[0] if rows else None
+
+
+def replication_filters(
+    s: Session,
+    replica_rows: Sequence[dict[str, Any]],
+    variables: dict[str, Any],
+    binlog_row: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Replica and binlog filters, bounded and fail-soft, with the findings they raise."""
+    from ..rules.replication import filter_findings
+
+    values = filter_values(replica_rows, variables, binlog_row)
+    channels = []
+    for row in replica_rows:
+        item = {
+            name: (_filter_items(row.get(col)) if name != "replicate_rewrite_db" else row.get(col))
+            for col, name in _FILTER_COLUMNS.items()
+        }
+        if any(item.values()):
+            name = row.get("Channel_Name") or row.get("Connection_name") or ""
+            channels.append({"channel": name, **{k: v for k, v in item.items() if v}})
+    out: dict[str, Any] = {
+        "configured": any(values.values()),
+        "values": values,
+        "channels": channels,
+        "binlog": {
+            "binlog_do_db": _filter_items(values["binlog_do_db"]),
+            "binlog_ignore_db": _filter_items(values["binlog_ignore_db"]),
+            "available": binlog_row is not None,
+            **(
+                {}
+                if binlog_row is not None
+                else {"reason": "binary log status unreadable or the binary log is off"}
+            ),
+        },
+    }
+    if s.info.has_applier_tables:
+        try:
+            rows = s.all(
+                "SELECT CHANNEL_NAME, FILTER_NAME, FILTER_RULE, CONFIGURED_BY, ACTIVE_SINCE, "
+                "COUNTER FROM performance_schema.replication_applier_filters "
+                f"ORDER BY CHANNEL_NAME, FILTER_NAME LIMIT {APPLIER_FILTERS_LIMIT}"
+            )
+            out["applier_filters"] = {
+                "available": True,
+                "rows": [
+                    {
+                        "channel": r.get("CHANNEL_NAME"),
+                        "filter": r.get("FILTER_NAME"),
+                        "rule": str(r.get("FILTER_RULE") or "")[:300],
+                        "configured_by": r.get("CONFIGURED_BY"),
+                        "active_since": str(r.get("ACTIVE_SINCE"))
+                        if r.get("ACTIVE_SINCE")
+                        else None,
+                        "counter": r.get("COUNTER"),
+                    }
+                    for r in rows
+                ],
+            }
+        except pymysql.err.MySQLError as exc:
+            out["applier_filters"] = _unavailable(str(exc.args[-1]) if exc.args else str(exc))
+    else:
+        out["applier_filters"] = _unavailable(
+            "performance_schema.replication_applier_filters needs MySQL 8.0.1+"
+        )
+    out["findings"] = filter_findings(variables, values, s.info)
+    return out
 
 
 # ---------------------------------------------------------------------------

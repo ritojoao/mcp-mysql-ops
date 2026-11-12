@@ -14,6 +14,18 @@ from .replication import REPLICATION_RULES, managed_binlog_hint
 # Configuration review
 
 CONFIG_VARIABLES = (
+    "innodb_temp_data_file_path",
+    "max_heap_table_size",
+    "tmp_table_size",
+    "binlog_do_db",
+    "binlog_ignore_db",
+    "replicate_do_db",
+    "replicate_ignore_db",
+    "replicate_do_table",
+    "replicate_ignore_table",
+    "replicate_wild_do_table",
+    "replicate_wild_ignore_table",
+    "replicate_rewrite_db",
     "table_open_cache",
     "table_definition_cache",
     "thread_cache_size",
@@ -840,6 +852,46 @@ OPTIMIZER_RULES: tuple[tuple[str, Rule], ...] = (
 )
 
 
+def _ibtmp_unbounded(c: _Ctx) -> Any:
+    if not c.has("innodb_temp_data_file_path"):
+        return _SKIP
+    path = str(c.v["innodb_temp_data_file_path"])
+    if "autoextend" not in path.lower() or ":max:" in path.lower():
+        return None
+    return make_finding(
+        "ibtmp1_unbounded_autoextend",
+        "warning",
+        "innodb",
+        "The InnoDB temporary tablespace can grow without a limit",
+        f"innodb_temp_data_file_path = {path[:120]} has no max size. A runaway sort or temporary "
+        "table grows ibtmp1 until the data disk is full, and the file only shrinks on restart.",
+        "Set a cap such as ibtmp1:12M:autoextend:max:20G (needs a restart) and watch the disk "
+        "holding the data directory.",
+    )
+
+
+def _tmp_table_size_vs_heap(c: _Ctx) -> Any:
+    if not c.has("tmp_table_size", "max_heap_table_size"):
+        return _SKIP
+    tmp, heap = c.num("tmp_table_size"), c.num("max_heap_table_size")
+    disk = _to_float(c.status.get("Created_tmp_disk_tables"))
+    if tmp is None or heap is None or disk is None:
+        return _SKIP
+    if tmp <= heap or disk <= 0:
+        return None
+    return make_finding(
+        "tmp_table_size_exceeds_heap",
+        "info",
+        "config",
+        "tmp_table_size is larger than max_heap_table_size",
+        f"tmp_table_size = {_mib(tmp)} but max_heap_table_size = {_mib(heap)}; the smaller value "
+        f"is the real in-memory limit, and {int(disk)} temporary tables have already gone to "
+        "disk since startup.",
+        "Set both to the same value, sized for the largest intermediate result you accept in "
+        "memory, or fix the queries that spill.",
+    )
+
+
 CONFIG_RULES: tuple[tuple[str, Rule], ...] = (
     ("version_lifecycle", _version_lifecycle),
     ("sync_binlog_not_durable", _sync_binlog),
@@ -859,6 +911,8 @@ CONFIG_RULES: tuple[tuple[str, Rule], ...] = (
     ("per_connection_memory_high", _per_connection_memory),
     *CACHE_AND_SECURITY_RULES,
     *OPTIMIZER_RULES,
+    ("ibtmp1_unbounded_autoextend", _ibtmp_unbounded),
+    ("tmp_table_size_exceeds_heap", _tmp_table_size_vs_heap),
 )
 
 
@@ -1009,7 +1063,12 @@ PLUGIN_RULES: tuple[tuple[str, Rule], ...] = (
 # Rules whose advice (edit the server config, set super_read_only, ...) cannot be followed on a
 # managed service; they are reported under skipped_checks, not as findings.
 MANAGED_INAPPLICABLE_RULES = frozenset(
-    {"local_infile_on", "secure_file_priv_empty", "replica_not_read_only"}
+    {
+        "local_infile_on",
+        "secure_file_priv_empty",
+        "replica_not_read_only",
+        "ibtmp1_unbounded_autoextend",
+    }
 )
 MANAGED_SKIP_REASON = "managed platform"
 
@@ -1208,6 +1267,16 @@ DRIFT_CRITICAL = frozenset(
         "lower_case_table_names",
         "transaction_isolation",
         "tx_isolation",
+        # replication filters: a source/replica mismatch silently drops or adds changes
+        "replicate_do_db",
+        "replicate_ignore_db",
+        "replicate_do_table",
+        "replicate_ignore_table",
+        "replicate_wild_do_table",
+        "replicate_wild_ignore_table",
+        "replicate_rewrite_db",
+        "binlog_do_db",
+        "binlog_ignore_db",
     }
 )
 DRIFT_PACKET_VARIABLE = "max_allowed_packet"

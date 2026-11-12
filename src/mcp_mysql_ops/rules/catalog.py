@@ -743,6 +743,55 @@ _RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "Run replication_status and compare both figures.",
         "Trust the heartbeat and confirm pt-heartbeat is running.",
     ),
+    "replication_filter_statement_based": (
+        "warning",
+        "replication",
+        "Database filters with statement-based binary logging",
+        "A database-level filter (replicate_do_db, replicate_ignore_db, binlog_do_db, "
+        "binlog_ignore_db) tests the default database under statement or mixed logging, so a "
+        "cross-database statement is kept or dropped by the wrong rule and the replica diverges.",
+        "Run replication_status and read the filters section; SELECT @@binlog_format.",
+        "Use binlog_format = ROW or switch to table-level wild filters; test cross-database "
+        "statements first.",
+    ),
+    "binlog_filter_pitr_gap": (
+        "warning",
+        "replication",
+        "Binary log filter leaves databases out of point-in-time recovery",
+        "binlog_do_db or binlog_ignore_db keeps changes to some databases out of the binary "
+        "log, so point-in-time recovery and downstream replicas cannot replay them.",
+        "Run replication_status; the filters.binlog section lists the databases.",
+        "Remove the binlog filter and filter on the replica, or back up the excluded databases "
+        "often.",
+    ),
+    "ibtmp1_unbounded_autoextend": (
+        "warning",
+        "innodb",
+        "The InnoDB temporary tablespace can grow without a limit",
+        "innodb_temp_data_file_path has autoextend without a max size, so a runaway temporary "
+        "table can fill the data disk and ibtmp1 only shrinks on restart.",
+        "SELECT @@innodb_temp_data_file_path.",
+        "Set a cap such as ibtmp1:12M:autoextend:max:20G (needs a restart).",
+    ),
+    "tmp_table_size_exceeds_heap": (
+        "info",
+        "config",
+        "tmp_table_size is larger than max_heap_table_size",
+        "The smaller of the two is the real in-memory limit, so the larger value is misleading "
+        "and temporary tables already spill to disk.",
+        "SELECT @@tmp_table_size, @@max_heap_table_size; SHOW GLOBAL STATUS LIKE "
+        "'Created_tmp_disk_tables'.",
+        "Set both to the same value, or fix the queries that spill.",
+    ),
+    "innodb_temp_tablespace_large": (
+        "warning",
+        "innodb",
+        "InnoDB temporary tablespaces are large",
+        "ibtmp1 plus the session temporary pool hold gigabytes that are only returned on "
+        "restart or when sessions disconnect.",
+        "Run innodb_metrics and read temp_tablespace.",
+        "Find the statements building big temporary tables and cap ibtmp1.",
+    ),
     "semi_sync_fell_back_async": (
         "critical",
         "replication",

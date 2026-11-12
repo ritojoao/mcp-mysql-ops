@@ -504,8 +504,12 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
                             "replica role could not be read; replication rules partly skipped",
                         )
                     )
+        filters = (inputs.get("replication") or {}).get("filters")
+        fvalues = filters.get("values") if isinstance(filters, dict) else None
         findings += review_config(
-            variables,
+            # replica status and binlog status columns feed the filter rules (MySQL has no
+            # replicate_* variables); only non-empty values are merged
+            {**variables, **{k: v for k, v in (fvalues or {}).items() if v}},
             inputs.get("status") or {},
             inputs["info"],
             inputs.get("user_data_bytes"),

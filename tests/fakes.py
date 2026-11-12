@@ -25,6 +25,17 @@ _TX_PROBE = re.compile(r"performance_schema\.events_transactions_(summary|curren
 # plugin_review runs inside config_review; empty (inventory unavailable) unless a test scripts it
 _LOG_STATUS_PROBE = re.compile(r"information_schema\.TABLES.*log_status", re.I | re.S)
 
+# config_review and config_drift read the binary log status for the binlog_do_db filters
+_BINLOG_STATUS_PROBE = re.compile(r"^\s*SHOW\s+(BINARY\s+LOG|MASTER|BINLOG)\s+STATUS", re.I)
+
+# replication_applier_filters (MySQL 8.0+): none unless a test scripts them
+_APPLIER_FILTERS_PROBE = re.compile(r"performance_schema\.replication_applier_filters", re.I)
+
+# innodb_metrics reads the temporary tablespace sizes; empty unless a test scripts them
+_TEMP_TABLESPACE_PROBE = re.compile(
+    r"TABLESPACE_NAME = 'innodb_temporary'|INNODB_SESSION_TEMP_TABLESPACES", re.I
+)
+
 _PLUGIN_PROBE = re.compile(
     r"information_schema\.PLUGINS|mysql\.component|FROM mysql\.user WHERE Super_priv", re.I
 )
@@ -66,6 +77,12 @@ class FakeSession(Session):
             return []  # transaction instrumentation off unless a test scripts it
         if _LOG_STATUS_PROBE.search(sql):
             return []  # performance_schema.log_status absent unless a test scripts it
+        if (
+            _BINLOG_STATUS_PROBE.search(sql)
+            or _APPLIER_FILTERS_PROBE.search(sql)
+            or _TEMP_TABLESPACE_PROBE.search(sql)
+        ):
+            return []  # binary log status / applier filters empty unless a test scripts them
         if _PLUGIN_PROBE.search(sql):
             return []  # plugin inventory unavailable unless a test scripts it
         raise AssertionError(f"FakeSession: unexpected SQL: {sql!r}")

@@ -150,3 +150,68 @@ def render_health_markdown(result: Mapping[str, Any], max_bytes: int | None = No
             del shown[len(shown) * 2 // 3 if len(shown) > 3 else len(shown) - 1 :]
             text = build(shown)
     return text
+
+
+def render_fleet_markdown(overview: Mapping[str, Any], max_bytes: int | None = None) -> str:
+    """One Markdown table from a fleet_overview result: one row per target, worst first.
+
+    Columns: target, status, critical, warning, top finding, error (the hint of an unreachable
+    target). Unreachable targets are also listed under their own heading. With ``max_bytes`` set,
+    rows from the end (the healthiest targets) are dropped until the text fits and a note says how
+    many were left out. Pure: no SQL, the dict is not changed.
+    """
+    targets = [t for t in overview.get("targets") or [] if isinstance(t, Mapping)]
+    totals = overview.get("totals") or {}
+    unreachable = [t for t in targets if t.get("status") != "ok"]
+
+    def row(t: Mapping[str, Any]) -> str:
+        ok = t.get("status") == "ok"
+        counts = t.get("counts_by_severity") or {}
+        findings = [f for f in t.get("findings") or [] if isinstance(f, Mapping)]
+        top = f"{findings[0].get('title', '')} (`{findings[0].get('id', '')}`)" if findings else ""
+        return (
+            "| "
+            + " | ".join(
+                [
+                    escape_cell(t.get("name"), 80),
+                    escape_cell(t.get("overall") if ok else "unreachable"),
+                    escape_cell(counts.get("critical", 0) if ok else ""),
+                    escape_cell(counts.get("warning", 0) if ok else ""),
+                    escape_cell(top, EVIDENCE_MAX),
+                    escape_cell(t.get("hint") if not ok else "", EVIDENCE_MAX),
+                ]
+            )
+            + " |"
+        )
+
+    def build(shown: list[Mapping[str, Any]]) -> str:
+        out = [f"# Fleet health: {str(overview.get('overall', 'unknown')).upper()}", ""]
+        bits = [f"{totals.get(k, 0)} {k}" for k in ("critical", "warning", "ok", "unreachable")]
+        out += [f"- **Targets**: {totals.get('targets', len(targets))} ({', '.join(bits)})", ""]
+        out += [
+            "| Target | Status | Critical | Warning | Top finding | Error |",
+            "| --- | --- | ---: | ---: | --- | --- |",
+        ]
+        out += [row(t) for t in shown]
+        if len(shown) < len(targets):
+            out += [
+                "",
+                f"_Truncated: {len(targets) - len(shown)} target(s) left out to fit the response "
+                "size limit (MCP_MAX_RESPONSE_KB); the JSON `targets` list has them._",
+            ]
+        if unreachable:
+            out += ["", "## Unreachable targets", ""]
+            out += [
+                f"- `{escape_cell(t.get('name'), 80)}` ({escape_cell(t.get('endpoint'), 120)}): "
+                f"{escape_cell(t.get('hint'), 200)}"
+                for t in unreachable
+            ]
+        return "\n".join(out) + "\n"
+
+    shown = list(targets)
+    text = build(shown)
+    if max_bytes and max_bytes > 0:
+        while len(text.encode("utf-8")) > max_bytes and shown:
+            del shown[len(shown) * 2 // 3 if len(shown) > 3 else len(shown) - 1 :]
+            text = build(shown)
+    return text

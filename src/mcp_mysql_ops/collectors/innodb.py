@@ -674,6 +674,7 @@ _INNODB_STATUS_NAMES = (
     "Com_xa_rollback",
 )
 _INNODB_VARIABLE_NAMES = (
+    "innodb_temp_data_file_path",
     "innodb_buffer_pool_size",
     "innodb_max_dirty_pages_pct",
     "innodb_redo_log_capacity",
@@ -884,6 +885,52 @@ def transaction_health(
     return out
 
 
+TEMP_TABLESPACE_LIMIT = 20
+
+
+def temp_tablespace(s: Session, variables: dict[str, Any]) -> dict[str, Any]:
+    """Size of ibtmp1 and of the session temporary tablespace pool; fail-soft.
+
+    MariaDB has no InnoDB temporary tablespace file, so it reports unavailable with a reason.
+    The session pool exists from MySQL 8.0.13 only."""
+    if s.info.is_mariadb:
+        return _unavailable("MariaDB has no InnoDB temporary tablespace file")
+    out: dict[str, Any] = {
+        "available": True,
+        "file_path": variables.get("innodb_temp_data_file_path"),
+    }
+    try:
+        rows = s.all(
+            "SELECT FILE_NAME, TOTAL_EXTENTS * EXTENT_SIZE AS size_bytes "
+            "FROM information_schema.FILES WHERE TABLESPACE_NAME = 'innodb_temporary' "
+            f"LIMIT {TEMP_TABLESPACE_LIMIT}"
+        )
+    except pymysql.err.MySQLError as exc:
+        return _unavailable(str(exc.args[-1]) if exc.args else str(exc))
+    out["files"] = [
+        {"file": r.get("FILE_NAME"), "size_bytes": int(_num(r.get("size_bytes")) or 0)}
+        for r in rows
+    ]
+    out["ibtmp_bytes"] = sum(f["size_bytes"] for f in out["files"])
+    out["session_pool"] = {"available": False, "reason": "needs MySQL 8.0.13+"}
+    if s.info.at_least(8, 0, 13):
+        try:
+            row = s.one(
+                "SELECT COUNT(*) AS spaces, COALESCE(SUM(SIZE), 0) AS size_bytes "
+                "FROM information_schema.INNODB_SESSION_TEMP_TABLESPACES"
+            )
+            out["session_pool"] = {
+                "available": True,
+                "spaces": int(_num((row or {}).get("spaces")) or 0),
+                "size_bytes": int(_num((row or {}).get("size_bytes")) or 0),
+            }
+        except pymysql.err.MySQLError as exc:
+            out["session_pool"] = _unavailable(str(exc.args[-1]) if exc.args else str(exc))
+    pool = out["session_pool"].get("size_bytes", 0)
+    out["total_bytes"] = out["ibtmp_bytes"] + pool
+    return out
+
+
 def innodb_metrics(
     s: Session,
     status: dict[str, Any] | None = None,
@@ -929,6 +976,7 @@ def innodb_metrics(
         result["transactions"] = transaction_health(s, status, engine)
     except pymysql.err.MySQLError as exc:
         errors["transactions"] = str(exc.args[-1]) if exc.args else str(exc)
+    result["temp_tablespace"] = temp_tablespace(s, variables)
     if errors:
         result["errors"] = errors
     return result

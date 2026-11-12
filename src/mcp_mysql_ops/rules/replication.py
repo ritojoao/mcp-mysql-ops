@@ -215,6 +215,97 @@ def _binlog_row_image(c: _Ctx) -> Any:
     )
 
 
+# Replication and binlog filters ---------------------------------------------------------------
+# Database-level filters match the default database of a statement, not the tables it changes.
+
+FILTER_DB_VARIABLES = ("replicate_do_db", "replicate_ignore_db", "binlog_do_db", "binlog_ignore_db")
+BINLOG_FILTER_VARIABLES = ("binlog_do_db", "binlog_ignore_db")
+
+
+def _filter_names(c: _Ctx, names: tuple[str, ...]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for n in names:
+        raw = c.v.get(n)
+        items = [p.strip() for p in str(raw).split(",") if p.strip()] if raw else []
+        if items:
+            out[n] = items
+    return out
+
+
+def _shown(found: dict[str, list[str]]) -> str:
+    return "; ".join(f"{k} = {','.join(v)[:120]}" for k, v in found.items())
+
+
+def _filters_statement_based(c: _Ctx) -> Any:
+    if (_role_is(c, "replica") is None and _role_is(c, "source") is None) or not c.has(
+        "binlog_format"
+    ):
+        return _SKIP
+    found = _filter_names(c, FILTER_DB_VARIABLES)
+    fmt = str(c.v["binlog_format"]).upper()
+    if not found or fmt == "ROW":
+        return None
+    how = (
+        "replicate_wild_do_table / replicate_wild_ignore_table patterns in the server configuration"
+        if c.info.is_mariadb
+        else "replicate_wild_do_table / replicate_wild_ignore_table (CHANGE REPLICATION FILTER)"
+    )
+    return make_finding(
+        "replication_filter_statement_based",
+        "warning",
+        "replication",
+        "Database filters with statement-based binary logging",
+        f"binlog_format = {fmt} with database-level filters ({_shown(found)}). Under "
+        "statement logging a database filter tests the default database (USE), so a statement "
+        "that changes a table in another database is kept or dropped by the wrong rule and "
+        "the replica silently diverges.",
+        f"Use binlog_format = ROW (filters then follow the table's database) or switch to {how}; "
+        "check cross-database statements before relying on the filter.",
+    )
+
+
+def _binlog_filter_pitr(c: _Ctx) -> Any:
+    if (_role_is(c, "replica") is None and _role_is(c, "source") is None) or not c.has("log_bin"):
+        return _SKIP
+    found = _filter_names(c, BINLOG_FILTER_VARIABLES)
+    if not c.on("log_bin") or not found:
+        return None
+    kind = "binlog_ignore_db" if "binlog_ignore_db" in found else "binlog_do_db"
+    return make_finding(
+        "binlog_filter_pitr_gap",
+        "warning",
+        "replication",
+        "Binary log filter leaves databases out of point-in-time recovery",
+        f"The binary log is on with {_shown(found)}. Changes to the filtered-out databases "
+        "never reach the binary log, so point-in-time recovery and downstream replicas cannot "
+        "replay them (the filter also tests the default database under statement logging).",
+        f"If binary-log recovery matters, remove {kind} and filter on the replica instead, or "
+        "take frequent full backups of the excluded databases.",
+    )
+
+
+FILTER_RULES: tuple[tuple[str, Rule], ...] = (
+    ("replication_filter_statement_based", _filters_statement_based),
+    ("binlog_filter_pitr_gap", _binlog_filter_pitr),
+)
+
+
+def filter_findings(
+    variables: dict[str, Any], values: dict[str, str], info: Any, role: dict[str, Any] | None = None
+) -> list[Finding]:
+    """Filter findings for replication_status: the config rules over the variables plus the
+    filter values read from the replica status and binary log status columns."""
+    merged = {**variables, **{k: v for k, v in values.items() if v}}
+    # replication_status is itself the role evidence, so the role-gated rules always run here
+    ctx = _Ctx(merged, info, None, role or {"replica": False, "source": False})
+    out: list[Finding] = []
+    for _, rule in FILTER_RULES:
+        found = rule(ctx)
+        if found is not _SKIP and found:
+            out.append(found)
+    return out
+
+
 REPLICATION_RULES: tuple[tuple[str, Rule], ...] = (
     ("replica_not_read_only", _replica_read_only),
     ("replica_relay_log_recovery_off", _replica_relay_log_recovery),
@@ -223,6 +314,7 @@ REPLICATION_RULES: tuple[tuple[str, Rule], ...] = (
     ("replica_log_updates_off", _log_replica_updates),
     ("replica_parallel_without_commit_order", _replica_preserve_commit_order),
     ("binlog_row_image_full", _binlog_row_image),
+    *FILTER_RULES,
 )
 
 

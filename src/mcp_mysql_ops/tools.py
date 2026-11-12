@@ -170,7 +170,9 @@ from .collectors.replication import (
     applier_status as applier_status,
     binlog_events as binlog_events,
     binlog_files as binlog_files,
+    binlog_status_row as binlog_status_row,
     cluster_status as cluster_status,
+    filter_values as filter_values,
     gtid_count as gtid_count,
     gtid_status as gtid_status,
     normalize_replica_row as normalize_replica_row,
@@ -919,7 +921,9 @@ def _user_data_bytes(s: Session) -> int | None:
 
 
 def detect_role(
-    s: Session, variables: dict[str, Any]
+    s: Session,
+    variables: dict[str, Any],
+    replica_rows: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Replica if SHOW REPLICA STATUS returns rows; source if log_bin is ON and SHOW REPLICAS is
     not empty. Unreadable parts stay None and come back as skipped_checks entries."""
@@ -928,6 +932,8 @@ def detect_role(
     try:
         _, rows = s.first_supported(s.info.replica_status_sql())
         role["replica"] = bool(rows)
+        if replica_rows is not None:
+            replica_rows.extend(rows)
     except pymysql.err.MySQLError as exc:
         skipped.append(advisor._skipped("config_review.replica_role", exc.args[-1]))
     if "log_bin" in variables and not advisor._is_on(variables["log_bin"]):
@@ -985,18 +991,32 @@ _CONFIG_STATUS = (
     "Binlog_stmt_cache_use",
     "Binlog_stmt_cache_disk_use",
     "Created_tmp_files",
+    "Created_tmp_disk_tables",
 )
 
 
 def config_review(s: Session) -> dict[str, Any]:
     variables = s.variables((*advisor.CONFIG_VARIABLES, *PLATFORM_VARIABLES))
     status = s.status(_CONFIG_STATUS)
-    role, skipped = detect_role(s, variables)
+    replica_rows: list[dict[str, Any]] = []
+    role, skipped = detect_role(s, variables, replica_rows)
     platform = detect_platform(variables)
     rule_skips: list[dict[str, str]] = []
     plugins = plugin_review(s)
+    filter_vals = filter_values(
+        replica_rows,
+        variables,
+        binlog_status_row(s) if advisor._is_on(variables.get("log_bin")) else None,
+    )
     findings, checked = advisor.run_config_rules(
-        variables, status, s.info, _user_data_bytes(s), role, platform, rule_skips, plugins
+        {**variables, **{k: v for k, v in filter_vals.items() if v}},
+        status,
+        s.info,
+        _user_data_bytes(s),
+        role,
+        platform,
+        rule_skips,
+        plugins,
     )
     skipped = skipped + rule_skips
     findings = findings + advisor.status_counter_findings(status, variables)

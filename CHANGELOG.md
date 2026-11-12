@@ -8,6 +8,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Replication and binlog filter review: `replication_status` returns a `filters` section
+  (`replicate_do_db`, `replicate_ignore_db`, `replicate_*_table`, `replicate_wild_*`,
+  `replicate_rewrite_db` from the replica status columns and MariaDB variables, `binlog_do_db`
+  and `binlog_ignore_db` from the binary log status, and bounded
+  `performance_schema.replication_applier_filters` rows on MySQL 8.0.1+). Findings
+  `replication_filter_statement_based` (database filters with statement or mixed logging) and
+  `binlog_filter_pitr_gap` (binlog filter leaves databases out of point-in-time recovery), also
+  in `config_review` and `health_check`. `config_drift` compares the filters between source and
+  replica.
+- Temporary tablespace review: `innodb_metrics` returns `temp_tablespace` (ibtmp1 and session
+  temporary pool sizes, fail-soft; unavailable with a reason on MariaDB). Findings
+  `ibtmp1_unbounded_autoextend`, `tmp_table_size_exceeds_heap` (`config_review`) and
+  `innodb_temp_tablespace_large` (`innodb_metrics`, `health_check`).
+- `fleet_overview(format="markdown")` renders the fleet as a Markdown report
+  (`render_fleet_markdown`).
+
+## [0.9.0] - 2026-11-12
+
+### Added
+
 - `account_workload(limit=20)` tool (collector `collectors/clients.py`, rules in
   `rules/queries.py`): statement load per `user@host` from
   `events_statements_summary_by_account_by_event_name` (MySQL 5.7+, MariaDB 10.5+), aggregated in
@@ -26,7 +46,7 @@ All notable changes to this project are documented here. The format follows
   `report.py`, pure, no SQL): severity-ordered findings table, trimmed evidence, fix hints,
   `changes`, skipped checks, section timings and truncation notes, with pipes and newlines
   escaped and a size cap of 40% of `MCP_MAX_RESPONSE_KB`. `format="json"` is unchanged.
-  `fleet_overview` keeps JSON only.
+  `fleet_overview` keeps JSON only in this release.
 - MCP resources `mysqlops://finding/{code}` (same payload as `explain_finding`; an unknown code
   is an error listing close matches) and `mysqlops://tools` (enabled tools with a one-line
   summary, honouring `MCP_ENABLED_TOOLS` / `MCP_DISABLED_TOOLS`).
@@ -37,8 +57,25 @@ All notable changes to this project are documented here. The format follows
 
 ### Verified
 
-- NOT run against a live server: the `account_workload` and `digest_detail` SQL (fake sessions
-  on MySQL 5.7, 8.4 and MariaDB 11.8 only). No Docker was started this round. Unit suite: 1409 passed, 85 skipped; ruff and mypy clean.
+Run against live servers (`scripts/test-docker.sh`, one flavor at a time; the ledger is
+`tests/integration/VERIFIED.json`, listed in `docs/VERIFICATION.md`):
+
+- `mysql:8.4` and `mariadb:11.8`: every integration module recorded in `VERIFIED.json` passed on
+  both flavors, except `test_round22_integration` and `test_binlog_events_integration`, which
+  passed on `mysql:8.4` only.
+
+NOT verified against a live server:
+
+- The SQL of `account_workload` and `digest_detail`, `health_check(format="markdown")` and
+  `ddl_advice` on `mysql:8.4` and `mariadb:11.8`. They were exercised through fake sessions
+  (MySQL 5.7, 8.4, MariaDB 11.8) only. `tests/integration/test_round25_integration.py` is
+  written but has not run: the disk preflight (3 GB free on `C:`) failed, so Docker was not
+  started. It is listed as pending in `docs/VERIFICATION.md`; no pass is claimed.
+- `test_round22_integration` (`--doctor`, `table_sizes(capacity=true)`, `partition_list`) and
+  `test_binlog_events_integration` (`binlog_events`) on `mariadb:11.8`.
+- MySQL 5.7 and MariaDB versions other than 11.8 (fakes only).
+
+Unit suite at the cut: 1412 passed, 85 skipped; ruff and mypy clean.
 
 ## [0.8.0] - 2026-11-12
 
@@ -438,7 +475,8 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Riquinho/mcp-mysql-ops/compare/v0.5.0...v0.6.0

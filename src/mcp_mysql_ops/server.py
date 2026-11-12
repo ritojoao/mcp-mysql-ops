@@ -19,6 +19,7 @@ from . import __version__, tools
 from .budget import response_budget_kb, trim_to_budget
 from .collectors import fleet
 from .db import ConfigError, Session, Settings, open_session
+from .report import render_fleet_markdown
 from .rules import catalog
 
 log = logging.getLogger("mcp_mysql_ops")
@@ -226,6 +227,7 @@ def fleet_overview(
     sections: list[str] | None = None,
     min_severity: str = "warning",
     max_findings_per_target: int = 5,
+    format: Literal["json", "markdown"] = "json",
 ) -> dict[str, Any]:
     """health_check summary across every configured target (see list_targets), worst first.
     Per target: name, endpoint (host:port, no user or password), version, overall,
@@ -233,7 +235,10 @@ def fleet_overview(
     (default warning) and elapsed_ms. A target that cannot be reached or does not finish in time
     is status unreachable with an actionable hint and does not fail the call. At most 4 targets
     run at once under the health_check time budget. sections works as in health_check. totals
-    count targets by overall (ok, warning, critical, unreachable)."""
+    count targets by overall (ok, warning, critical, unreachable). format=markdown adds the key
+    markdown: one table row per target, worst first (target, status, critical, warning, top
+    finding, error), plus the unreachable targets; escaped and capped at 40% of
+    MCP_MAX_RESPONSE_KB. The default json adds nothing."""
     settings = get_settings()
     try:
         out = fleet.fleet_overview(
@@ -243,6 +248,11 @@ def fleet_overview(
             max_findings_per_target,
             mapper=map_error,
         )
+        if format == "markdown":
+            kb = response_budget_kb()
+            out["markdown"] = render_fleet_markdown(
+                out, max_bytes=int(kb * 1024 * 0.4) if kb > 0 else None
+            )
         return trim_to_budget(out, response_budget_kb())
     except ValueError as exc:
         raise ToolError(str(exc)) from exc

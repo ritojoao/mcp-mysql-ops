@@ -12,6 +12,9 @@ MYSQL57 = ServerInfo("mysql", (5, 7, 44), "5.7.44")
 MARIA = ServerInfo("mariadb", (11, 8, 2), "11.8.2-MariaDB")
 
 GOOD = {
+    "innodb_temp_data_file_path": "ibtmp1:12M:autoextend:max:5G",
+    "tmp_table_size": "16777216",
+    "max_heap_table_size": "16777216",
     "optimizer_switch": (
         "index_merge=on,mrr=on,mrr_cost_based=on,hash_join=on,derived_merge=on,"
         "use_invisible_indexes=off,skip_scan=on"
@@ -48,6 +51,7 @@ GOOD = {
     "transaction_isolation": "REPEATABLE-READ",
 }
 GOOD_STATUS = {
+    "Created_tmp_disk_tables": "0",
     "Uptime": "86400",
     "Opened_tables": "10",
     "Opened_table_definitions": "10",

@@ -228,9 +228,12 @@ def config_drift(
 
     def work(name: str, st: Settings, s: Session) -> dict[str, Any]:
         values = tools.variables(s, pattern or "%", limit=2000)["variables"]
-        role, role_skipped = tools.detect_role(s, values)
+        replica_rows: list[dict[str, Any]] = []
+        role, role_skipped = tools.detect_role(s, values, replica_rows)
+        filters = tools.filter_values(replica_rows, values, tools.binlog_status_row(s))
         return {
             "values": values,
+            "filters": filters,
             "role": {"replica": role["replica"], "source": role["source"]},
             "role_skipped": role_skipped,
         }
@@ -274,6 +277,15 @@ def config_drift(
         cmp: dict[str, Any] = {"differences": [], "ignored_count": 0, "partial_count": 0}
     else:
         cmp = advisor.compare_variables(values, roles)
+        # Replication filters: MySQL keeps them in the replica and binlog status columns, not in
+        # variables, so they are compared as pseudo-variables (skipping any name the targets
+        # already report as a real variable, which the comparison above covers).
+        if not pattern:
+            fvalues = {
+                n: {k: v for k, v in e["filters"].items() if k not in values[n]}
+                for n, e in ((e["name"], e) for e in entries if e["status"] == "ok")
+            }
+            cmp["differences"] += advisor.compare_variables(fvalues, roles)["differences"]
     findings = advisor.drift_findings(cmp["differences"], roles)
     return {
         "pattern": pattern,

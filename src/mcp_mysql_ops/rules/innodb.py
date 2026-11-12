@@ -106,9 +106,33 @@ def innodb_findings(innodb: dict[str, Any], skipped: list[dict[str, str]]) -> li
                 "innodb_page_cleaners and storage latency.",
             )
         )
+    out += _temp_tablespace_findings(innodb.get("temp_tablespace") or {})
     if innodb.get("transactions"):
         out += transaction_health_findings(innodb["transactions"], skipped)
     return out
+
+
+TEMP_TABLESPACE_WARN_BYTES = 5 * 1024**3
+
+
+def _temp_tablespace_findings(temp: dict[str, Any]) -> list[Finding]:
+    total = _to_float(temp.get("total_bytes"))
+    if not temp.get("available") or total is None or total < TEMP_TABLESPACE_WARN_BYTES:
+        return []
+    pool = temp.get("session_pool") or {}
+    return [
+        make_finding(
+            "innodb_temp_tablespace_large",
+            "warning",
+            "innodb",
+            "InnoDB temporary tablespaces are large",
+            f"ibtmp1 holds {_mib(float(temp.get('ibtmp_bytes') or 0))} and the session temporary "
+            f"pool {_mib(float(pool.get('size_bytes') or 0))} ({_mib(total)} together). The "
+            "space is only returned on restart (ibtmp1) or when sessions disconnect.",
+            "Find the statements building big temporary tables (digest_detail shows "
+            "tmp_disk_tables), cap ibtmp1 with innodb_temp_data_file_path and keep disk headroom.",
+        )
+    ]
 
 
 def _transaction_findings(trx: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
