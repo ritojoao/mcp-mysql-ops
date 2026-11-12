@@ -1,0 +1,22 @@
+{
+  "tool": "config_review",
+  "keys": {
+    "checked_rules": "list",
+    "counts_by_severity": "dict",
+    "encryption_at_rest": "dict",
+    "findings": "list",
+    "platform": "dict",
+    "plugins": "dict",
+    "role": "dict",
+    "session_defaults": "dict",
+    "skipped_checks": "list"
+  },
+  "finding_keys": {
+    "area": "str",
+    "detail": "str",
+    "id": "str",
+    "recommendation": "str",
+    "severity": "str",
+    "title": "str"
+  }
+}

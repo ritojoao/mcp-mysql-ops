@@ -52,6 +52,10 @@ _HOUSEKEEPING_PROBE = re.compile(
     re.I,
 )
 
+# client_activity and failover_readiness look for proxies in session_connect_attrs; none unless
+# scripted
+_CONNECT_ATTRS_PROBE = re.compile(r"performance_schema\.session_connect_attrs", re.I)
+
 # config_review counts the named time zones; unreadable unless scripted
 _TZ_PROBE = re.compile(r"mysql\.time_zone_name", re.I)
 
@@ -106,6 +110,8 @@ class FakeSession(Session):
             return []
         if _HOUSEKEEPING_PROBE.search(sql) or _TZ_PROBE.search(sql):
             return []
+        if _CONNECT_ATTRS_PROBE.search(sql):
+            return []  # no proxy evidence unless a test scripts it
         if _PLUGIN_PROBE.search(sql):
             return []  # plugin inventory unavailable unless a test scripts it
         raise AssertionError(f"FakeSession: unexpected SQL: {sql!r}")

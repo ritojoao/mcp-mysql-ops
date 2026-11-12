@@ -1,0 +1,24 @@
+{
+  "tool": "health_check",
+  "keys": {
+    "budget_exhausted": "bool",
+    "budget_seconds": "null",
+    "counts_by_severity": "dict",
+    "findings": "list",
+    "min_severity": "str",
+    "overall": "str",
+    "platform": "dict",
+    "server": "dict",
+    "skipped_checks": "list",
+    "timings": "dict",
+    "workload_mix": "dict"
+  },
+  "finding_keys": {
+    "area": "str",
+    "detail": "str",
+    "id": "str",
+    "recommendation": "str",
+    "severity": "str",
+    "title": "str"
+  }
+}

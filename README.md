@@ -119,7 +119,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `server_status` | Health summary from `SHOW GLOBAL STATUS`, optionally filtered by pattern. |
 | `processlist` | Current sessions, longest running first, with filters. |
 | `connection_summary` | Session counts by user, host, db and command against `max_connections`. |
-| `client_activity` | Connections per account and connect errors per client host. |
+| `client_activity` | Connections per account and connect errors per client host; reports `proxy_in_path` when ProxySQL, MaxScale, MySQL Router or HAProxy sits in front (the client host is then the proxy). |
 | `account_workload` | Statement load, errors and full scans per account (`user@host`), with findings for a dominant, failing or index-less account. |
 | `perf_schema_readiness` | Which `performance_schema` consumers and instruments are off, which tools lose data because of each, digest truncation and overflow, `*_lost` counters. Text advice only. |
 | `slow_log` | Recent `mysql.slow_log` entries (log_output=TABLE), grouped by redacted statement. |
@@ -135,7 +135,7 @@ or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-a
 | `ddl_progress` | Running ALTER TABLE / CREATE INDEX / OPTIMIZE with stage progress and blockers. |
 | `cluster_status` | Group Replication / InnoDB Cluster or Galera state. |
 | `binlog_events` | Bounded `SHOW BINLOG EVENTS` for one validated binary log file: type, position, server_id, end_log_pos, redacted Query text, counts by type and large-transaction flags (MySQL and MariaDB). |
-| `failover_readiness` | Promotion checklist, read-only. On the source it finds the replicas (`SHOW REPLICAS`, Binlog Dump threads), matches them to configured targets and ranks them; on a replica it assesses that server alone. Per candidate: applier and receiver threads, lag and `SQL_Delay`, GTID gap against the source and errant transactions, relay log drained, `read_only`, `log_bin` / `log_replica_updates` / `binlog_format`, GTID use, semi-sync and filters. Returns ranked candidates with blockers, warnings and findings `failover_replica_*`. |
+| `failover_readiness` | Promotion checklist, read-only. On the source it finds the replicas (`SHOW REPLICAS`, Binlog Dump threads), matches them to configured targets and ranks them; on a replica it assesses that server alone. Per candidate: applier and receiver threads, lag and `SQL_Delay`, GTID gap against the source and errant transactions, relay log drained, `read_only`, `log_bin` / `log_replica_updates` / `binlog_format`, GTID use, semi-sync and filters. Returns ranked candidates with blockers, warnings and findings `failover_replica_*`; notes that promotion must also update a detected proxy (`proxy_in_path`). With an account that lacks `REPLICATION SLAVE` / `REPLICATION CLIENT` (error 1227, 1142, 1045-class) each source-side probe (`SHOW REPLICAS`, binary log status, semi-sync, Binlog Dump threads) is reported in `unavailable_probes` with its reason, finding `failover_privilege_missing` is added, and nothing raises. |
 | `backup_readiness` | Read-only recoverability signals: binary log (point-in-time recovery), retention, durability, GTID, backup source and backup lock. |
 | `explain_finding` | Explains one finding code: meaning, how to verify, text-only fix. Resource `mysqlops://findings` lists all; the template `mysqlops://finding/{code}` returns one entry and `mysqlops://tools` lists the enabled tools. |
 | `access_check` | What the connected account can do, missing and excess privileges. |
@@ -163,6 +163,7 @@ are in [docs/tools.md](docs/tools.md).
 
 - [docs/clients.md](docs/clients.md): MCP client configuration snippets (Claude Desktop, Claude Code, Cursor).
 - [docs/tools.md](docs/tools.md): per-tool reference, safety notes, prompts.
+- [docs/output-shapes.md](docs/output-shapes.md): top-level result keys and types of every tool.
 - [docs/configuration.md](docs/configuration.md): environment variables, multiple instances, retries,
   response budget, HTTP authentication, security model.
 - [SECURITY.md](SECURITY.md) and [CHANGELOG.md](CHANGELOG.md).

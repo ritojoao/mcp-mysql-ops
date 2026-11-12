@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pymysql
 
 from ..db import Session
+from ..rules.accounts import PROXY_HINT
 from ._common import _num, _perf_schema_on, clamp
 
 CONNECTION_STATUS = (
@@ -36,6 +38,81 @@ def _int_or_none(value: Any) -> int | None:
         return int(float(value))
     except (TypeError, ValueError):
         return None
+
+
+# --- proxy awareness ---------------------------------------------------------------------------
+
+_PROXY_RX = re.compile(r"proxysql|maxscale|mysql[_-]?router|haproxy", re.I)
+_PROXY_LABELS = {
+    "proxysql": "ProxySQL",
+    "maxscale": "MaxScale",
+    "router": "MySQL Router",
+    "haproxy": "HAProxy",
+}
+PROXY_ATTR_FETCH = 5000
+
+
+def _proxy_kind(*texts: Any) -> str | None:
+    for text in texts:
+        m = _PROXY_RX.search(str(text or ""))
+        if m:
+            key = m.group(0).lower()
+            return _PROXY_LABELS["router" if "router" in key else key]
+    return None
+
+
+def detect_proxies(s: Session, accounts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Proxies (ProxySQL, MaxScale, MySQL Router, HAProxy) whose address clients connect from.
+
+    Evidence: ``program_name`` / ``_client_name`` in performance_schema.session_connect_attrs
+    (read when permitted) and proxy-like user or host names in ``accounts`` rows (user, host).
+    Fail-soft: an unreadable source is named in ``reason`` and never raises."""
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def add(kind: str, host: str, how: str, user: Any = None, conns: int = 0) -> None:
+        e = found.setdefault(
+            (kind, host),
+            {"name": kind, "host": host, "evidence": [], "connections": 0, "users": []},
+        )
+        if how not in e["evidence"]:
+            e["evidence"].append(how)
+        e["connections"] += conns
+        if user and user not in e["users"] and len(e["users"]) < 10:
+            e["users"].append(user)
+
+    reason: str | None = None
+    try:
+        rows = s.all(
+            """SELECT t.PROCESSLIST_USER AS user, t.PROCESSLIST_HOST AS host,
+                      a.ATTR_NAME AS attr, a.ATTR_VALUE AS value
+               FROM performance_schema.session_connect_attrs a
+               JOIN performance_schema.threads t ON t.PROCESSLIST_ID = a.PROCESSLIST_ID
+               WHERE a.ATTR_NAME IN ('program_name', '_client_name')
+                 AND t.PROCESSLIST_HOST IS NOT NULL
+               LIMIT %s""",
+            [PROXY_ATTR_FETCH],
+        )
+        for r in rows:
+            kind = _proxy_kind(r.get("value"))
+            if kind:
+                add(kind, str(r["host"]), f"session_connect_attrs.{r['attr']}", r.get("user"), 1)
+    except pymysql.err.MySQLError as exc:
+        reason = f"session_connect_attrs not readable: {_msg(exc)}"
+    for a in accounts or []:
+        user, host = str(a.get("user") or ""), str(a.get("host") or "")
+        if _proxy_kind(user):
+            add(_proxy_kind(user) or "proxy", host, "account user name")
+        elif _proxy_kind(host):
+            add(_proxy_kind(host) or "proxy", host, "account host name")
+    proxies = sorted(found.values(), key=lambda e: (-e["connections"], e["name"], e["host"]))
+    out: dict[str, Any] = {"detected": bool(proxies), "proxies": proxies[:20]}
+    if reason:
+        out["reason"] = reason
+    return out
+
+
+def _proxy_hosts(info: dict[str, Any]) -> dict[str, str]:
+    return {p["host"]: p["name"] for p in info.get("proxies") or []}
 
 
 def client_activity(s: Session, limit: int = 20) -> dict[str, Any]:
@@ -81,10 +158,12 @@ def client_activity(s: Session, limit: int = 20) -> dict[str, Any]:
         for check in ("accounts", "host_cache", "status_by_account"):
             skip(check, "performance_schema is OFF")
         result.update({"accounts": [], "hosts": [], "total_current_connections": 0})
+        result["proxy_in_path"] = {"detected": False, "reason": "performance_schema is OFF"}
         result["skipped_checks"] = skipped
         return result
 
     accounts: list[dict[str, Any]] = []
+    account_rows: list[dict[str, Any]] = []
     total_current = 0
     try:
         rows = s.all(
@@ -95,6 +174,7 @@ def client_activity(s: Session, limit: int = 20) -> dict[str, Any]:
                ORDER BY CURRENT_CONNECTIONS DESC, TOTAL_CONNECTIONS DESC
                LIMIT 5000"""
         )
+        account_rows = rows
         total_current = sum(int(_num(r["current_connections"])) for r in rows)
         for r in rows[:limit]:
             cur = int(_num(r["current_connections"]))
@@ -148,6 +228,27 @@ def client_activity(s: Session, limit: int = 20) -> dict[str, Any]:
     except pymysql.err.MySQLError as exc:
         skip("host_cache", _msg(exc))
     result["hosts"] = hosts
+
+    proxy = detect_proxies(s, account_rows)
+    if proxy.get("reason"):
+        skip("proxy_in_path", proxy.pop("reason"))
+    by_host = _proxy_hosts(proxy)
+    if by_host:
+        for a in accounts:
+            if a["host"] in by_host:
+                a["via_proxy"] = by_host[a["host"]]
+        for h in hosts:
+            name = by_host.get(str(h["ip"])) or by_host.get(str(h["host"]))
+            if name:
+                h["proxy"] = name
+                h["hint"] = PROXY_HINT
+        for p in proxy["proxies"]:
+            cur = sum(
+                int(_num(r["current_connections"])) for r in account_rows if r["host"] == p["host"]
+            )
+            p["current_connections"] = cur
+            p["share_pct"] = round(100.0 * cur / total_current, 1) if total_current else 0.0
+    result["proxy_in_path"] = proxy
 
     if s.info.is_mariadb or not s.info.at_least(5, 7, 6):
         skip("status_by_account", f"not available on {s.info.flavor} {s.info.version_str}")

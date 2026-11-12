@@ -420,12 +420,18 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
     if all_channels:
         result["relay"] = relay_status(all_channels, result["variables"])
     result["gtid"] = gtid_status(s.info, all_channels, result["variables"])
-    housekeeping = gtid_executed_table(s, result["variables"])
-    if housekeeping is not None:
-        result["gtid_housekeeping"] = housekeeping
-    clone = clone_status(s)
-    if clone is not None:
-        result["clone"] = clone
+    try:
+        housekeeping = gtid_executed_table(s, result["variables"])
+        if housekeeping is not None:
+            result["gtid_housekeeping"] = housekeeping
+    except pymysql.err.MySQLError as exc:
+        _record(result, errors, "gtid_housekeeping", exc)
+    try:
+        clone = clone_status(s)
+        if clone is not None:
+            result["clone"] = clone
+    except pymysql.err.MySQLError as exc:
+        _record(result, errors, "clone", exc)
     try:
         result["semi_sync"] = semi_sync_status(s, result["variables"])
     except pymysql.err.MySQLError as exc:

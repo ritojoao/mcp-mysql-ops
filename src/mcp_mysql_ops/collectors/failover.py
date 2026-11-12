@@ -20,6 +20,7 @@ from ..compat import normalize_replication_key
 from ..db import Session, Settings, open_session
 from ..rules._core import make_finding
 from ._common import _num, _processlist_table
+from .clients import detect_proxies
 from .replication import (
     gtid_count,
     parse_gtid_set,
@@ -529,21 +530,56 @@ def _findings(candidates: Sequence[dict[str, Any]]) -> list[dict[str, str]]:
 # Discovery and the tool entry point
 
 
-def _dump_hosts(s: Session) -> list[str]:
-    """Client hosts of the Binlog Dump threads (each one is a connected replica)."""
+PRIVILEGE_ERRORS = {1044, 1045, 1142, 1143, 1227}
+_SOURCE_PROBES = ("binlog", "connected_replicas", "semi_sync")
+
+
+def _dump_hosts(s: Session) -> tuple[list[str], str | None]:
+    """Client hosts of the Binlog Dump threads (each one is a connected replica) and, when the
+    probe could not run, why (never raises)."""
     try:
         table = _processlist_table(s)
         rows = s.all(
             f"SELECT HOST FROM {table} WHERE COMMAND IN ('Binlog Dump', 'Binlog Dump GTID')"
         )
-    except pymysql.err.MySQLError:
-        return []
+    except pymysql.err.MySQLError as exc:
+        return [], str(exc.args[-1]) if exc.args else str(exc)
     hosts: list[str] = []
     for r in rows:
         host = str(r.get("HOST") or r.get("Host") or "").rsplit(":", 1)[0].lower()
         if host and host not in hosts:
             hosts.append(host)
-    return hosts[: MAX_REPLICAS * 2]
+    return hosts[: MAX_REPLICAS * 2], None
+
+
+def _source_probes(here: dict[str, Any], dump_error: str | None) -> dict[str, dict[str, Any]]:
+    """Source-side probes that could not run (privilege or other error), each with a reason."""
+    errors = here.get("errors") or {}
+    out: dict[str, dict[str, Any]] = {}
+    for key in _SOURCE_PROBES:
+        block = here.get(key)
+        if isinstance(block, dict) and block.get("available") is False:
+            out[key] = {"available": False, "reason": block.get("reason")}
+        elif key in errors:
+            out[key] = {"available": False, "reason": errors[key]}
+    if dump_error is not None:
+        out["binlog_dump_threads"] = {"available": False, "reason": dump_error}
+    return out
+
+
+def _probe_finding(probes: dict[str, dict[str, Any]]) -> dict[str, str]:
+    names = ", ".join(sorted(probes))
+    return make_finding(
+        "failover_privilege_missing",
+        "warning",
+        "replication",
+        "Source-side failover probes are unavailable to this account",
+        f"These probes could not run: {names}. The ranking may be incomplete (replicas, binary "
+        "log position or semi-sync state unknown).",
+        "Grant the monitor account REPLICATION SLAVE (SHOW REPLICAS) and REPLICATION CLIENT, "
+        "PROCESS (MariaDB: REPLICATION MASTER ADMIN, SLAVE MONITOR), or run failover_readiness "
+        "with an account that has them.",
+    )
 
 
 def _reported(res: dict[str, Any]) -> list[dict[str, Any]]:
@@ -562,6 +598,36 @@ def _reported(res: dict[str, Any]) -> list[dict[str, Any]]:
     return out[: MAX_REPLICAS * 2]
 
 
+def _proxy_block(s: Session, out: dict[str, Any]) -> None:
+    """Record proxies in front of this server; promotion must update them as well."""
+    try:
+        info = detect_proxies(s)
+    except pymysql.err.MySQLError as exc:
+        out["proxy_in_path"] = {
+            "detected": False,
+            "reason": str(exc.args[-1]) if exc.args else str(exc),
+        }
+        return
+    out["proxy_in_path"] = info
+    if not info["detected"]:
+        return
+    names = ", ".join(sorted({f"{p['name']} at {p['host']}" for p in info["proxies"]})[:5])
+    out["findings"].append(
+        make_finding(
+            "failover_proxy_in_path",
+            "info",
+            "replication",
+            "A proxy is in the client path",
+            f"Detected {names}. Promoting a replica does not redirect clients until the proxy "
+            "is reconfigured.",
+            "Update the proxy (writer target, backend list, health checks) as part of the "
+            "promotion and verify client_activity afterwards.",
+        )
+    )
+    extra = "Promotion must also update the proxy in front of the topology."
+    out["note"] = f"{out['note']} {extra}" if out.get("note") else extra
+
+
 def failover_readiness(
     s: Session,
     settings: Settings | None = None,
@@ -571,7 +637,26 @@ def failover_readiness(
     """Ranked promotion candidates with blockers and warnings. Read-only."""
     from .fleet import _run_all
 
-    here = replication_status(s, include_raw=True)
+    try:
+        here = replication_status(s, include_raw=True)
+    except pymysql.err.MySQLError as exc:
+        reason = str(exc.args[-1]) if exc.args else str(exc)
+        denied = bool(exc.args) and exc.args[0] in PRIVILEGE_ERRORS
+        return {
+            "flavor": s.info.flavor,
+            "version": s.info.version_str,
+            "limits": {"max_replicas": MAX_REPLICAS, "checks_per_candidate": _FIXED_CHECKS},
+            "role": "unknown",
+            "available": False,
+            "reason": reason,
+            "candidates": [],
+            "findings": [_probe_finding({"replication_status": {"reason": reason}})]
+            if denied
+            else [],
+            "note": "failover_privilege_missing: replication state is not visible to this account."
+            if denied
+            else "Replication state could not be read.",
+        }
     out: dict[str, Any] = {
         "flavor": here.get("flavor"),
         "version": here.get("version"),
@@ -587,10 +672,12 @@ def failover_readiness(
             "the source to rank every replica."
         )
         out["findings"] = _findings([cand])
+        _proxy_block(s, out)
         return out
 
     reported = _reported(here)
-    dump_hosts = _dump_hosts(s)
+    dump_hosts, dump_error = _dump_hosts(s)
+    probes = _source_probes(here, dump_error)
     if not reported and not dump_hosts:
         out.update(
             role="standalone",
@@ -600,6 +687,14 @@ def failover_readiness(
             candidates=[],
             findings=[],
         )
+        if probes:
+            out["unavailable_probes"] = probes
+            out["reason"] += "; some source-side probes were unavailable, so replicas may exist"
+            out["findings"] = [_probe_finding(probes)]
+            out["note"] = (
+                "failover_privilege_missing: the account cannot see the replicas; grant "
+                "REPLICATION SLAVE and REPLICATION CLIENT to the monitor."
+            )
         return out
 
     out["role"] = "source"
@@ -666,4 +761,10 @@ def failover_readiness(
             "not be reached) are not assessed; add them to MYSQL_TARGETS_FILE."
         )
     out["findings"] = _findings(cands)
+    if probes:
+        out["unavailable_probes"] = probes
+        out["findings"].append(_probe_finding(probes))
+        extra = "failover_privilege_missing: some source-side probes could not run."
+        out["note"] = f"{out['note']} {extra}" if out.get("note") else extra
+    _proxy_block(s, out)
     return out

@@ -297,3 +297,105 @@ def test_standalone():
     out = tools.failover_readiness(s)
     assert out["role"] == "standalone" and out["available"] is False
     assert out["candidates"] == [] and out["findings"] == []
+
+
+# --- low-privilege source: every source-side probe degrades, nothing raises --------------
+
+_DENIED = pymysql.err.OperationalError(1227, "Access denied; you need REPLICATION SLAVE")
+
+
+def _denied_source(*, replicas=True, binlog=True, semi=True, dump=True):
+    """A source whose monitor account is refused on the chosen probes (error 1227)."""
+    res: dict[str, Any] = {
+        "flavor": "mysql",
+        "version": "8.4.0",
+        "variables": {"gtid_executed": f"{UUID}:1-100", "server_id": "1"},
+        "binlog": {"status": {"File": "bin.000007", "Position": 5000}},
+        "connected_replicas": {"replicas": [{"Server_Id": "2", "Host": "r1", "Port": 3306}]},
+        "semi_sync": {"enabled": False},
+    }
+    if replicas:
+        res["connected_replicas"] = {"available": False, "reason": str(_DENIED.args[-1])}
+    if binlog:
+        res["binlog"] = {"available": False, "reason": str(_DENIED.args[-1])}
+    if semi:
+        res["semi_sync"] = {"available": False, "reason": str(_DENIED.args[-1])}
+    rows = [{"HOST": "r1:50122"}]
+    return _session(MYSQL84, res, [(DUMP_SQL, _DENIED if dump else rows)])
+
+
+@pytest.mark.parametrize("probe", ["binlog", "connected_replicas", "semi_sync", "dump"])
+def test_each_denied_source_probe_degrades_with_reason(probe):
+    kw = {"replicas": False, "binlog": False, "semi": False, "dump": False}
+    kw[{"connected_replicas": "replicas", "semi_sync": "semi"}.get(probe, probe)] = True
+    good = _res(server_id="2", gtid_mode="ON", gtid_executed=f"{UUID}:1-100")
+    settings, opener = _fleet({"r1": _session(MYSQL84, good)})
+    src = _denied_source(**kw)
+    out = tools.failover_readiness(src, settings=settings, source_name="default", opener=opener)
+    assert isinstance(out, dict) and out["role"] == "source"
+    key = "binlog_dump_threads" if probe == "dump" else probe
+    assert out["unavailable_probes"][key]["available"] is False
+    assert out["unavailable_probes"][key]["reason"]
+    assert "failover_privilege_missing" in {f["id"] for f in out["findings"]}
+    assert "failover_privilege_missing" in out["note"]
+    assert [c["name"] for c in out["candidates"]] == ["r1"]  # other sections intact
+    assert out["limits"]["max_replicas"] == failover.MAX_REPLICAS
+
+
+def test_all_probes_denied_is_standalone_with_privilege_note_not_error():
+    src = _denied_source()
+    out = tools.failover_readiness(src)
+    assert out["role"] == "standalone" and out["available"] is False
+    assert set(out["unavailable_probes"]) == {
+        "binlog",
+        "connected_replicas",
+        "semi_sync",
+        "binlog_dump_threads",
+    }
+    assert [f["id"] for f in out["findings"]] == ["failover_privilege_missing"]
+    assert "failover_privilege_missing" in out["note"]
+    assert "may exist" in out["reason"]
+
+
+def test_real_replication_status_degrades_on_1227_for_each_probe(monkeypatch):
+    """Through the real collector: SHOW REPLICAS, binlog status and semi-sync all refused."""
+    from mcp_mysql_ops.collectors.replication import replication_status as real
+
+    monkeypatch.setattr(failover, "replication_status", real)
+    s = FakeSession(
+        MYSQL84,
+        [
+            (r"SHOW REPLICAS|SHOW SLAVE HOSTS", _DENIED),
+            (r"SHOW BINARY LOG STATUS|SHOW MASTER STATUS", _DENIED),
+            (r"Rpl_semi_sync", _DENIED),
+            (DUMP_SQL, _DENIED),
+            (r"SHOW (REPLICA|SLAVE) STATUS", []),
+            (r"SHOW (GLOBAL )?VARIABLES|@@", []),
+            (r"SHOW BINARY LOGS|SHOW MASTER LOGS", []),
+        ],
+    )
+    out = tools.failover_readiness(s)
+    assert isinstance(out, dict)
+    assert out["role"] == "standalone"
+    assert {"binlog", "connected_replicas", "semi_sync"} <= set(out["unavailable_probes"])
+    assert "failover_privilege_missing" in {f["id"] for f in out["findings"]}
+
+
+def test_replication_status_itself_refused_returns_dict(monkeypatch):
+    def boom(s, include_raw=False):
+        raise pymysql.err.OperationalError(1227, "Access denied")
+
+    monkeypatch.setattr(failover, "replication_status", boom)
+    out = tools.failover_readiness(_session(MYSQL84, {}))
+    assert out["available"] is False and out["candidates"] == []
+    assert out["findings"][0]["id"] == "failover_privilege_missing"
+
+
+def test_proxy_probe_refused_does_not_raise(monkeypatch):
+    def boom(s):
+        raise pymysql.err.OperationalError(1142, "SELECT command denied")
+
+    monkeypatch.setattr(failover, "detect_proxies", boom)
+    rep = _session(MYSQL57, _res(gtid_mode="OFF"))
+    out = tools.failover_readiness(rep, source_name="rep")
+    assert out["proxy_in_path"]["detected"] is False and out["proxy_in_path"]["reason"]

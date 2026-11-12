@@ -4,7 +4,9 @@
 Reads tests/integration/VERIFIED.json (module -> {"flavors": [...], "date": "YYYY-MM-DD"}).
 A module missing from the file counts as unverified on every flavor. Output, one line per
 module: ``<module>: <missing flavors, comma separated>``; nothing but "all verified" when none.
-Exit code 0 always (it is a report). The same lines are kept in docs/VERIFICATION.md.
+Exit code 0 when every module is verified on every flavor, 1 otherwise (one summary line on
+stderr), so CI and release checks cannot claim verification while modules are pending.
+The same lines are kept in docs/VERIFICATION.md.
 """
 
 from __future__ import annotations
@@ -42,7 +44,14 @@ def render(pending: dict[str, list[str]]) -> str:
 
 
 def main() -> int:
-    print(render(unverified()))
+    pending = unverified()
+    print(render(pending))
+    if pending:
+        print(
+            f"NOT VERIFIED: {len(pending)} integration module(s) lack a run on a required flavor",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

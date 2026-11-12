@@ -11,10 +11,11 @@ lists them. `tests/integration/VERIFIED.json` is the ledger (module -> flavors t
 Output of `python -I scripts/verification_status.py` (a unit test keeps this block equal to it):
 
 ```text
-all verified
+test_round33_integration: mysql:8.4, mariadb:11.8
 ```
 
-Every module ran on both `mysql:8.4` and `mariadb:11.8` (ledger dates 2026-11-12).
+Every module except `test_round33_integration` (written in round 33; disk preflight blocked the
+run, see CHANGELOG Verified) ran on both `mysql:8.4` and `mariadb:11.8` (ledger dates 2026-11-12).
 `test_round31_integration` (TLS inputs, session defaults, GTID table and clone blocks) ran on both in
 round 32.
 `test_round28_integration` (osc leftovers, encryption-at-rest count, digest regression block) ran on
@@ -28,6 +29,13 @@ Run one module on one flavor (replica block included; `-k` takes the module name
 ```bash
 DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh -k test_round31_integration
 DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh -k test_round31_integration
+```
+
+Pending at the time of writing (needs the 3 GB preflight, see Disk requirement):
+
+```bash
+DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh -k test_round33_integration
+DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh -k test_round33_integration
 ```
 
 On Windows with Docker inside WSL:
@@ -46,6 +54,11 @@ without `PULL_OK=1`.
 3 GB when both images are already cached, 5 GB otherwise. Check with `df -h /c` first. The script
 removes its own containers, network and anonymous volumes on exit and prunes untagged images; it
 never prunes named volumes.
+
+`python -I scripts/verification_status.py` exits 1 (with a `NOT VERIFIED:` line on stderr) while any
+module is pending, so a release or CI step can use it as a gate: it cannot pass while
+`test_round33_integration` has not run on both flavors. Round 34 had 2.5 GB free on `/c`, below
+the 3 GB preflight, so Docker was not started and the ledger is unchanged.
 
 ## After a run
 

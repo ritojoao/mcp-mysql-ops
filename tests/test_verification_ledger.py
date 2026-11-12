@@ -53,3 +53,14 @@ def test_doc_lists_a_command_for_every_pending_module():
     for name in _script().unverified():
         assert f"scripts/test-docker.sh -k {name}" in text
     assert "WITH_REPLICA=1" in text and "MIN_FREE_GB" in text
+
+
+def test_script_exits_nonzero_while_modules_are_pending(capsys):
+    script = _script()
+    code = script.main()
+    err = capsys.readouterr().err.strip()
+    if script.unverified():
+        assert code == 1
+        assert err.startswith("NOT VERIFIED:") and "\n" not in err
+    else:
+        assert code == 0 and not err

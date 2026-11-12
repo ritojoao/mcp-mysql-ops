@@ -1,0 +1,17 @@
+{
+  "tool": "replication_status",
+  "keys": {
+    "binlog": "dict",
+    "binlog_files": "dict",
+    "clone": "dict",
+    "connected_replicas": "dict",
+    "filters": "dict",
+    "flavor": "str",
+    "gtid": "dict",
+    "gtid_housekeeping": "dict",
+    "replica": "dict",
+    "semi_sync": "dict",
+    "variables": "dict",
+    "version": "str"
+  }
+}

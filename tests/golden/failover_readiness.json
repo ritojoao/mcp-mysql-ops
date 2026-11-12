@@ -1,0 +1,25 @@
+{
+  "tool": "failover_readiness",
+  "keys": {
+    "candidates": "list",
+    "discovery": "dict",
+    "findings": "list",
+    "flavor": "str",
+    "limits": "dict",
+    "not_inspected": "list",
+    "proxy_in_path": "dict",
+    "recommended": "str",
+    "role": "str",
+    "source": "dict",
+    "unreachable_targets": "list",
+    "version": "str"
+  },
+  "finding_keys": {
+    "area": "str",
+    "detail": "str",
+    "id": "str",
+    "recommendation": "str",
+    "severity": "str",
+    "title": "str"
+  }
+}

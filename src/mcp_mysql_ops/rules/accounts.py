@@ -495,6 +495,11 @@ def instrumentation_findings(instr: dict[str, Any]) -> list[Finding]:
     return out
 
 
+PROXY_HINT = (
+    "The source address is the proxy, not the real client: blocking, host_cache counters and "
+    "connect errors for it affect every client behind it. Use the proxy's own connection and "
+    "query statistics to find the client."
+)
 CLIENT_ERRORS_WARNING_PCT = 80.0  # a host this close to max_connect_errors gets blocked soon
 CLIENT_DOMINANT_SHARE_PCT = 50.0  # one account holding more than this share of connections ...
 CLIENT_DOMINANT_MIN_CONNECTIONS = 10  # ... when at least this many are open
@@ -513,13 +518,17 @@ def client_findings(ca: dict[str, Any], skipped: list[dict[str, str]]) -> list[F
     max_errors = _to_float(ca.get("max_connect_errors"))
     blocked: list[str] = []
     near: list[str] = []
+    proxy_info = ca.get("proxy_in_path") or {}
     for h in ca.get("hosts") or []:
         label = str(h.get("ip") or h.get("host") or "?")
+        if h.get("proxy"):
+            label += f" [{h['proxy']} proxy: not the real client]"
         errors = _to_float(h.get("connect_errors")) or 0
         if h.get("blocked"):
             blocked.append(f"{label} ({int(errors)} connect errors)")
         elif max_errors and errors >= max_errors * CLIENT_ERRORS_WARNING_PCT / 100.0:
             near.append(f"{label} ({int(errors)} of {int(max_errors)})")
+    proxy_hint = " " + PROXY_HINT if any(h.get("proxy") for h in ca.get("hosts") or []) else ""
     if blocked:
         out.append(
             make_finding(
@@ -527,7 +536,7 @@ def client_findings(ca: dict[str, Any], skipped: list[dict[str, str]]) -> list[F
                 "critical",
                 "connections",
                 f"{len(blocked)} client host(s) blocked by max_connect_errors",
-                "Blocked: " + ", ".join(blocked[:10]) + ".",
+                "Blocked: " + ", ".join(blocked[:10]) + "." + proxy_hint,
                 "Find why connections from these hosts fail (network checks, bad credentials, "
                 "load balancer health probes). An operator can run FLUSH HOSTS or raise "
                 "max_connect_errors; this server never does either.",
@@ -541,9 +550,31 @@ def client_findings(ca: dict[str, Any], skipped: list[dict[str, str]]) -> list[F
                 "connections",
                 f"{len(near)} client host(s) within {100 - int(CLIENT_ERRORS_WARNING_PCT)}% of "
                 "max_connect_errors",
-                "Near the limit: " + ", ".join(near[:10]) + ".",
+                "Near the limit: " + ", ".join(near[:10]) + "." + proxy_hint,
                 "Find the failing connection attempts before the host is blocked "
                 "(Connection_errors_*, Aborted_connects, the error log).",
+            )
+        )
+    if proxy_info.get("detected"):
+        parts = []
+        for p in (proxy_info.get("proxies") or [])[:5]:
+            share = p.get("share_pct")
+            parts.append(
+                f"{p.get('name')} at {p.get('host')} ({p.get('current_connections', 0)} open "
+                f"connections{f', {share}%' if share else ''}; evidence: "
+                f"{', '.join(p.get('evidence') or [])})"
+            )
+        out.append(
+            make_finding(
+                "client_proxy_in_path",
+                "info",
+                "connections",
+                "Client connections arrive through a proxy",
+                "; ".join(parts) + ". Per-host figures (accounts, host_cache, connect errors) "
+                "describe the proxy address, not the real clients.",
+                "Read per-client attribution from the proxy (ProxySQL stats_mysql_connection_pool "
+                "and query digest, MaxScale session list, Router logs). Any change of topology "
+                "(failover, maintenance) must also be applied to the proxy's server list.",
             )
         )
     total = _to_float(ca.get("total_current_connections")) or 0
@@ -559,7 +590,12 @@ def client_findings(ca: dict[str, Any], skipped: list[dict[str, str]]) -> list[F
                     "info",
                     "connections",
                     f"Account {top.get('user')}@{top.get('host')} holds "
-                    f"{cur / total * 100:.0f}% of the connections",
+                    f"{cur / total * 100:.0f}% of the connections"
+                    + (
+                        f" (via {top['via_proxy']}, the host is the proxy)"
+                        if top.get("via_proxy")
+                        else ""
+                    ),
                     f"{int(cur)} of {int(total)} open connections belong to one account.",
                     "Check that this application uses a connection pool of a sensible size and "
                     "that other clients are not starved of max_connections.",
