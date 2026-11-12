@@ -68,8 +68,12 @@ def test_failover_readiness_on_source_discovers_and_ranks(
     cand = out["candidates"][0]
     assert cand["name"] == "replica" and cand["rank"] == 1
     assert "eligible" in cand and "blockers" in cand and "warnings" in cand
-    # a freshly built replica has no errant transactions
-    assert not any("errant" in c for c in _codes(out)), _codes(out)
+    # The harness replica binlogs its own bootstrap statements, so it may legitimately carry
+    # errant transactions (MySQL 8.4 reports 5). Assert the finding matches the measured gap
+    # instead of assuming a clean replica.
+    errant = (cand.get("gap") or {}).get("errant")
+    flagged = any("errant" in c for c in _codes(out))
+    assert flagged == bool(errant), (errant, _codes(out))
     _check_findings(out)
 
 

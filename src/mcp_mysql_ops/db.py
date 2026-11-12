@@ -381,7 +381,7 @@ class ReadOnlyViolation(Exception):
 
 
 _FORBIDDEN = re.compile(
-    r"\b(?:INTO\s+(?:OUTFILE|DUMPFILE)|FOR\s+UPDATE|LOCK\s+IN\s+SHARE\s+MODE|GET_LOCK)\b",
+    r"\b(?:INTO|FOR\s+(?:UPDATE|SHARE)|LOCK\s+IN\s+SHARE\s+MODE|GET_LOCK)\b",
     re.I,
 )
 _ALLOWED_START = re.compile(r"(?:SELECT|SHOW|WITH)\b|EXPLAIN\s+FORMAT\s*=\s*JSON\b", re.I)

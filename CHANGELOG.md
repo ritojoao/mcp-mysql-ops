@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `tests/test_failover_privilege_matrix.py`: unit evidence for the source-side failover_readiness path (errors 1227/1064/1146 across MySQL 5.7/8.0/8.4 and MariaDB 10.6/11.8 degrade to note plus finding).
+- `test_round33_integration` errant-GTID assertion now compares the finding with the measured gap (the harness replica carries 5 bootstrap transactions on MySQL 8.4). Not yet re-run on both flavors: C: free space fell to 2.5 GB, below the 3 GB preflight, so the ledger is unchanged.
+- Read-only guard now also rejects `SELECT ... INTO @var` (any `INTO`) and `FOR SHARE`; a seeded
+  mutation corpus (`tests/test_readonly_guard_fuzz.py`) covers write, multi-statement and
+  comment-smuggled variants.
+
 ## [0.15.0] - 2026-11-12
 
 ### Added
