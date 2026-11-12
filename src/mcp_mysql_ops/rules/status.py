@@ -1,0 +1,315 @@
+"""Advisor rules: status. Pure functions; no I/O."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ._core import (
+    _RANK,
+    Finding,
+    _is_on,
+    _skipped,
+    _to_float,
+    _unavailable_reason,
+    counts_by_severity,
+    make_finding,
+    sort_findings,
+)
+from .accounts import _account_findings, client_findings
+from .config import review_config
+from .innodb import (
+    _ddl_findings,
+    _deadlock_findings,
+    _error_log_findings,
+    _lock_findings,
+    _transaction_findings,
+    innodb_findings,
+)
+from .queries import _query_review_health
+from .replication import _replication_findings, cluster_findings, role_from_replication
+from .schema import fk_mismatch_findings
+
+# ---------------------------------------------------------------------------
+# Status findings (turns SHOW GLOBAL STATUS counters into structured findings)
+
+
+def status_findings(status: dict[str, Any], variables: dict[str, Any]) -> list[Finding]:
+    """Structured version of the findings list in tools.summarize_status."""
+
+    def g(key: str) -> float:
+        return _to_float(status.get(key)) or 0.0
+
+    max_conn = _to_float(variables.get("max_connections")) or 0.0
+    reads, read_requests = g("Innodb_buffer_pool_reads"), g("Innodb_buffer_pool_read_requests")
+    hit_ratio = (1 - reads / read_requests) * 100 if read_requests else None
+    tmp_tables = g("Created_tmp_tables")
+    tmp_disk_pct = g("Created_tmp_disk_tables") / tmp_tables * 100 if tmp_tables else 0.0
+    pages_total = g("Innodb_buffer_pool_pages_total")
+    dirty_pct = g("Innodb_buffer_pool_pages_dirty") / pages_total * 100 if pages_total else 0.0
+    conn_pct = g("Max_used_connections") / max_conn * 100 if max_conn else None
+    aborted_pct = g("Aborted_connects") / g("Connections") * 100 if g("Connections") else 0.0
+
+    out: list[Finding] = []
+    if conn_pct is not None and conn_pct >= 85:
+        out.append(
+            make_finding(
+                "status_connections_peak",
+                "critical" if conn_pct >= 95 else "warning",
+                "connections",
+                "Connection peak close to max_connections",
+                f"Peak connections reached {conn_pct:.0f}% of max_connections.",
+                "Find leaking or oversized pools "
+                "(connection_summary) before raising max_connections.",
+            )
+        )
+    if hit_ratio is not None and read_requests > 10_000 and hit_ratio < 99:
+        out.append(
+            make_finding(
+                "status_buffer_pool_hit_ratio",
+                "warning" if hit_ratio < 95 else "info",
+                "innodb",
+                "Low InnoDB buffer pool hit ratio",
+                f"InnoDB buffer pool hit ratio is {hit_ratio:.2f}% (< 99%).",
+                "Compare innodb_buffer_pool_size with the working set; "
+                "the counter also includes warm-up.",
+            )
+        )
+    if tmp_tables > 100 and tmp_disk_pct > 25:
+        out.append(
+            make_finding(
+                "status_tmp_disk_tables",
+                "warning",
+                "queries",
+                "Many implicit temp tables spill to disk",
+                f"{tmp_disk_pct:.0f}% of implicit temp tables went to disk.",
+                "Run query_review to find the statements responsible (or top_queries ordered "
+                "by tmp_disk_tables); review tmp_table_size/max_heap_table_size.",
+            )
+        )
+    if aborted_pct > 5 and g("Connections") > 100:
+        out.append(
+            make_finding(
+                "status_aborted_connects",
+                "warning",
+                "connections",
+                "High share of aborted connection attempts",
+                f"{aborted_pct:.1f}% of connection attempts were aborted.",
+                "Look for bad credentials, network problems or health "
+                "checks that open and drop sockets.",
+            )
+        )
+    if g("Select_full_join") > 0:
+        out.append(
+            make_finding(
+                "status_select_full_join",
+                "info",
+                "queries",
+                "Joins without a usable index",
+                f"Select_full_join = {int(g('Select_full_join'))} (joins without usable index).",
+                "Run query_review to find the statements responsible (or top_queries ordered "
+                "by no_index_used).",
+            )
+        )
+    if dirty_pct > 75:
+        out.append(
+            make_finding(
+                "status_dirty_pages",
+                "warning",
+                "innodb",
+                "Buffer pool mostly dirty pages",
+                f"{dirty_pct:.0f}% of buffer pool pages are dirty.",
+                "Check redo log size and innodb_io_capacity; flushing may be falling behind.",
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Status sample (per-second rates between two SHOW GLOBAL STATUS snapshots)
+
+SAMPLE_MISS_RATIO_PCT = 1.0
+SAMPLE_MISS_MIN_REQUESTS = 1000  # fewer buffer pool read requests than this say nothing
+SAMPLE_TMP_DISK_PER_S = 1.0
+SAMPLE_THREADS_RUNNING = 32
+
+
+def status_sample_findings(sample: dict[str, Any]) -> list[Finding]:
+    """Findings for the interval measured by tools.status_sample. Pure."""
+    out: list[Finding] = []
+    rates = sample.get("rates_per_second") or {}
+    bp = sample.get("buffer_pool") or {}
+    resets = sample.get("counter_resets") or []
+    if resets:
+        why = (
+            "the server restarted"
+            if sample.get("server_restarted")
+            else "FLUSH STATUS or a restart reset them"
+        )
+        out.append(
+            make_finding(
+                "sample_counter_reset",
+                "info",
+                "status",
+                "Status counters were reset during the sample",
+                f"{len(resets)} counter(s) went backwards ({', '.join(resets[:6])}"
+                f"{', ...' if len(resets) > 6 else ''}): {why}. Their rates are reported as null.",
+                "Run status_sample again to get a clean interval.",
+            )
+        )
+    miss = _to_float(bp.get("miss_ratio_pct"))
+    if (
+        miss is not None
+        and miss > SAMPLE_MISS_RATIO_PCT
+        and (_to_float(bp.get("read_requests_in_interval")) or 0) >= SAMPLE_MISS_MIN_REQUESTS
+    ):
+        out.append(
+            make_finding(
+                "sample_buffer_pool_misses",
+                "warning",
+                "innodb",
+                "Buffer pool miss ratio is high right now",
+                f"{miss:.2f}% of buffer pool read requests went to disk during the interval "
+                f"(threshold {SAMPLE_MISS_RATIO_PCT:g}%).",
+                "Check whether the working set fits innodb_buffer_pool_size; look for scans in "
+                "query_review.",
+            )
+        )
+    tmp = _to_float(rates.get("Created_tmp_disk_tables"))
+    if tmp is not None and tmp > SAMPLE_TMP_DISK_PER_S:
+        out.append(
+            make_finding(
+                "sample_tmp_disk_tables",
+                "warning",
+                "queries",
+                "On-disk temporary tables are being created",
+                f"{tmp:.1f} tables/s went to disk during the interval "
+                f"(threshold {SAMPLE_TMP_DISK_PER_S:g}/s).",
+                "Find the statements with query_review (tmp_disk_tables) and check "
+                "tmp_table_size / max_heap_table_size.",
+            )
+        )
+    running = _to_float((sample.get("gauges") or {}).get("Threads_running"))
+    if running is not None and running > SAMPLE_THREADS_RUNNING:
+        out.append(
+            make_finding(
+                "sample_threads_running",
+                "warning",
+                "connections",
+                "Many threads are running at once",
+                f"Threads_running = {running:.0f} at the end of the interval "
+                f"(threshold {SAMPLE_THREADS_RUNNING}).",
+                "Look at processlist and lock_waits for a pile-up behind a lock or a slow query.",
+            )
+        )
+    aborted = _to_float(rates.get("Aborted_connects"))
+    if aborted is not None and aborted > 0:
+        out.append(
+            make_finding(
+                "sample_aborted_connects",
+                "warning",
+                "connections",
+                "Connection attempts are failing",
+                f"{aborted:.2f} aborted connects/s during the interval.",
+                "Check for wrong credentials, a port scanner, SSL errors or connect_timeout "
+                "problems (error_log, connection_summary).",
+            )
+        )
+    return out
+
+
+def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
+    """Build the ranked health report from gathered inputs. Pure.
+
+    Every key is optional; a missing key means that check was not run. A value shaped
+    ``{"available": False, "reason": ...}`` moves the check to ``skipped_checks``.
+    Keys: server, info, variables, status, user_data_bytes, replication, innodb, long_transactions,
+    lock_waits, ddl, deadlock, users, cluster, access, error_log, query_review, clients,
+    skipped_checks.
+    """
+    skipped: list[dict[str, str]] = list(inputs.get("skipped_checks") or [])
+    findings: list[Finding] = []
+    variables = inputs.get("variables") or {}
+
+    if inputs.get("status") is not None:
+        findings += status_findings(inputs["status"], variables)
+    if inputs.get("info") is not None and variables:
+        role = inputs.get("role")
+        if role is None and inputs.get("replication") is not None:
+            if _unavailable_reason(inputs["replication"]) is None:
+                role = role_from_replication(inputs["replication"], variables)
+                if role["replica"] is None:
+                    skipped.append(
+                        _skipped(
+                            "config_review.replication_role",
+                            "replica role could not be read; replication rules partly skipped",
+                        )
+                    )
+        findings += review_config(
+            variables,
+            inputs.get("status") or {},
+            inputs["info"],
+            inputs.get("user_data_bytes"),
+            role,
+        )
+    if inputs.get("replication") is not None:
+        findings += _replication_findings(
+            inputs["replication"], skipped, float(inputs.get("heartbeat_warn_seconds") or 30.0)
+        )
+    if inputs.get("innodb") is not None:
+        findings += innodb_findings(inputs["innodb"], skipped)
+    if inputs.get("long_transactions") is not None:
+        findings += _transaction_findings(inputs["long_transactions"], skipped)
+    if inputs.get("lock_waits") is not None:
+        findings += _lock_findings(inputs["lock_waits"], skipped)
+    if inputs.get("ddl") is not None:
+        findings += _ddl_findings(inputs["ddl"], skipped)
+    if inputs.get("deadlock") is not None:
+        findings += _deadlock_findings(inputs["deadlock"], skipped)
+    if inputs.get("users") is not None:
+        findings += _account_findings(inputs["users"], skipped, inputs.get("info"))
+    if inputs.get("cluster") is not None:
+        findings += cluster_findings(inputs["cluster"], skipped)
+    if inputs.get("access") is not None:
+        reason = _unavailable_reason(inputs["access"])
+        if reason:
+            skipped.append(_skipped("access", reason))
+        else:
+            findings += inputs["access"].get("findings") or []
+    if inputs.get("error_log") is not None:
+        findings += _error_log_findings(inputs["error_log"], skipped)
+    if inputs.get("query_review") is not None:
+        findings += _query_review_health(inputs["query_review"], findings, skipped)
+    if inputs.get("schema_columns") is not None:
+        findings += fk_mismatch_findings(inputs["schema_columns"], skipped)
+    if inputs.get("clients") is not None:
+        findings += client_findings(inputs["clients"], skipped)
+    if variables.get("performance_schema") is not None and not _is_on(
+        variables["performance_schema"]
+    ):
+        findings.append(
+            make_finding(
+                "perf_schema_off",
+                "info",
+                "observability",
+                "performance_schema is OFF",
+                "top_queries, unused_indexes, explain_digest and metadata lock checks are "
+                "unavailable.",
+                "Set performance_schema = ON in the server config and restart.",
+            )
+        )
+
+    best: dict[str, Finding] = {}  # one finding per (id, title); keep the most severe
+    for f in findings:
+        key = f"{f['id']}|{f['title']}"
+        if key not in best or _RANK[f["severity"]] < _RANK[best[key]["severity"]]:
+            best[key] = f
+    ranked = sort_findings(best.values())
+    counts = counts_by_severity(ranked)
+    overall = "critical" if counts["critical"] else "warning" if counts["warning"] else "ok"
+    return {
+        "overall": overall,
+        "counts_by_severity": counts,
+        "findings": ranked,
+        "skipped_checks": skipped,
+        "server": inputs.get("server") or {},
+    }

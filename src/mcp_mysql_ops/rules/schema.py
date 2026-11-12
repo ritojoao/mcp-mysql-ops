@@ -1,0 +1,729 @@
+"""Advisor rules: schema. Pure functions; no I/O."""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+from ..compat import ServerInfo
+from ._core import GIB, Finding, _skipped, _to_float, _unavailable_reason, make_finding
+
+# ---------------------------------------------------------------------------
+# Schema review
+
+INT_MAX = {
+    "tinyint": (127, 255),
+    "smallint": (32767, 65535),
+    "mediumint": (8388607, 16777215),
+    "int": (2147483647, 4294967295),
+    "integer": (2147483647, 4294967295),
+    "bigint": (9223372036854775807, 18446744073709551615),
+}
+AUTO_INCREMENT_THRESHOLD_PCT = 75.0
+
+_COLTYPE_RE = re.compile(r"^\s*([a-z]+)", re.I)
+
+
+def auto_increment_max(column_type: str) -> int | None:
+    """Largest value an integer COLUMN_TYPE can hold (``int(10) unsigned`` -> 4294967295)."""
+    m = _COLTYPE_RE.match(column_type or "")
+    if not m or m.group(1).lower() not in INT_MAX:
+        return None
+    signed, unsigned = INT_MAX[m.group(1).lower()]
+    return unsigned if "unsigned" in column_type.lower() else signed
+
+
+def auto_increment_usage_pct(column_type: str, next_value: Any) -> float | None:
+    top = auto_increment_max(column_type)
+    value = _to_float(next_value)
+    if top is None or value is None:
+        return None
+    return value / top * 100
+
+
+def auto_increment_risks(
+    rows: Iterable[dict[str, Any]], threshold_pct: float = AUTO_INCREMENT_THRESHOLD_PCT
+) -> list[dict[str, Any]]:
+    """rows: TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, AUTO_INCREMENT."""
+    out = []
+    for r in rows:
+        pct = auto_increment_usage_pct(r.get("COLUMN_TYPE", ""), r.get("AUTO_INCREMENT"))
+        if pct is None or pct <= threshold_pct:
+            continue
+        out.append(
+            {
+                "table_schema": r["TABLE_SCHEMA"],
+                "table_name": r["TABLE_NAME"],
+                "column": r["COLUMN_NAME"],
+                "column_type": r["COLUMN_TYPE"],
+                "next_value": int(_to_float(r["AUTO_INCREMENT"]) or 0),
+                "max_value": auto_increment_max(r["COLUMN_TYPE"]),
+                "used_pct": round(pct, 1),
+            }
+        )
+    return sorted(out, key=lambda x: -x["used_pct"])
+
+
+def _index_groups(
+    rows: Iterable[dict[str, Any]],
+) -> dict[tuple[str, str], dict[str, dict[str, Any]]]:
+    """information_schema.STATISTICS rows -> {(schema, table): {index: {...}}}."""
+    tables: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
+    for r in sorted(rows, key=lambda r: int(r.get("SEQ_IN_INDEX") or 0)):
+        idx = tables[(r["TABLE_SCHEMA"], r["TABLE_NAME"])].setdefault(
+            r["INDEX_NAME"],
+            {
+                "unique": int(r.get("NON_UNIQUE", 1)) == 0,
+                "type": str(r.get("INDEX_TYPE") or "BTREE").upper(),
+                "cols": [],
+                "nullable": [],
+            },
+        )
+        sub = r.get("SUB_PART")
+        col = r.get("COLUMN_NAME") or f"(expression {r['INDEX_NAME']}#{r.get('SEQ_IN_INDEX')})"
+        idx["cols"].append((col, int(sub) if sub not in (None, "") else None))
+        idx["nullable"].append(str(r.get("NULLABLE") or "").upper() == "YES")
+    return tables
+
+
+def _col_label(col: tuple[str, int | None]) -> str:
+    return col[0] if col[1] is None else f"{col[0]}({col[1]})"
+
+
+def _is_left_prefix(a: list[tuple[str, int | None]], b: list[tuple[str, int | None]]) -> bool:
+    """True when index columns ``a`` can be served by index ``b`` (prefix lengths considered)."""
+    if len(a) > len(b):
+        return False
+    last = len(a) - 1
+    for i, (ca, sa) in enumerate(a):
+        cb, sb = b[i]
+        if ca != cb:
+            return False
+        if i < last:
+            if sa != sb:  # a middle column must match exactly
+                return False
+        elif sa is None:
+            if sb is not None:  # full column is not covered by a prefix
+                return False
+        elif sb is not None and sb < sa:  # shorter prefix cannot serve a longer one
+            return False
+    return True
+
+
+def _bq(name: Any) -> str:
+    """Backtick-quote an identifier (doubling embedded backticks). Advice text only."""
+    return "`" + str(name).replace("`", "``") + "`"
+
+
+def index_removal_advice(info: ServerInfo | None) -> tuple[str | None, str | None]:
+    """(verb, note) for removing an index safely, by server version. Pure.
+
+    verb is ``INVISIBLE`` (MySQL 8.0+), ``IGNORED`` (MariaDB 10.6+) or None (drop-only: MySQL 5.7,
+    MariaDB before 10.6, unknown). note explains the drop-only case.
+    """
+    if info is None:
+        return None, None
+    if info.is_mariadb:
+        if info.at_least(10, 6, 0):
+            return "IGNORED", None
+        return None, (
+            f"MariaDB {info.version_str} has no IGNORED indexes (added in 10.6): removal is "
+            "drop-only, so keep the index definition from SHOW CREATE TABLE to recreate it."
+        )
+    if info.at_least(8, 0, 0):
+        return "INVISIBLE", None
+    return None, (
+        f"MySQL {info.version_str} has no invisible indexes (added in 8.0): removal is "
+        "drop-only, so keep the index definition from SHOW CREATE TABLE to recreate it."
+    )
+
+
+def safer_step(info: ServerInfo | None, schema: Any, table: Any, index: Any) -> str | None:
+    """Advice text for hiding an index before dropping it (never executed). Pure."""
+    verb, _ = index_removal_advice(info)
+    if verb is None:
+        return None
+    return (
+        f"ALTER TABLE {_bq(schema)}.{_bq(table)} ALTER INDEX {_bq(index)} {verb}; "
+        "watch for a week; then DROP"
+    )
+
+
+def with_safer_step(info: ServerInfo | None, item: dict[str, Any]) -> dict[str, Any]:
+    """Add ``safer_step`` to an index finding that carries table_schema/table_name/index_name."""
+    step = safer_step(
+        info, item.get("table_schema"), item.get("table_name"), item.get("index_name")
+    )
+    if step:
+        item["safer_step"] = step
+    return item
+
+
+def find_redundant_indexes(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Duplicate and left-prefix-redundant secondary indexes.
+
+    rows come from information_schema.STATISTICS (TABLE_SCHEMA, TABLE_NAME, INDEX_NAME,
+    NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART, INDEX_TYPE). PRIMARY, FULLTEXT and
+    SPATIAL indexes are ignored. A UNIQUE index enforces a constraint, so it is only reported
+    when another index has exactly the same columns (and then only one of the pair).
+    """
+    result: list[dict[str, Any]] = []
+    for (schema, table), indexes in _index_groups(rows).items():
+        names = sorted(
+            n for n in indexes if n != "PRIMARY" and indexes[n]["type"] in ("BTREE", "HASH")
+        )
+        reported: set[str] = set()
+
+        def emit(
+            name: str,
+            other: str,
+            reason: str,
+            reported: set[str] = reported,
+            schema: Any = schema,
+            table: Any = table,
+            indexes: dict[str, Any] = indexes,
+        ) -> None:
+            reported.add(name)
+            result.append(
+                {
+                    "table_schema": schema,
+                    "table_name": table,
+                    "index_name": name,
+                    "columns": [_col_label(c) for c in indexes[name]["cols"]],
+                    "unique": indexes[name]["unique"],
+                    "redundant_with": other,
+                    "redundant_with_columns": [_col_label(c) for c in indexes[other]["cols"]],
+                    "reason": reason,
+                }
+            )
+
+        # exact duplicates: keep the unique one (else the first by name), report the others
+        by_shape: dict[tuple[str, tuple[tuple[str, int | None], ...]], list[str]] = defaultdict(
+            list
+        )
+        for n in names:
+            by_shape[(indexes[n]["type"], tuple(indexes[n]["cols"]))].append(n)
+        for group in by_shape.values():
+            if len(group) < 2:
+                continue
+            keep = next((n for n in group if indexes[n]["unique"]), group[0])
+            for n in group:
+                if n != keep:
+                    emit(n, keep, "duplicate")
+
+        # left prefixes of a longer index with the same type; UNIQUE indexes are left alone
+        for a in names:
+            if a in reported or indexes[a]["unique"]:
+                continue
+            for b in names:
+                if a == b or b in reported:
+                    continue
+                if indexes[a]["type"] != indexes[b]["type"]:
+                    continue
+                ca, cb = indexes[a]["cols"], indexes[b]["cols"]
+                if len(ca) <= len(cb) and _is_left_prefix(ca, cb):
+                    emit(a, b, "left_prefix")
+                    break
+    return sorted(result, key=lambda r: (r["table_schema"], r["table_name"], r["index_name"]))
+
+
+def tables_with_unique_not_null(rows: Iterable[dict[str, Any]]) -> set[tuple[str, str]]:
+    """Tables that have a UNIQUE index made only of NOT NULL columns (a PK substitute)."""
+    found: set[tuple[str, str]] = set()
+    for key, indexes in _index_groups(rows).items():
+        for name, idx in indexes.items():
+            if name != "PRIMARY" and idx["unique"] and not any(idx["nullable"]):
+                found.add(key)
+    return found
+
+
+def _redundant_section(
+    items: list[dict[str, Any]], limit: int, info: ServerInfo | None
+) -> dict[str, Any]:
+    out = _section([with_safer_step(info, dict(i)) for i in items], limit)
+    note = index_removal_advice(info)[1]
+    if note and items:
+        out["safer_step_note"] = note
+    return out
+
+
+def review_schema(
+    tables: Sequence[dict[str, Any]],
+    pk_less: Sequence[dict[str, Any]],
+    stats: Sequence[dict[str, Any]],
+    autoinc: Sequence[dict[str, Any]],
+    limit: int = 200,
+    info: ServerInfo | None = None,
+) -> dict[str, Any]:
+    """Assemble the schema_review report from catalog rows. Pure.
+
+    tables: TABLE_SCHEMA, TABLE_NAME, ENGINE, TABLE_COLLATION (base tables, user schemas)
+    pk_less: TABLE_SCHEMA, TABLE_NAME, ENGINE (subset without a PRIMARY KEY)
+    """
+
+    def section(items: list[Any]) -> dict[str, Any]:
+        return {"count": len(items), "truncated": len(items) > limit, "items": items[:limit]}
+
+    substitutes = tables_with_unique_not_null(stats)
+    no_pk = [
+        {
+            "table_schema": r["TABLE_SCHEMA"],
+            "table_name": r["TABLE_NAME"],
+            "engine": r.get("ENGINE"),
+            "has_unique_not_null_substitute": (r["TABLE_SCHEMA"], r["TABLE_NAME"]) in substitutes,
+        }
+        for r in pk_less
+    ]
+    non_innodb = [
+        {
+            "table_schema": r["TABLE_SCHEMA"],
+            "table_name": r["TABLE_NAME"],
+            "engine": r.get("ENGINE"),
+        }
+        for r in tables
+        if r.get("ENGINE") and str(r["ENGINE"]).lower() != "innodb"
+    ]
+    charset = [
+        {
+            "table_schema": r["TABLE_SCHEMA"],
+            "table_name": r["TABLE_NAME"],
+            "collation": r.get("TABLE_COLLATION"),
+        }
+        for r in tables
+        if r.get("TABLE_COLLATION") and not str(r["TABLE_COLLATION"]).lower().startswith("utf8mb4")
+    ]
+    return {
+        "tables_without_primary_key": section(no_pk),
+        "non_innodb_tables": section(non_innodb),
+        "redundant_indexes": _redundant_section(find_redundant_indexes(stats), limit, info),
+        "non_utf8mb4_tables": {**section(charset), "severity": "info"},
+        "auto_increment_near_limit": {
+            **section(auto_increment_risks(autoinc)),
+            "threshold_pct": AUTO_INCREMENT_THRESHOLD_PCT,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# schema_review: column-level findings (FK type/collation, collation drift, utf8mb3 columns)
+
+_UTF8MB3_NAMES = ("utf8", "utf8mb3")
+
+
+def _is_unsigned(column_type: Any) -> bool:
+    return "unsigned" in str(column_type or "").lower()
+
+
+def fk_type_mismatch_items(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Foreign key column pairs whose child and parent definitions differ (pure).
+
+    ``rows`` carry one FK column pair: child_schema, child_table, child_column, constraint_name,
+    parent_schema, parent_table, parent_column and, with prefix ``child_`` / ``parent_``,
+    data_type, column_type, length (CHARACTER_MAXIMUM_LENGTH) and collation. Integer display
+    widths are ignored; signedness, DATA_TYPE, character length and collation are compared.
+    """
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        diffs: list[str] = []
+        if (
+            str(r.get("child_data_type") or "").lower()
+            != str(r.get("parent_data_type") or "").lower()
+        ):
+            diffs.append("data_type")
+        if _is_unsigned(r.get("child_column_type")) != _is_unsigned(r.get("parent_column_type")):
+            diffs.append("signedness")
+        cl, pl = r.get("child_length"), r.get("parent_length")
+        if cl is not None and pl is not None and _to_float(cl) != _to_float(pl):
+            diffs.append("length")
+        cc, pc = r.get("child_collation"), r.get("parent_collation")
+        if cc and pc and str(cc).lower() != str(pc).lower():
+            diffs.append("collation")
+        if not diffs:
+            continue
+        out.append(
+            {
+                "constraint_name": r.get("constraint_name"),
+                "child": f"{r['child_schema']}.{r['child_table']}.{r['child_column']}",
+                "child_type": r.get("child_column_type"),
+                "child_collation": cc,
+                "parent": f"{r['parent_schema']}.{r['parent_table']}.{r['parent_column']}",
+                "parent_type": r.get("parent_column_type"),
+                "parent_collation": pc,
+                "differences": diffs,
+            }
+        )
+    return sorted(out, key=lambda i: (i["child"], str(i["constraint_name"])))
+
+
+def fk_type_mismatch_section(rows: Iterable[dict[str, Any]], limit: int) -> dict[str, Any]:
+    return {**_section(fk_type_mismatch_items(rows), limit), "severity": "warning"}
+
+
+def _column_ref(r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "table_schema": r["TABLE_SCHEMA"],
+        "table_name": r["TABLE_NAME"],
+        "column_name": r["COLUMN_NAME"],
+        "column_type": r.get("COLUMN_TYPE"),
+        "character_set": r.get("CHARACTER_SET_NAME"),
+        "collation": r.get("COLLATION_NAME"),
+    }
+
+
+def column_collation_drift_items(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Character columns whose collation differs from their table's default (pure)."""
+    out = []
+    for r in rows:
+        col, tab = r.get("COLLATION_NAME"), r.get("TABLE_COLLATION")
+        if col and tab and str(col).lower() != str(tab).lower():
+            out.append({**_column_ref(r), "table_collation": tab})
+    return out
+
+
+def utf8mb3_column_items(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Columns still on utf8 / utf8mb3 (pure)."""
+    return [
+        _column_ref(r)
+        for r in rows
+        if str(r.get("CHARACTER_SET_NAME") or "").lower() in _UTF8MB3_NAMES
+    ]
+
+
+def column_collation_sections(rows: Sequence[dict[str, Any]], limit: int) -> dict[str, Any]:
+    """The column_collation_drift and utf8mb3_columns sections (both info). Pure."""
+    return {
+        "column_collation_drift": {
+            **_section(column_collation_drift_items(rows), limit),
+            "severity": "info",
+        },
+        "utf8mb3_columns": {
+            **_section(utf8mb3_column_items(rows), limit),
+            "severity": "info",
+            "note": "utf8mb3 is deprecated; upgrade_check lists the same columns per schema "
+            "(rule upgrade_utf8mb3).",
+        },
+    }
+
+
+def fk_mismatch_findings(section: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """health_check finding from the fk_type_mismatch section. Pure."""
+    reason = _unavailable_reason(section)
+    if reason:
+        skipped.append(_skipped("schema_columns", reason))
+        return []
+    items = section.get("items") or []
+    if not items:
+        return []
+    shown = ", ".join(
+        f"{i['child']} -> {i['parent']} ({'/'.join(i['differences'])})" for i in items[:5]
+    )
+    return [
+        make_finding(
+            "fk_type_mismatch",
+            "warning",
+            "schema",
+            f"{section.get('count', len(items))} foreign key column(s) differ from the column they "
+            "reference",
+            f"{shown}.",
+            "Mismatched types or collations force implicit conversions, make join indexes "
+            "unusable and make FK changes fail. Align the child column with its parent through "
+            "a planned ALTER TABLE by the operator; schema_review lists every pair.",
+        )
+    ]
+
+
+# ---------------------------------------------------------------------------
+# schema_review: tablespace fragmentation and stale InnoDB statistics
+
+FRAGMENTATION_MIN_FREE_BYTES = GIB  # DATA_FREE at or above this ...
+FRAGMENTATION_MIN_FREE_PCT = 25.0  # ... and this share of DATA_LENGTH+INDEX_LENGTH+DATA_FREE
+STALE_STATS_AGE_DAYS = 30  # mysql.innodb_table_stats.last_update older than this ...
+STALE_STATS_ROWS_DIFF_PCT = 50.0  # ... and n_rows vs TABLE_ROWS differing by at least this
+
+
+PARTITION_COUNT_WARNING = 1024  # partitions per table; the hard engine limit is 8192
+PARTITION_HARD_LIMIT = 8192
+PARTITION_SKEW_PCT = 80.0  # one partition holding more than this share of the rows ...
+PARTITION_SKEW_MIN_PARTITIONS = 4  # ... in a table with at least this many partitions ...
+PARTITION_SKEW_MIN_ROWS = 1_000_000  # ... and at least this many rows in total
+
+
+def storage_thresholds() -> dict[str, Any]:
+    return {
+        "fragmentation_min_free_bytes": FRAGMENTATION_MIN_FREE_BYTES,
+        "fragmentation_min_free_pct": FRAGMENTATION_MIN_FREE_PCT,
+        "stale_stats_age_days": STALE_STATS_AGE_DAYS,
+        "stale_stats_rows_diff_pct": STALE_STATS_ROWS_DIFF_PCT,
+        "partition_count_warning": PARTITION_COUNT_WARNING,
+        "partition_skew_pct": PARTITION_SKEW_PCT,
+        "partition_skew_min_partitions": PARTITION_SKEW_MIN_PARTITIONS,
+        "partition_skew_min_rows": PARTITION_SKEW_MIN_ROWS,
+    }
+
+
+def _section(items: list[Any], limit: int) -> dict[str, Any]:
+    return {"count": len(items), "truncated": len(items) > limit, "items": items[:limit]}
+
+
+def fragmentation_items(
+    tables: Iterable[dict[str, Any]], file_per_table: set[str] | None
+) -> list[dict[str, Any]]:
+    """InnoDB tables whose free space inside the tablespace file is large (pure).
+
+    ``tables`` rows carry TABLE_SCHEMA, TABLE_NAME, ENGINE, DATA_LENGTH, INDEX_LENGTH and
+    DATA_FREE. ``file_per_table`` is the set of ``schema/table`` names that own a tablespace
+    file, or None when every InnoDB table is assumed to (innodb_file_per_table=ON fallback).
+    DATA_FREE of a shared tablespace is the whole space's free pages, so those are skipped.
+    """
+    out = []
+    for r in tables:
+        if str(r.get("ENGINE") or "").lower() != "innodb":
+            continue
+        name = f"{r['TABLE_SCHEMA']}/{r['TABLE_NAME']}"
+        if file_per_table is not None and name not in file_per_table:
+            continue
+        data = int(_to_float(r.get("DATA_LENGTH")) or 0)
+        index = int(_to_float(r.get("INDEX_LENGTH")) or 0)
+        free = int(_to_float(r.get("DATA_FREE")) or 0)
+        total = data + index + free
+        pct = round(100.0 * free / total, 1) if total else 0.0
+        if free >= FRAGMENTATION_MIN_FREE_BYTES and pct >= FRAGMENTATION_MIN_FREE_PCT:
+            out.append(
+                {
+                    "table_schema": r["TABLE_SCHEMA"],
+                    "table_name": r["TABLE_NAME"],
+                    "data_bytes": data,
+                    "index_bytes": index,
+                    "data_free_bytes": free,
+                    "free_pct": pct,
+                    "reclaimable_bytes": free,
+                    "note": "OPTIMIZE TABLE or ALTER TABLE ... FORCE rebuilds the table and "
+                    "returns the space; whether and when is the operator's choice (it copies "
+                    "the table and can block or slow writes).",
+                }
+            )
+    return sorted(out, key=lambda i: -i["data_free_bytes"])
+
+
+def stale_stats_items(
+    tables: Iterable[dict[str, Any]],
+    stats: Iterable[dict[str, Any]],
+    persistent_on: bool,
+    now: Any,
+) -> list[dict[str, Any]]:
+    """InnoDB tables with old or absent persistent statistics (pure).
+
+    ``tables`` rows: TABLE_SCHEMA, TABLE_NAME, ENGINE, TABLE_ROWS. ``stats`` rows are
+    mysql.innodb_table_stats: database_name, table_name, last_update (datetime), n_rows.
+    ``now`` is the server's NOW().
+    """
+    by_name = {(r["database_name"], r["table_name"]): r for r in stats}
+    out = []
+    for r in tables:
+        if str(r.get("ENGINE") or "").lower() != "innodb":
+            continue
+        key = (r["TABLE_SCHEMA"], r["TABLE_NAME"])
+        base = {"table_schema": key[0], "table_name": key[1]}
+        stat = by_name.get(key)
+        if stat is None:
+            if persistent_on:
+                out.append(
+                    {
+                        **base,
+                        "reason": "missing_from_innodb_table_stats",
+                        "detail": "innodb_stats_persistent is ON but the table has no row in "
+                        "mysql.innodb_table_stats; statistics were never persisted.",
+                    }
+                )
+            continue
+        last = stat.get("last_update")
+        if not hasattr(last, "year") or not hasattr(now, "year"):
+            continue
+        age_days = (now - last).total_seconds() / 86400
+        persisted = int(_to_float(stat.get("n_rows")) or 0)
+        current = int(_to_float(r.get("TABLE_ROWS")) or 0)
+        diff = 100.0 * abs(current - persisted) / max(persisted, current, 1)
+        if age_days > STALE_STATS_AGE_DAYS and diff >= STALE_STATS_ROWS_DIFF_PCT:
+            out.append(
+                {
+                    **base,
+                    "reason": "stale_statistics",
+                    "last_update": str(last),
+                    "age_days": int(age_days),
+                    "stats_n_rows": persisted,
+                    "table_rows_estimate": current,
+                    "rows_diff_pct": round(diff, 1),
+                    "detail": "Persistent statistics are old and far from the current row "
+                    "estimate; ANALYZE TABLE refreshes them (operator's choice).",
+                }
+            )
+    return out
+
+
+def review_storage(
+    tables: Sequence[dict[str, Any]],
+    file_per_table: set[str] | None,
+    fragmentation_note: str | None,
+    stats: Sequence[dict[str, Any]] | None,
+    stats_reason: str | None,
+    persistent_on: bool,
+    now: Any,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """The two storage sections of schema_review. Pure.
+
+    ``stats`` None means mysql.innodb_table_stats could not be read (``stats_reason`` says why).
+    ``file_per_table`` None means "assume every InnoDB table has its own file".
+    """
+    frag: dict[str, Any] = {
+        **_section(fragmentation_items(tables, file_per_table), limit),
+        "available": True,
+        "thresholds": {
+            "min_free_bytes": FRAGMENTATION_MIN_FREE_BYTES,
+            "min_free_pct": FRAGMENTATION_MIN_FREE_PCT,
+        },
+    }
+    if fragmentation_note:
+        frag["note"] = fragmentation_note
+    if stats is None:
+        stale: dict[str, Any] = {"available": False, "reason": stats_reason or "unavailable"}
+    else:
+        stale = {
+            **_section(stale_stats_items(tables, stats, persistent_on, now), limit),
+            "available": True,
+            "thresholds": {
+                "age_days": STALE_STATS_AGE_DAYS,
+                "rows_diff_pct": STALE_STATS_ROWS_DIFF_PCT,
+            },
+        }
+    return {"tablespace_fragmentation": frag, "stale_statistics": stale}
+
+
+def _partition_item(
+    schema: str, table: str, method: str, issue: str, severity: str, detail: str, **extra: Any
+) -> dict[str, Any]:
+    return {
+        "table_schema": schema,
+        "table_name": table,
+        "method": method,
+        "issue": issue,
+        "severity": severity,
+        "detail": detail,
+        **extra,
+    }
+
+
+def partition_items(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Partitioning design findings from information_schema.PARTITIONS rows (pure).
+
+    Rows carry TABLE_SCHEMA, TABLE_NAME, PARTITION_NAME, SUBPARTITION_NAME, PARTITION_METHOD,
+    PARTITION_ORDINAL_POSITION, PARTITION_DESCRIPTION and TABLE_ROWS. HASH/KEY are only checked
+    for the partition count. DDL in ``detail`` is a suggestion, never executed.
+    """
+    tables: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in rows:
+        method = str(r.get("PARTITION_METHOD") or "").upper()
+        name = r.get("PARTITION_NAME")
+        if not method or name is None:
+            continue
+        key = (str(r.get("TABLE_SCHEMA")), str(r.get("TABLE_NAME")))
+        entry = tables.setdefault(key, {"method": method, "parts": {}})
+        part = entry["parts"].setdefault(
+            str(name),
+            {
+                "pos": _to_float(r.get("PARTITION_ORDINAL_POSITION")) or 0,
+                "desc": r.get("PARTITION_DESCRIPTION"),
+                "rows": 0.0,
+            },
+        )
+        part["rows"] += _to_float(r.get("TABLE_ROWS")) or 0.0  # subpartitions add up
+    out: list[dict[str, Any]] = []
+    for (schema, table), entry in sorted(tables.items()):
+        method, parts = entry["method"], entry["parts"]
+        n = len(parts)
+        if method.startswith("RANGE"):
+            last = max(parts.items(), key=lambda kv: kv[1]["pos"])
+            bound = str(last[1]["desc"] if last[1]["desc"] is not None else "")
+            if not all(x.strip().strip("`'\"").upper() == "MAXVALUE" for x in bound.split(",")):
+                out.append(
+                    _partition_item(
+                        schema,
+                        table,
+                        method,
+                        "range_without_maxvalue",
+                        "warning",
+                        f"Last partition `{last[0]}` ends at {bound}; an INSERT above it fails "
+                        "with error 1526 (Table has no partition for value). Add a catch-all, "
+                        "for example (comment only): ALTER TABLE ... REORGANIZE PARTITION or "
+                        "ADD PARTITION (PARTITION pmax VALUES LESS THAN (MAXVALUE)).",
+                        last_bound=bound,
+                        last_partition=last[0],
+                        partitions=n,
+                    )
+                )
+        elif method.startswith("LIST"):
+            if not any(str(p["desc"]).strip().upper() == "DEFAULT" for p in parts.values()):
+                out.append(
+                    _partition_item(
+                        schema,
+                        table,
+                        method,
+                        "list_without_catch_all",
+                        "info",
+                        "No catch-all: a value not listed in any partition makes the INSERT fail "
+                        "with error 1526. MySQL has no DEFAULT list partition (MariaDB 10.2+ "
+                        "does); make sure the application only writes listed values.",
+                        partitions=n,
+                    )
+                )
+        if n > PARTITION_COUNT_WARNING:
+            out.append(
+                _partition_item(
+                    schema,
+                    table,
+                    method,
+                    "too_many_partitions",
+                    "warning",
+                    f"{n} partitions (warning above {PARTITION_COUNT_WARNING}, hard limit "
+                    f"{PARTITION_HARD_LIMIT}): every open table keeps per-partition handler "
+                    "state and DDL gets slow. Use coarser partitions or drop old ones.",
+                    partitions=n,
+                )
+            )
+        total = sum(p["rows"] for p in parts.values())
+        if n >= PARTITION_SKEW_MIN_PARTITIONS and total >= PARTITION_SKEW_MIN_ROWS:
+            big_name, big = max(parts.items(), key=lambda kv: kv[1]["rows"])
+            pct = round(100.0 * big["rows"] / total, 1)
+            if pct > PARTITION_SKEW_PCT:
+                out.append(
+                    _partition_item(
+                        schema,
+                        table,
+                        method,
+                        "partition_skew",
+                        "info",
+                        f"Partition `{big_name}` holds {pct}% of about {int(total)} rows over "
+                        f"{n} partitions, so partition pruning helps little. Revisit the "
+                        "partitioning key or boundaries.",
+                        partition=big_name,
+                        share_pct=pct,
+                        partitions=n,
+                        rows=int(total),
+                    )
+                )
+    return out
+
+
+def review_partitions(rows: Sequence[dict[str, Any]], limit: int = 200) -> dict[str, Any]:
+    return {
+        **_section(partition_items(rows), limit),
+        "available": True,
+        "thresholds": {
+            "count_warning": PARTITION_COUNT_WARNING,
+            "skew_pct": PARTITION_SKEW_PCT,
+            "skew_min_partitions": PARTITION_SKEW_MIN_PARTITIONS,
+            "skew_min_rows": PARTITION_SKEW_MIN_ROWS,
+        },
+    }

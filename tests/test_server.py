@@ -44,6 +44,8 @@ EXPECTED = {
     "session_detail",
     "table_detail",
     "list_targets",
+    "fleet_overview",
+    "config_drift",
     "upgrade_check",
     "client_activity",
 }
@@ -54,7 +56,7 @@ async def test_tools_registered_read_only():
         listed = await client.list_tools()
     names = {t.name for t in listed}
     assert names == EXPECTED
-    assert len(listed) == len(EXPECTED) == 35
+    assert len(listed) == len(EXPECTED) == 37
     for t in listed:
         assert (
             t.annotations is not None and getattr(t.annotations, "read_only_hint", None) is True
@@ -270,12 +272,15 @@ def test_enable_list_instructions_only_name_kept_tools(restore_tools):
     assert "lock_waits" in text and "top_queries" not in text and "Storage:" not in text
 
 
-async def test_every_tool_but_list_targets_takes_target():
+MULTI_TARGET_TOOLS = {"list_targets", "fleet_overview", "config_drift"}  # span targets themselves
+
+
+async def test_every_tool_but_multi_target_ones_takes_target():
     async with Client(mcp) as client:
         listed = await client.list_tools()
     for t in listed:
         props = t.input_schema.get("properties", {})
-        if t.name == "list_targets":
+        if t.name in MULTI_TARGET_TOOLS:
             assert "target" not in props
         else:
             assert "target" in props, t.name

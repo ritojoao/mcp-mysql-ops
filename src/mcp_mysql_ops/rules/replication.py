@@ -1,0 +1,647 @@
+"""Advisor rules: replication. Pure functions; no I/O."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ._core import (
+    _SKIP,
+    GIB,
+    Finding,
+    Rule,
+    _Ctx,
+    _is_on,
+    _mib,
+    _skipped,
+    _to_float,
+    _unavailable_reason,
+    make_finding,
+)
+
+# ---------------------------------------------------------------------------
+# Replication and HA topology rules. Pure functions over (variables, role, ServerInfo): they run
+# only when the caller knows the role ({"replica": bool|None, "source": bool|None}).
+
+WRITE_HEAVY_PER_S = 100.0  # Com_insert+update+delete+replace per second of uptime
+_WRITE_COUNTERS = ("Com_insert", "Com_update", "Com_delete", "Com_replace")
+
+
+def role_from_replication(rep: Any, variables: dict[str, Any]) -> dict[str, Any]:
+    """Derive the role from a replication_status result. ``None`` means "could not be read"."""
+    role: dict[str, Any] = {"replica": None, "source": None}
+    if not isinstance(rep, dict):
+        return role
+    replica = rep.get("replica")
+    if isinstance(replica, dict) and "is_replica" in replica:
+        role["replica"] = bool(replica["is_replica"])
+    log_bin = variables.get("log_bin")
+    if log_bin is not None and not _is_on(log_bin):
+        role["source"] = False
+    else:
+        hosts = rep.get("connected_replicas")
+        if isinstance(hosts, dict) and "replicas" in hosts and log_bin is not None:
+            role["source"] = bool(hosts["replicas"])
+    return role
+
+
+def _first_var(c: _Ctx, *names: str) -> tuple[str, Any] | None:
+    for n in names:
+        if c.has(n):
+            return n, c.v[n]
+    return None
+
+
+def _role_is(c: _Ctx, which: str) -> bool | None:
+    """True/False when the role is known, None when it was not detected."""
+    return None if c.role is None else c.role.get(which)
+
+
+def _replica_read_only(c: _Ctx) -> Any:
+    known = _role_is(c, "replica")
+    if known is None or not c.has("read_only"):
+        return _SKIP
+    if not known:
+        return None
+    mariadb = c.info.flavor == "mariadb"
+    if not c.on("read_only"):
+        off = "read_only"
+    elif not mariadb and c.has("super_read_only") and not c.on("super_read_only"):
+        off = "super_read_only"
+    else:
+        return None
+    detail = (
+        f"This server is a replica and {off} is OFF: an application or an administrator "
+        "can write to it and make it diverge from the source, which breaks replication or "
+        "silently corrupts failover."
+    )
+    if off == "read_only" and not mariadb:
+        detail += " Both read_only and super_read_only should be ON on a MySQL replica."
+    return make_finding(
+        "replica_not_read_only",
+        "warning",
+        "replication",
+        f"Replica has {off} OFF",
+        detail,
+        "Set read_only = ON"
+        + ("" if mariadb else " and super_read_only = ON")
+        + " on replicas (SET PERSIST or the config file); promote by turning them OFF.",
+    )
+
+
+def _replica_relay_log_recovery(c: _Ctx) -> Any:
+    known = _role_is(c, "replica")
+    if known is None or not c.has("relay_log_recovery"):
+        return _SKIP
+    if not known or c.on("relay_log_recovery"):
+        return None
+    return make_finding(
+        "replica_relay_log_recovery_off",
+        "warning",
+        "replication",
+        "Replica is not crash-safe (relay_log_recovery is OFF)",
+        "After a crash the replica reuses relay logs that may be incomplete or corrupt, which can "
+        "duplicate or skip transactions unless GTID auto-positioning is in use.",
+        "Set relay_log_recovery = ON (needs a restart on most versions) on every replica.",
+    )
+
+
+def _binlog_format_row(c: _Ctx) -> Any:
+    replica, source = _role_is(c, "replica"), _role_is(c, "source")
+    if (replica is None and source is None) or not c.has("log_bin", "binlog_format"):
+        return _SKIP
+    if not (replica or source) or not c.on("log_bin"):
+        return None
+    fmt = str(c.v["binlog_format"]).upper()
+    if fmt == "ROW":
+        return None
+    return make_finding(
+        "binlog_format_not_row",
+        "warning",
+        "replication",
+        f"binlog_format is {fmt} on a replicating server",
+        f"binlog_format = {fmt}: non-deterministic statements (UUID(), LIMIT without ORDER BY, "
+        "triggers, user variables) can make replicas diverge, and statement-based events need "
+        "stronger locking on the source.",
+        "Use binlog_format = ROW (the MySQL 8 default; MariaDB defaults to MIXED).",
+    )
+
+
+def _gtid_mode(c: _Ctx) -> Any:
+    replica, source = _role_is(c, "replica"), _role_is(c, "source")
+    if (replica is None and source is None) or c.info.flavor == "mariadb":
+        return _SKIP  # MariaDB GTIDs are always available (see gtid_strict_mode)
+    if not c.has("gtid_mode"):
+        return _SKIP
+    if not (replica or source) or str(c.v["gtid_mode"]).upper() == "ON":
+        return None
+    return make_finding(
+        "gtid_mode_not_on",
+        "info",
+        "replication",
+        f"gtid_mode is {c.v['gtid_mode']} while replicating",
+        "Without GTIDs, failover and re-pointing a replica depend on file/position coordinates, "
+        "which are easy to get wrong and are not portable between servers.",
+        "Plan a move to gtid_mode = ON with enforce_gtid_consistency = ON (online procedure, "
+        "one step at a time).",
+    )
+
+
+def _log_replica_updates(c: _Ctx) -> Any:
+    known = _role_is(c, "replica")
+    var = _first_var(c, "log_replica_updates", "log_slave_updates")
+    if known is None or var is None or not c.has("log_bin"):
+        return _SKIP
+    if not known or not c.on("log_bin") or _is_on(var[1]):
+        return None
+    return make_finding(
+        "replica_log_updates_off",
+        "info",
+        "replication",
+        f"Replica does not log replicated changes ({var[0]} is OFF)",
+        "Replicated transactions are not written to this replica's own binary log, so it cannot "
+        "feed chained replicas, be promoted without a rebuild of its replicas, or be backed up "
+        "for point-in-time recovery of replicated data.",
+        f"Set {var[0]} = ON if this replica has replicas or may be promoted.",
+    )
+
+
+def _replica_preserve_commit_order(c: _Ctx) -> Any:
+    known = _role_is(c, "replica")
+    workers = _first_var(c, "replica_parallel_workers", "slave_parallel_workers")
+    order = _first_var(c, "replica_preserve_commit_order", "slave_preserve_commit_order")
+    if known is None or c.info.flavor == "mariadb" or workers is None or order is None:
+        return _SKIP
+    if not known or (_to_float(workers[1]) or 0) <= 1 or _is_on(order[1]):
+        return None
+    return make_finding(
+        "replica_parallel_without_commit_order",
+        "warning",
+        "replication",
+        f"{workers[0]} > 1 with {order[0]} OFF",
+        f"{workers[0]} = {workers[1]} but transactions may commit out of order on the replica: "
+        "readers can see states the source never had, and a crash can leave gaps "
+        "(especially without GTID auto-positioning).",
+        f"Set {order[0]} = ON (requires log_bin and log_replica_updates / log_slave_updates ON), "
+        "or accept the gap risk knowingly.",
+    )
+
+
+def _binlog_row_image(c: _Ctx) -> Any:
+    known = _role_is(c, "source")
+    if known is None or not c.has("binlog_row_image", "log_bin"):
+        return _SKIP
+    counters = [c.status.get(k) for k in _WRITE_COUNTERS]
+    uptime = _to_float(c.status.get("Uptime"))
+    if not uptime or all(v is None for v in counters):
+        return _SKIP
+    if not known or not c.on("log_bin") or str(c.v["binlog_row_image"]).upper() != "FULL":
+        return None
+    per_s = sum(_to_float(v) or 0.0 for v in counters) / uptime
+    if per_s < WRITE_HEAVY_PER_S:
+        return None
+    return make_finding(
+        "binlog_row_image_full",
+        "info",
+        "replication",
+        "binlog_row_image is FULL on a write-heavy source",
+        f"About {per_s:.0f} write statements per second with full before/after row images: "
+        "binary log volume and replica I/O are larger than needed.",
+        "Consider binlog_row_image = MINIMAL (or NOBLOB) if every replicated table has a primary "
+        "key and no tool reads full images from the binlog.",
+    )
+
+
+REPLICATION_RULES: tuple[tuple[str, Rule], ...] = (
+    ("replica_not_read_only", _replica_read_only),
+    ("replica_relay_log_recovery_off", _replica_relay_log_recovery),
+    ("binlog_format_not_row", _binlog_format_row),
+    ("gtid_mode_not_on", _gtid_mode),
+    ("replica_log_updates_off", _log_replica_updates),
+    ("replica_parallel_without_commit_order", _replica_preserve_commit_order),
+    ("binlog_row_image_full", _binlog_row_image),
+)
+
+
+HEARTBEAT_CRITICAL_FACTOR = 10
+HEARTBEAT_DISAGREE_SECONDS = 60
+
+
+def heartbeat_findings(rep: dict[str, Any], warn_seconds: float = 30.0) -> list[Finding]:
+    """Heartbeat-table lag per source server_id, plus a check against Seconds_Behind_Source."""
+    hb = rep.get("heartbeat")
+    if not isinstance(hb, dict):
+        return []
+    out: list[Finding] = []
+    lags: list[float] = []
+    for row in hb.get("rows") or []:
+        lag = _to_float(row.get("lag_seconds"))
+        if lag is None:
+            continue
+        lags.append(lag)
+        if lag <= warn_seconds:
+            continue
+        critical_at = warn_seconds * HEARTBEAT_CRITICAL_FACTOR
+        out.append(
+            make_finding(
+                "heartbeat_lag",
+                "critical" if lag > critical_at else "warning",
+                "replication",
+                f"Heartbeat lag from server_id {row.get('server_id')}",
+                f"{hb.get('table')}: newest heartbeat is {lag:.1f}s old "
+                f"(warn above {warn_seconds:g}s, critical above {critical_at:g}s).",
+                "Either this replica is behind, or pt-heartbeat stopped updating the source. "
+                "Check that the pt-heartbeat process runs on the source before blaming apply "
+                "speed.",
+            )
+        )
+    replica = rep.get("replica")
+    channels = replica.get("channels") if isinstance(replica, dict) else None
+    if lags:
+        worst = max(lags)
+        for ch in channels or []:
+            behind = _to_float(ch.get("lag_seconds"))
+            if behind is None or abs(worst - behind) <= HEARTBEAT_DISAGREE_SECONDS:
+                continue
+            name = ch.get("channel") or ""
+            out.append(
+                make_finding(
+                    "heartbeat_lag_mismatch",
+                    "warning",
+                    "replication",
+                    "Heartbeat lag and Seconds_Behind_Source disagree"
+                    + (f" on channel '{name}'" if name else ""),
+                    f"Seconds_Behind_Source = {behind:g}s, heartbeat table = {worst:.1f}s "
+                    f"(more than {HEARTBEAT_DISAGREE_SECONDS}s apart).",
+                    "Trust the heartbeat: Seconds_Behind_Source is unreliable on chained, idle "
+                    "or multi-threaded replicas. Also confirm pt-heartbeat is running.",
+                )
+            )
+    return out
+
+
+def _replication_findings(
+    rep: dict[str, Any], skipped: list[dict[str, str]], heartbeat_warn: float = 30.0
+) -> list[Finding]:
+    out: list[Finding] = []
+    for section in ("replica", "binlog", "appliers", "binlog_files"):
+        value = rep.get(section)
+        reason = _unavailable_reason(value)
+        if reason and not (isinstance(value, dict) and value.get("log_bin") is False):
+            skipped.append(_skipped(f"replication.{section}", reason))
+    for key, msg in (rep.get("errors") or {}).items():
+        skipped.append(_skipped(f"replication.{key}", msg))
+    out += binlog_findings(rep)
+    out += heartbeat_findings(rep, heartbeat_warn)
+    replica = rep.get("replica")
+    if not isinstance(replica, dict) or _unavailable_reason(replica):
+        return out
+    for ch in replica.get("channels") or []:
+        name = ch.get("Channel_Name") or ch.get("Connection_name") or ""
+        label = f"channel '{name}'" if name else "replica"
+        health = ch.get("health")
+        if health == "broken":
+            out.append(
+                make_finding(
+                    "replication_broken",
+                    "critical",
+                    "replication",
+                    f"Replication {label} is broken",
+                    f"IO thread: {ch.get('Replica_IO_Running')}, SQL thread: "
+                    f"{ch.get('Replica_SQL_Running')}.",
+                    "Read Last_IO_Error / Last_SQL_Error in replication_status and fix the cause "
+                    "before restarting the threads.",
+                )
+            )
+        elif health == "connecting":
+            out.append(
+                make_finding(
+                    "replication_connecting",
+                    "warning",
+                    "replication",
+                    f"Replication {label} is still connecting to the source",
+                    "The IO thread is in state Connecting.",
+                    "Check network, credentials and the source host/port.",
+                )
+            )
+        lag = ch.get("lag_seconds")
+        if lag is not None and lag > 60:
+            out.append(
+                make_finding(
+                    "replication_lag",
+                    "critical" if lag > 600 else "warning",
+                    "replication",
+                    f"Replication lag on {label}",
+                    f"Seconds_Behind_Source = {lag}.",
+                    "Look for long transactions on the source, single-threaded apply and slow "
+                    "disks on the replica.",
+                )
+            )
+        for kind, thread in (("io", "IO"), ("sql", "SQL")):
+            errno = ch.get(f"Last_{thread}_Errno")
+            text = ch.get(f"Last_{thread}_Error")
+            if text or (errno not in (None, "", 0, "0")):
+                out.append(
+                    make_finding(
+                        f"replication_{kind}_error",
+                        "critical",
+                        "replication",
+                        f"Replication {thread} error on {label}",
+                        f"Last_{thread}_Errno = {errno}: {str(text)[:300]}",
+                        "Fix the error shown; do not skip transactions without checking drift.",
+                    )
+                )
+    out += _applier_findings(rep.get("appliers"))
+    out += _errant_gtid_findings(rep.get("gtid"))
+    return out
+
+
+def _errant_gtid_findings(gtid: Any) -> list[Finding]:
+    """Warning per errant GTID source on a replica; advice is text only, nothing is executed."""
+    if not isinstance(gtid, dict) or not gtid.get("applicable") or not gtid.get("errant"):
+        return []
+    out: list[Finding] = []
+    for e in gtid["errant"]:
+        if "uuid" in e:  # MySQL
+            why = _ERRANT_WHY.get(e.get("reason"), "do not come from a source")
+            who = f"uuid {e['uuid']}"
+            detail = (
+                f"{e['count']} transaction(s) under {who} (intervals {e.get('intervals')}) are "
+                f"in gtid_executed but {why}."
+            )
+        else:  # MariaDB
+            who = f"domain {e.get('domain_id')} server_id {e.get('server_id')}"
+            detail = (
+                f"gtid_binlog_pos reaches sequence {e.get('last_seq')} for {who}, written by "
+                "this server itself, and gtid_slave_pos does not account for it."
+            )
+        out.append(
+            make_finding(
+                "errant_gtid",
+                "warning",
+                "replication",
+                f"Errant GTIDs on this replica: {who}",
+                detail,
+                "Writes reached this replica directly. If it must stay a replica, inject empty "
+                "transactions with these GTIDs on the source (SET GTID_NEXT, BEGIN, COMMIT) or "
+                "rebuild the replica from a fresh backup; otherwise a failover to it loses or "
+                "conflicts with data. Verify first with GTID_SUBTRACT on the source. This server "
+                "executes nothing.",
+            )
+        )
+    return out
+
+
+_ERRANT_WHY = {
+    "own_server_uuid": "were written on this replica itself",
+    "unknown_source_uuid": "match no replication source or retrieved set",
+}
+
+
+def _applier_findings(appliers: Any) -> list[Finding]:
+    out: list[Finding] = []
+    if not isinstance(appliers, dict) or _unavailable_reason(appliers):
+        return out
+    for ch in appliers.get("channels") or []:
+        name = ch.get("channel") or ""
+        label = f"channel '{name}'" if name else "default channel"
+        for w in ch.get("workers") or []:
+            errno = w.get("last_error_number")
+            text = w.get("last_error_message")
+            if text or (_to_float(errno) or 0) != 0:
+                out.append(
+                    make_finding(
+                        "replication_worker_error",
+                        "critical",
+                        "replication",
+                        f"Replication applier worker {w.get('worker_id')} failed on {label}",
+                        f"LAST_ERROR_NUMBER = {errno}: {str(text)[:300]} "
+                        f"(at {w.get('last_error_timestamp')}).",
+                        "Fix the error shown (see applying_transaction in replication_status); "
+                        "do not skip transactions without checking drift.",
+                    )
+                )
+        lag = _to_float(ch.get("lag_seconds"))
+        behind = bool(ch.get("applying")) or bool(
+            (ch.get("connection") or {}).get("queued_gtid_set")
+        )
+        if lag is not None and lag > 60 and behind:
+            out.append(
+                make_finding(
+                    "replication_applier_lag",
+                    "critical" if lag > 600 else "warning",
+                    "replication",
+                    f"Applier lag on {label}",
+                    f"The last applied transaction took {lag:.0f}s from original commit to end of "
+                    "apply and the channel still has transactions queued or in progress.",
+                    "Check worker parallelism (replica_parallel_workers), large transactions on "
+                    "the source and replica disk speed.",
+                )
+            )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Cluster (Group Replication / Galera)
+
+CLUSTER_MIN_MEMBERS = 3
+APPLIER_QUEUE_LIMIT = 100
+GALERA_FLOW_CONTROL_PAUSED = 0.1
+GALERA_RECV_QUEUE_AVG = 10.0
+
+
+def cluster_findings(cluster: dict[str, Any], skipped: list[dict[str, str]]) -> list[Finding]:
+    """Findings from tools.cluster_status. Pure."""
+    reason = _unavailable_reason(cluster)
+    if reason:
+        skipped.append(_skipped("cluster", reason))
+        return []
+    for key, msg in (cluster.get("errors") or {}).items():
+        skipped.append(_skipped(f"cluster.{key}", msg))
+    kind = cluster.get("type")
+    out: list[Finding] = []
+    if kind == "group_replication":
+        members = cluster.get("members") or []
+        for m in members:
+            state = str(m.get("state") or "").upper()
+            if state != "ONLINE":
+                label = f"{m.get('host')}:{m.get('port')}"
+                out.append(
+                    make_finding(
+                        "cluster_member_not_online",
+                        "warning" if state == "RECOVERING" else "critical",
+                        "cluster",
+                        "Group Replication member is not ONLINE",
+                        f"Member {label} is {state or 'in an unknown state'}.",
+                        "RECOVERING members are catching up; for UNREACHABLE, ERROR or OFFLINE "
+                        "check the member's error log and network.",
+                    )
+                )
+        if members and len(members) < CLUSTER_MIN_MEMBERS:
+            out.append(_few_members(len(members), "Group Replication"))
+        names = {m.get("id"): f"{m.get('host')}:{m.get('port')}" for m in members}
+        for st in cluster.get("stats") or []:
+            who = names.get(st.get("member_id")) or st.get("member_id") or "member"
+            for key, label in (
+                ("remote_applier_queue", "remote applier queue"),
+                ("transactions_in_queue", "certification queue"),
+            ):
+                depth = _to_float(st.get(key)) or 0
+                if depth > APPLIER_QUEUE_LIMIT:
+                    out.append(
+                        make_finding(
+                            "cluster_applier_queue",
+                            "warning",
+                            "cluster",
+                            "Group Replication queue is growing",
+                            f"{who}: {depth:.0f} transactions in the {label} "
+                            f"(limit {APPLIER_QUEUE_LIMIT}).",
+                            "The member applies slower than the group commits: check disk and "
+                            "replica_parallel_workers, and flow control settings.",
+                        )
+                    )
+    elif kind == "galera":
+        if str(cluster.get("cluster_status")) != "Primary":
+            out.append(
+                make_finding(
+                    "cluster_not_primary",
+                    "critical",
+                    "cluster",
+                    "Galera node is not in the Primary component",
+                    f"wsrep_cluster_status = {cluster.get('cluster_status')}: the node refuses "
+                    "queries when it has lost quorum.",
+                    "Check network between nodes; bootstrap only the node with the highest seqno.",
+                )
+            )
+        if cluster.get("ready") is False:
+            out.append(
+                make_finding(
+                    "cluster_not_ready",
+                    "critical",
+                    "cluster",
+                    "Galera node is not ready (wsrep_ready OFF)",
+                    "The node cannot accept queries (wsrep_ready = OFF, "
+                    f"state {cluster.get('local_state_comment')}).",
+                    "Wait for the node to reach Synced, or check the Galera log for the cause.",
+                )
+            )
+        size = _to_float(cluster.get("cluster_size"))
+        if size is not None and 0 < size < CLUSTER_MIN_MEMBERS:
+            out.append(_few_members(int(size), "Galera"))
+        paused = _to_float(cluster.get("flow_control_paused"))
+        if paused is not None and paused > GALERA_FLOW_CONTROL_PAUSED:
+            out.append(
+                make_finding(
+                    "cluster_flow_control",
+                    "warning",
+                    "cluster",
+                    "Galera flow control is pausing writes",
+                    f"wsrep_flow_control_paused = {paused:.2f} (threshold "
+                    f"{GALERA_FLOW_CONTROL_PAUSED:g}): the cluster spent that fraction of time "
+                    "paused by a slow node.",
+                    "Find the slowest node (wsrep_local_recv_queue_avg) and raise "
+                    "wsrep_slave_threads or fix its disk.",
+                )
+            )
+        recv = _to_float(cluster.get("local_recv_queue_avg"))
+        if recv is not None and recv > GALERA_RECV_QUEUE_AVG:
+            out.append(
+                make_finding(
+                    "cluster_recv_queue",
+                    "warning",
+                    "cluster",
+                    "Galera receive queue is long",
+                    f"wsrep_local_recv_queue_avg = {recv:.1f} (threshold "
+                    f"{GALERA_RECV_QUEUE_AVG:g}): this node applies writesets slower than it "
+                    "receives them.",
+                    "Raise wsrep_slave_threads and check disk latency on this node.",
+                )
+            )
+    return out
+
+
+def _few_members(count: int, what: str) -> Finding:
+    return make_finding(
+        "cluster_few_members",
+        "warning",
+        "cluster",
+        f"{what} has fewer than {CLUSTER_MIN_MEMBERS} members",
+        f"Only {count} member(s): the group cannot lose a node and keep quorum.",
+        f"Run at least {CLUSTER_MIN_MEMBERS} members (an odd number) for fault tolerance.",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Binary log disk usage
+
+BINLOG_TOTAL_BYTES_LIMIT = 50 * GIB
+BINLOG_VS_BUFFER_POOL = 2.0
+BINLOG_VS_BUFFER_POOL_FLOOR = 10 * GIB  # a tiny buffer pool must not make small logs "large"
+BINLOG_FILE_COUNT_LIMIT = 1000
+
+
+def _retention_seconds(variables: dict[str, Any]) -> float | None:
+    """Binlog retention in seconds; None when unknown, 0 when logs are never purged."""
+    seconds = _to_float(variables.get("binlog_expire_logs_seconds"))
+    days = _to_float(variables.get("expire_logs_days"))
+    if seconds is None and days is None:
+        return None
+    return seconds if seconds else (days or 0.0) * 86400
+
+
+def binlog_findings(rep: dict[str, Any]) -> list[Finding]:
+    """Binlog size, file count and retention-vs-lag findings from replication_status. Pure."""
+    bf = rep.get("binlog_files")
+    if not isinstance(bf, dict) or bf.get("available") is not True:
+        return []
+    out: list[Finding] = []
+    variables = rep.get("variables") or {}
+    total = _to_float(bf.get("total_bytes")) or 0.0
+    count = int(_to_float(bf.get("count")) or 0)
+    pool = _to_float(variables.get("innodb_buffer_pool_size"))
+    reason = None
+    if total > BINLOG_TOTAL_BYTES_LIMIT:
+        reason = f"above {BINLOG_TOTAL_BYTES_LIMIT // GIB} GiB"
+    elif pool and total > BINLOG_VS_BUFFER_POOL * pool and total > BINLOG_VS_BUFFER_POOL_FLOOR:
+        reason = f"more than {BINLOG_VS_BUFFER_POOL:g}x innodb_buffer_pool_size"
+    if reason:
+        out.append(
+            make_finding(
+                "binlog_disk_usage",
+                "warning",
+                "storage",
+                "Binary logs use a lot of disk",
+                f"{count} binlog file(s) hold {_mib(total)} ({reason}).",
+                "Lower binlog_expire_logs_seconds, or find the replica or backup that needs the "
+                "old files; PURGE BINARY LOGS only after checking replicas have read them.",
+            )
+        )
+    if count > BINLOG_FILE_COUNT_LIMIT:
+        out.append(
+            make_finding(
+                "binlog_file_count",
+                "warning",
+                "storage",
+                "Very many binary log files",
+                f"{count} binlog files (limit {BINLOG_FILE_COUNT_LIMIT}).",
+                "Raise max_binlog_size or shorten retention; many files slow SHOW BINARY LOGS "
+                "and purge.",
+            )
+        )
+    replicas = (rep.get("connected_replicas") or {}).get("replicas")
+    retention = _retention_seconds(variables)
+    channels = ((rep.get("replica") or {}).get("channels")) or []
+    lags = [v for c in channels if isinstance(c, dict) and (v := _to_float(c.get("lag_seconds")))]
+    if replicas and retention and lags and retention < 2 * max(lags):
+        out.append(
+            make_finding(
+                "binlog_retention_vs_lag",
+                "warning",
+                "replication",
+                "Binary log retention is short compared with replica lag",
+                f"Retention is {retention:.0f}s while the observed lag is {max(lags):.0f}s and "
+                f"{len(replicas)} replica(s) are connected: a replica can lose its position "
+                "when the source purges.",
+                "Keep retention well above the worst lag (several times larger).",
+            )
+        )
+    return out

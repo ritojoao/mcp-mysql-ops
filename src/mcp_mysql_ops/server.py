@@ -17,6 +17,7 @@ from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 
 from . import __version__, tools
 from .budget import response_budget_kb, trim_to_budget
+from .collectors import fleet
 from .db import ConfigError, Session, Settings, open_session
 
 log = logging.getLogger("mcp_mysql_ops")
@@ -148,6 +149,51 @@ def health_check(
     ddl_progress, deadlock, cluster, users, access, user_data_size, error_log, query_review,
     schema_columns, clients); the rest are skipped as 'not requested'."""
     return run(tools.health_check, target=target, min_severity=min_severity, sections=sections)
+
+
+@_tool
+def fleet_overview(
+    sections: list[str] | None = None,
+    min_severity: str = "warning",
+    max_findings_per_target: int = 5,
+) -> dict[str, Any]:
+    """health_check summary across every configured target (see list_targets), worst first.
+    Per target: name, endpoint (host:port, no user or password), version, overall,
+    counts_by_severity, the top max_findings_per_target findings at or above min_severity
+    (default warning) and elapsed_ms. A target that cannot be reached or does not finish in time
+    is status unreachable with an actionable hint and does not fail the call. At most 4 targets
+    run at once under the health_check time budget. sections works as in health_check. totals
+    count targets by overall (ok, warning, critical, unreachable)."""
+    settings = get_settings()
+    try:
+        out = fleet.fleet_overview(
+            settings,
+            sections,
+            min_severity,
+            max_findings_per_target,
+            mapper=map_error,
+        )
+        return trim_to_budget(out, response_budget_kb())
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@_tool
+def config_drift(targets: list[str] | None = None, pattern: str | None = None) -> dict[str, Any]:
+    """Global variables whose values differ between targets (default: all targets), with the
+    value per target; use it for a source against its replicas or between cluster members.
+    pattern is a SHOW GLOBAL VARIABLES LIKE pattern. Instance identity and volatile variables
+    (server_id, server_uuid, paths, GTID sets and the like) are ignored; read_only differences
+    on replicas are kind expected, the rest kind drift. Findings: warning for drift in
+    replication or durability variables (binlog_format, gtid_mode, sync_binlog, sql_mode,
+    character set and collation, isolation level, a replica max_allowed_packet below the source),
+    info for the others. An unreachable target is listed in skipped_checks."""
+    settings = get_settings()
+    try:
+        out = fleet.config_drift(settings, targets, pattern, mapper=map_error)
+        return trim_to_budget(out, response_budget_kb())
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @_tool
@@ -534,6 +580,9 @@ def triage_overview() -> str:
         "processlist or lock_waits (sessions and locks), long_transactions, "
         "replication_status, innodb_metrics, config_review, query_review, "
         "deadlock_analysis, access_check.\n"
+        "   With several targets (list_targets), call fleet_overview first to see which instance "
+        "is worst, then run the steps above with that target; config_drift compares variables "
+        "between a source and its replicas.\n"
         "3. Report: what is wrong, the evidence from the tool output, how sure you are, and "
         "what to check next.\n"
         f"{_note()}"
@@ -643,6 +692,8 @@ def tool_names() -> list[str]:
 TOOL_BLURBS: dict[str, str] = {
     "list_targets": "configured database targets (pass a name as the target argument)",
     "health_check": "ranked findings (critical/warning/info) over every area; start here",
+    "fleet_overview": "health summary of every configured target, worst first",
+    "config_drift": "global variables that differ between targets",
     "server_info": "version, flavor, uptime, key settings",
     "server_status": "global status counters",
     "variables": "configuration variables",
@@ -684,6 +735,8 @@ INSTRUCTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "list_targets",
             "health_check",
+            "fleet_overview",
+            "config_drift",
             "server_info",
             "server_status",
             "variables",

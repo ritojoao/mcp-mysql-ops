@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Round 13
+
+- `fleet_overview`: health_check summary for every configured target (worst first, at most 4
+  at once, time budget, unreachable targets reported with a hint instead of failing).
+- `config_drift`: global variables that differ between targets; identity/volatile variables are
+  ignored, read-only differences on replicas are `expected`, findings `config_drift_*`.
+- `advisor.py` split into the `rules/` subpackage (`status`, `config`, `replication`, `innodb`,
+  `schema`, `accounts`, `upgrade`, `queries`); `advisor` re-exports every name, no behaviour change.
+- Auto-increment exhaustion: skipped, already covered by `auto_increment_risks` (75% threshold).
+- Integration tests `tests/integration/test_round12_integration.py` (targets file, unknown target,
+  1045 mapping without retry, schema_review fk/utf8mb3, response budget, fleet/config_drift on a
+  replica). NOT RUN to completion: a first mysql:8.4 run lost the DB connection mid-run and free
+  space on C: then fell below the 5 GB preflight (3.5 GB), so the mysql:8.4 and mariadb:11.8
+  pass counts are pending.
+
 ### Round 12
 
 - Named multi-instance targets: `MYSQL_TARGETS_FILE` (JSON name to connection settings; inline `password` rejected; bad file exits 2), `Settings.for_target`, an optional `target` argument on every tool (`upgrade_check` renames its version argument to `target_version`, still accepting a version in `target`) and the new `list_targets` tool. An unknown target raises a `ToolError` listing the valid names.
