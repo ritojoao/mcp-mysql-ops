@@ -1,0 +1,16 @@
+name: Feature request
+description: A new tool, check or compatibility target
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Operational question this should answer
+      description: What do you want to know about the server, and when?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Idea
+      description: Remember the server is read-only; fixes are returned as text.

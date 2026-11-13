@@ -25,7 +25,7 @@ In scope:
 
 Out of scope:
 
-- Damage done by a monitoring account that was granted more than the minimal privileges listed in the README
+- Damage done by a monitoring account that was granted more than the minimal privileges listed in docs/configuration.md
   "Security model" section (the server reports this as `access_excess_privileges`).
 - Running HTTP on a non-loopback address with `--allow-unauthenticated`.
 - Vulnerabilities in MySQL, MariaDB or MCP clients themselves.

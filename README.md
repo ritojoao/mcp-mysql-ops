@@ -1,46 +1,98 @@
 # mcp-mysql-ops
 
-Read-only [MCP](https://modelcontextprotocol.io) server for MySQL and MariaDB operations and monitoring,
-built on [FastMCP](https://github.com/jlowin/fastmcp). It lets an assistant look at what a database server
-is doing (sessions, locks, slow statements, replication, storage, configuration) without being able to change it.
+**Ask your AI assistant what your MySQL or MariaDB server is doing, and let it look. It can't touch anything.**
 
-Supported servers: MySQL 5.7, 8.0, 8.4 and MariaDB 10.6+ (tested in CI against
-`mysql:5.7`, `mysql:8.0`, `mysql:8.4`, `mariadb:10.6`, `mariadb:11.4`, `mariadb:11.8`).
+[![CI](https://github.com/Riquinho/mcp-mysql-ops/actions/workflows/ci.yml/badge.svg)](https://github.com/Riquinho/mcp-mysql-ops/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![MySQL 5.7 | 8.0 | 8.4](https://img.shields.io/badge/MySQL-5.7%20%7C%208.0%20%7C%208.4-00758f)
+![MariaDB 10.6 | 11.4 | 11.8](https://img.shields.io/badge/MariaDB-10.6%20%7C%2011.4%20%7C%2011.8-003545)
 
-## Read-only guarantee
+A read-only [Model Context Protocol](https://modelcontextprotocol.io) server that turns Claude, Cursor or any
+MCP client into a database reliability assistant. 47 tools and 9 investigation prompts cover sessions, locks,
+slow statements, replication, failover, backup readiness, storage, configuration and upgrades, and every
+answer comes back as structured, ranked findings instead of a wall of `SHOW` output.
 
-Every tool is annotated `readOnlyHint`. No tool accepts free-form SQL, every session runs
-`SET SESSION TRANSACTION READ ONLY`, and a statement allow-list (`SELECT`, `SHOW`, `WITH`,
-`EXPLAIN FORMAT=JSON`) is enforced before anything reaches the cursor. The server never issues `KILL`,
-DDL or `SET GLOBAL`. Use a dedicated low-privilege account (below). Details:
-[docs/configuration.md](docs/configuration.md#security-model).
+An illustrative session (the shape is real, the numbers are made up):
 
-## Install
+```text
+You:     Why is the orders database slow since this morning?
+
+Claude:  [health_check] 2 critical, 3 warning.
+         [lock_waits] One session holds a metadata lock on `orders.order_items` for 41 min,
+                      blocking 18 sessions.
+         [long_transactions] Same thread: open transaction, history list length 2.1M.
+         [explain_finding] Verify with `session_detail`; the fix (a KILL or a commit
+                      from the application) is for you to decide: this server cannot do it.
+```
+
+## Why this exists
+
+Giving an LLM a SQL prompt on a production database is a risk most teams rightly refuse. Giving it nothing
+means a person copies `SHOW ENGINE INNODB STATUS` into a chat at 3 a.m. This server sits in the middle:
+
+- **It cannot change anything.** No free-form SQL, read-only sessions, a statement allow-list, no `KILL`,
+  no DDL, no `SET GLOBAL`. See [the safety model](#safety-model).
+- **It knows what a DBA looks at.** Tools are built around operational questions (who blocks whom, is the
+  replica safe to promote, is this ALTER online) and return findings with a severity, a way to verify and a
+  text-only fix.
+- **It degrades instead of failing.** A missing privilege or a disabled `performance_schema` consumer marks
+  that section unavailable with the reason; the rest of the report still arrives.
+- **It runs where your data is.** Local process over stdio or an authenticated HTTP endpoint. Nothing leaves
+  your network except what your MCP client sends to its model, and SQL literals are redacted by default.
+
+## What it covers
+
+| Area | Tools |
+|---|---|
+| **Triage** | `health_check` (ranked findings, ticket-ready Markdown, changes since last run), `fleet_overview`, `server_info`, `server_status`, `explain_finding` |
+| **Workload** | `processlist`, `top_queries`, `query_review`, `digest_detail`, `explain_digest`, `index_advice`, `workload_sample`, `status_sample`, `slow_log`, `account_workload`, `client_activity` |
+| **Locks and transactions** | `lock_waits`, `long_transactions`, `deadlock_analysis`, `session_detail`, `innodb_status`, `innodb_metrics`, `ddl_progress` |
+| **Replication and HA** | `replication_status`, `failover_readiness`, `cluster_status` (Group Replication, InnoDB Cluster, Galera), `binlog_events`, `backup_readiness` |
+| **Schema and capacity** | `table_sizes` (with days-to-full), `index_sizes`, `unused_indexes`, `schema_review`, `table_detail`, `ddl_advice`, `schema_diff`, `memory_usage`, `io_hotspots` |
+| **Configuration and upgrades** | `config_review`, `config_drift`, `variables`, `upgrade_check` (5.7 to 8.0, 8.0 to 8.4, 8.4 to 9.0), `perf_schema_readiness` |
+| **Security** | `access_check`, `users`, `list_targets` |
+
+Full reference with thresholds and managed-service notes: [docs/tools.md](docs/tools.md).
+
+### Investigation prompts
+
+Nine ready-made workflows that walk the assistant through the right tools in the right order, with no SQL in
+them: `triage_overview`, `slow_query_investigation`, `replication_lag`, `lock_contention`,
+`backup_and_capacity`, `security_audit`, `upgrade_readiness`, `failover_readiness`, `maintenance_window`.
+
+### Multi-server, managed services
+
+- Name several instances in `MYSQL_TARGETS_FILE`; every tool then takes a `target`, and `fleet_overview`
+  ranks the whole fleet, worst first. `config_drift` and `schema_diff` compare two targets.
+- Detects Amazon RDS/Aurora, Google Cloud SQL, Azure and other managed platforms and adjusts the checks to
+  what the platform allows.
+- Detects ProxySQL, MaxScale, MySQL Router and HAProxy in front of the server so client-host data is not
+  misread.
+- Accepted findings can be suppressed with a reason, and rule thresholds tuned, from a TOML or JSON file
+  ([details](docs/configuration.md#finding-suppression-and-thresholds)).
+
+## Quickstart
 
 Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/).
 
-```bash
-uvx mcp-mysql-ops --version                  # run without installing
-pipx install mcp-mysql-ops                   # or: pip install mcp-mysql-ops
-```
+**1. Create a monitoring account** (see [minimum privileges](#minimum-privileges)).
 
-From source:
+**2. Check it works** before wiring up a client:
 
 ```bash
-git clone https://github.com/Riquinho/mcp-mysql-ops && cd mcp-mysql-ops
-uv sync
-uv run mcp-mysql-ops                                          # stdio
-uv run mcp-mysql-ops --transport http --port 8000             # http://127.0.0.1:8000/mcp
-uv run mcp-mysql-ops --doctor                                 # pre-flight: connect, grants, TLS; exit 0/1
+MYSQL_HOST=127.0.0.1 MYSQL_USER=mcp_monitor MYSQL_PASSWORD_FILE=~/.secrets/mysql_pw \
+  uvx mcp-mysql-ops --doctor        # connects, checks grants and TLS; exit 0 or 1
 ```
 
-## Quickstart: client configuration
+**3. Add it to your client.** Claude Code:
 
-Put the password in a file and point `MYSQL_PASSWORD_FILE` at it. All variables are in
-[docs/configuration.md](docs/configuration.md#environment).
-
-Integration tests written but not yet run on both flavors are listed in
-[docs/VERIFICATION.md](docs/VERIFICATION.md).
+```bash
+claude mcp add mysql-ops \
+  -e MYSQL_HOST=127.0.0.1 -e MYSQL_USER=mcp_monitor \
+  -e MYSQL_PASSWORD_FILE=/home/me/.secrets/mysql_monitor_password \
+  -- uvx mcp-mysql-ops
+```
 
 Claude Desktop (`claude_desktop_config.json`):
 
@@ -61,31 +113,31 @@ Claude Desktop (`claude_desktop_config.json`):
 }
 ```
 
-Claude Code:
+**4. Ask.** "Run a health check." "Who is blocking whom?" "Is replica db2 safe to promote?" "Is it safe to
+add an index to `orders` during business hours?" "What would break if we upgrade to 8.4?"
 
-```bash
-claude mcp add mysql-ops \
-  -e MYSQL_HOST=127.0.0.1 -e MYSQL_USER=mcp_monitor \
-  -e MYSQL_PASSWORD_FILE=/home/me/.secrets/mysql_monitor_password \
-  -- uvx mcp-mysql-ops
-```
+Cursor, several instances, Windows and HTTP: [docs/clients.md](docs/clients.md). A non-loopback HTTP bind
+requires `MCP_AUTH_TOKEN` ([HTTP authentication](docs/configuration.md#http-authentication)). Every
+environment variable: [docs/configuration.md](docs/configuration.md#environment).
 
-Generic stdio client (any MCP client that starts a command):
+> The package is not on PyPI yet. Until it is, install from source:
+> `git clone https://github.com/Riquinho/mcp-mysql-ops && cd mcp-mysql-ops && uv sync && uv run mcp-mysql-ops --doctor`
 
-```bash
-MYSQL_HOST=127.0.0.1 MYSQL_USER=mcp_monitor MYSQL_PASSWORD_FILE=/run/secrets/mysql_pw \
-  MYSQL_TARGETS_FILE=/etc/mcp-mysql-ops/targets.json \
-  uvx mcp-mysql-ops
-```
+## Safety model
 
-Cursor, Claude Desktop with several instances and Windows notes: [docs/clients.md](docs/clients.md).
+| Layer | What it does |
+|---|---|
+| Tool surface | No tool accepts free-form SQL. Every tool is annotated `readOnlyHint`. |
+| Session | Every connection runs `SET SESSION TRANSACTION READ ONLY`. |
+| Statement guard | An allow-list (`SELECT`, `SHOW`, `WITH`, `EXPLAIN FORMAT=JSON`) runs before anything reaches the cursor. Side-effect and DoS functions inside a `SELECT` (`SLEEP`, `BENCHMARK`, `LOAD_FILE`, `GET_LOCK`, and others) are rejected. |
+| Account | A dedicated low-privilege user. `access_check` reports missing and excess privileges. |
+| Output | SQL literals are redacted by default (`MYSQL_REDACT_SQL`); passwords never appear in logs or errors; output size is budgeted. |
+| Transport | stdio by default; HTTP binds to loopback and needs a bearer token elsewhere. |
 
-`MYSQL_TARGETS_FILE` is optional and adds named instances (every tool then takes a `target`).
-`MYSQL_FINDINGS_FILE` is optional too: a TOML or JSON file that suppresses accepted findings (listed under `suppressed` with their reason) and overrides numeric rule thresholds ([details](docs/configuration.md#finding-suppression-and-thresholds)).
-For HTTP: `claude mcp add --transport http mysql-ops http://127.0.0.1:8000/mcp`; a non-loopback bind needs
-`MCP_AUTH_TOKEN` (see [HTTP authentication](docs/configuration.md#http-authentication)).
+Fixes are always text for a human operator. Details: [docs/configuration.md](docs/configuration.md#security-model),
+vulnerability reporting: [SECURITY.md](SECURITY.md).
 
-## Minimum privileges
+### Minimum privileges
 
 ```sql
 CREATE USER 'mcp_monitor'@'%' IDENTIFIED BY '<strong password>';
@@ -101,10 +153,25 @@ GRANT SELECT ON mysql.slow_log TO 'mcp_monitor'@'%';
 ```
 
 Missing privileges never break a call: the affected section comes back as
-`{"available": false, "reason": ...}` or under `skipped_checks`. `access_check` reports what is missing
-or excessive. More in [docs/configuration.md](docs/configuration.md#monitoring-account).
+`{"available": false, "reason": ...}` or under `skipped_checks`. More in
+[docs/configuration.md](docs/configuration.md#monitoring-account).
+
+## Quality and verification
+
+- **Real databases in CI.** The integration suite runs on `mysql:5.7`, `mysql:8.0`, `mysql:8.4`,
+  `mariadb:10.6`, `mariadb:11.4` and `mariadb:11.8`, with a GTID replica for the replication tools.
+- **Strict static checks.** `ruff`, `ruff format` and `mypy --strict` gate every change; unit tests run on
+  Python 3.10, 3.13 and 3.14; dependencies are audited and pinned in `uv.lock`; coverage has a floor.
+- **Stable output.** Result shapes are documented per tool in [docs/output-shapes.md](docs/output-shapes.md)
+  and covered by tests.
+- **Honest gaps.** What is written but not yet run on both flavors is listed in
+  [docs/VERIFICATION.md](docs/VERIFICATION.md). MySQL 5.7 and 8.0 are end of life; the server still supports
+  them and says so in `server_info`.
+- **Documented history.** Every change is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Tools
+
+Every tool, one line each. Long descriptions, safety notes, thresholds and managed-service behaviour are in [docs/tools.md](docs/tools.md).
 
 | Tool | What it returns |
 |---|---|
@@ -161,18 +228,36 @@ are in [docs/tools.md](docs/tools.md).
 
 ## Documentation
 
-- [docs/clients.md](docs/clients.md): MCP client configuration snippets (Claude Desktop, Claude Code, Cursor).
+- [docs/clients.md](docs/clients.md): client snippets (Claude Desktop, Claude Code, Cursor, HTTP).
 - [docs/tools.md](docs/tools.md): per-tool reference, safety notes, prompts.
-- [docs/output-shapes.md](docs/output-shapes.md): top-level result keys and types of every tool.
-- [docs/configuration.md](docs/configuration.md): environment variables, multiple instances, retries,
-  response budget, HTTP authentication, security model.
-- [SECURITY.md](SECURITY.md) and [CHANGELOG.md](CHANGELOG.md).
+- [docs/output-shapes.md](docs/output-shapes.md): result keys and types of every tool.
+- [docs/configuration.md](docs/configuration.md): environment, multiple instances, retries, response budget,
+  HTTP authentication, security model.
+- [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md).
 
-## Development
+## Professional services
+
+Running MySQL or MariaDB in production? Beyond the open-source server, consulting is available for:
+
+- database health, performance and capacity reviews;
+- upgrade planning (5.7 and 8.0 end of life, 8.4 LTS) and zero-downtime migrations;
+- replication, failover and backup strategy;
+- adopting AI-assisted database operations safely: read-only access, least privilege, audit trail;
+- custom MCP tools and integrations for your stack.
+
+Contact: open a [GitHub issue](https://github.com/Riquinho/mcp-mysql-ops/issues) with the label `consulting`.
+
+## Contributing
+
+Bug reports, test results from other versions or platforms, and pull requests are welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the dev loop and the read-only rules every change must keep.
+
+<details>
+<summary>Development quick reference</summary>
 
 ```bash
 uv sync
-uv run python -I -m pytest -q -m "not slow"   # fast path, all unit tests except the slow sweeps (about 20 s)
+uv run python -I -m pytest -q -m "not slow"   # fast path, about 20 s
 uv run python -I -m pytest -q                  # everything, as CI does (about 2.5 min); integration tests skip without MYSQL_TEST_HOST
 uv run ruff check . && uv run ruff format --check . && uv run mypy src
 DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh
@@ -180,41 +265,43 @@ DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh
 ```
 
 `scripts/test-docker.sh` starts throwaway `prova-mysql-ops-*` containers (with `--rm` and tmpfs data dirs),
-optionally a GTID replica, runs the whole suite, and removes the containers and network on exit, failure included.
-Set `DOCKER` to change the docker command (for example `DOCKER="wsl -d Ubuntu -e docker"`).
+optionally a GTID replica, runs the whole suite, and removes the containers and network on exit, failure
+included. Set `DOCKER` to change the docker command (for example `DOCKER="wsl -d Ubuntu -e docker"`).
 
 Footprint and safety, all checked before any container starts (exit code 3 on failure):
 
-- Disk preflight: free space on `FREE_PATH` (default `/c`) must be at least `MIN_FREE_GB` (default 3 when both mysql:8.4 and mariadb:11.8 are cached, else 5; `0` disables).
+- Disk preflight: free space on `FREE_PATH` (default `/c`) must be at least `MIN_FREE_GB` (default 3 when
+  both mysql:8.4 and mariadb:11.8 are cached, else 5; `0` disables).
 - Image preflight: the image must already be cached (`docker image inspect`); the script never pulls unless
-  `PULL_OK=1`. Only `mysql:8.4` and `mariadb:11.8` are supported images; any other tag (for example
-  `mysql:5.7`) is refused while uncached.
+  `PULL_OK=1`.
 - Every container runs with `--log-driver none`, `--tmpfs /var/lib/mysql` and `--tmpfs /tmp`.
-- On exit, after the containers and network are removed, only the anonymous volumes recorded from
-  `docker inspect` of the run's own containers are removed. There is never a global prune.
+- On exit only the anonymous volumes recorded from `docker inspect` of the run's own containers are removed.
+  There is never a global prune.
 
-### Releasing
+</details>
+
+<details>
+<summary>Releasing</summary>
 
 The version lives in one place, `src/mcp_mysql_ops/__init__.py` (hatch reads it; `mcp-mysql-ops --version`
-prints it). To release: update `__version__` and `CHANGELOG.md`, merge, then push a tag `vX.Y.Z` that matches
-the version. `.github/workflows/release.yml` builds with `uv build`, smoke-installs the wheel, fails if the tag
-and `__version__` differ, and publishes to PyPI through trusted publishing (OIDC, `id-token: write`, the
-`pypi` environment); no token is stored in the repository. One-time setup: add this repository and workflow
-as a trusted publisher in the PyPI project settings and create the `pypi` environment on GitHub.
+prints it). `.github/workflows/release.yml` builds with `uv build`, smoke-installs the wheel, fails if the
+tag and `__version__` differ, and publishes to PyPI through trusted publishing (OIDC, the `pypi` environment);
+no token is stored in the repository. One-time setup: register this repository and workflow as a trusted
+publisher in the PyPI project settings and create the `pypi` environment on GitHub.
 
-Tag procedure (this repository never tags or pushes for you):
-
-1. Move the `[Unreleased]` entries of `CHANGELOG.md` under a new `## [X.Y.Z] - date` heading and update the
-   compare links at the bottom; set `__version__` to `X.Y.Z`. `tests/test_release.py` fails if the top
-   changelog version and `__version__` differ.
-2. Run `uv run python -I -m pytest -q`, `uv run ruff check .`, `uv run mypy src` and `uv build`.
-3. Optional dry run: start the Release workflow by hand (Actions, Run workflow, `dry_run`). It builds the wheel
-   and sdist and smoke-installs the wheel but skips the publish job.
+1. Move the `[Unreleased]` entries of `CHANGELOG.md` under `## [X.Y.Z] - date`, update the compare links and
+   set `__version__`. `tests/test_release.py` fails if they differ.
+2. Run pytest, `ruff check .`, `mypy src` and `uv build`.
+3. Optional dry run: start the Release workflow by hand (`dry_run`); it skips the publish job.
 4. After merging: `git tag vX.Y.Z && git push origin vX.Y.Z`. Only the tag push publishes.
 
-The idea comes from [MCP-PostgreSQL-Ops](https://github.com/call518/MCP-PostgreSQL-Ops); this is an independent
-implementation for MySQL.
+</details>
+
+## Acknowledgements
+
+The idea comes from [MCP-PostgreSQL-Ops](https://github.com/call518/MCP-PostgreSQL-Ops); this is an
+independent implementation for MySQL and MariaDB.
 
 ## License
 
-MIT
+[MIT](LICENSE)

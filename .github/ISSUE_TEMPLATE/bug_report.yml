@@ -1,0 +1,37 @@
+name: Bug report
+description: Something returned a wrong, empty or failing result
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: mcp-mysql-ops version
+      description: Output of `mcp-mysql-ops --version`
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: Database flavor and version
+      description: For example MySQL 8.4.3, MariaDB 11.4, Amazon Aurora MySQL 3.x
+    validations:
+      required: true
+  - type: input
+    id: tool
+    attributes:
+      label: Tool involved
+      placeholder: lock_waits
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Remove passwords, hostnames and SQL literals from anything you paste.
+  - type: markdown
+    attributes:
+      value: Security problems go through the repository's Security tab (private reporting), not here.

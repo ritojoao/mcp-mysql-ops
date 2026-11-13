@@ -4,11 +4,35 @@ dynamic = ["version"]
 description = "Read-only MCP server for MySQL / MariaDB operations and monitoring"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "model-context-protocol", "mysql", "mariadb", "dba", "observability", "monitoring", "replication", "read-only", "claude"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: System Administrators",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database",
+    "Topic :: System :: Monitoring",
+    "Typing :: Typed",
+]
 requires-python = ">=3.10"
 dependencies = [
     "fastmcp>=4.1.6",
     "pymysql>=1.2.4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Riquinho/mcp-mysql-ops"
+Repository = "https://github.com/Riquinho/mcp-mysql-ops"
+Issues = "https://github.com/Riquinho/mcp-mysql-ops/issues"
+Changelog = "https://github.com/Riquinho/mcp-mysql-ops/blob/main/CHANGELOG.md"
 
 [project.scripts]
 mcp-mysql-ops = "mcp_mysql_ops.server:main"
