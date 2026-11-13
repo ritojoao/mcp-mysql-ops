@@ -245,7 +245,7 @@ Running MySQL or MariaDB in production? Beyond the open-source server, consultin
 - adopting AI-assisted database operations safely: read-only access, least privilege, audit trail;
 - custom MCP tools and integrations for your stack.
 
-Contact: open a [GitHub issue](https://github.com/Riquinho/mcp-mysql-ops/issues) with the label `consulting`.
+<!-- TODO: add consulting contact (email, site or LinkedIn) before making the repo public. -->
 
 ## Contributing
 
