@@ -28,6 +28,7 @@ For installation and client configuration see the [README](../README.md); for th
 | `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8000` | HTTP bind address |
 | `MCP_AUTH_TOKEN` | none | Bearer token for the HTTP transport |
 | `MCP_LOG_LEVEL` | `WARNING` | Python log level |
+| `MCP_AUDIT_LOG` | unset | `stderr` or a file path: append one JSON line per tool call (time, tool, target, duration, outcome; never arguments or results) |
 | `MYSQL_REDACT_SQL` | `true` | Replace literals in returned SQL text with `?` and drop comments |
 | `MYSQL_SCHEMA_SCAN_LIMIT` | `20000` | Row cap for information_schema scans (1000 to 1000000). Scaled per scan: tables x1, columns and partitions x2.5, statistics x5. A capped result is flagged with the real count (queried only when a cap is hit); target files inherit it from the shared environment |
 | `MCP_ENABLED_TOOLS` | none | Comma list: expose only these tools (flag `--enable-tools`) |

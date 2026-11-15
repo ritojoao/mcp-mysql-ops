@@ -38,3 +38,12 @@ def test_changelog_compare_links_cover_the_version():
     text = _changelog()
     assert f"[{__version__}]: " in text and "[Unreleased]: " in text
     assert f"/compare/v{__version__}...HEAD" in text
+
+
+def test_server_json_version_equals_package_version():
+    import json
+    from pathlib import Path
+
+    data = json.loads((Path(__file__).resolve().parent.parent / "server.json").read_text("utf-8"))
+    assert data["version"] == __version__
+    assert all(p["version"] == __version__ for p in data["packages"])

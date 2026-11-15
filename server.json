@@ -1,0 +1,20 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.riquinho/mcp-mysql-ops",
+  "description": "Read-only MCP server for MySQL and MariaDB operations: health, locks, slow queries, replication, failover, backup readiness, upgrades.",
+  "repository": { "url": "https://github.com/Riquinho/mcp-mysql-ops", "source": "github" },
+  "version": "0.15.1",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "mcp-mysql-ops",
+      "version": "0.15.1",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        { "name": "MYSQL_HOST", "description": "Database host", "isRequired": true },
+        { "name": "MYSQL_USER", "description": "Monitoring account (see README, minimum privileges)", "isRequired": true },
+        { "name": "MYSQL_PASSWORD_FILE", "description": "Path to a file holding the password", "isRequired": true, "isSecret": false }
+      ]
+    }
+  ]
+}

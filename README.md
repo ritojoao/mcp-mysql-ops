@@ -1,5 +1,7 @@
 # mcp-mysql-ops
 
+<!-- mcp-name: io.github.riquinho/mcp-mysql-ops -->
+
 **Ask your AI assistant what your MySQL or MariaDB server is doing, and let it look. It can't touch anything.**
 
 [![CI](https://github.com/Riquinho/mcp-mysql-ops/actions/workflows/ci.yml/badge.svg)](https://github.com/Riquinho/mcp-mysql-ops/actions/workflows/ci.yml)
@@ -113,6 +115,8 @@ Claude Desktop (`claude_desktop_config.json`):
 }
 ```
 
+**Container (HTTP).** `docker build -t mcp-mysql-ops .`, then run it with `-e MCP_AUTH_TOKEN=... -e MYSQL_HOST=... -e MYSQL_USER=... -e MYSQL_PASSWORD_FILE=...` and a mounted secret. It listens on port 8000.
+
 **4. Ask.** "Run a health check." "Who is blocking whom?" "Is replica db2 safe to promote?" "Is it safe to
 add an index to `orders` during business hours?" "What would break if we upgrade to 8.4?"
 
@@ -131,6 +135,7 @@ environment variable: [docs/configuration.md](docs/configuration.md#environment)
 | Session | Every connection runs `SET SESSION TRANSACTION READ ONLY`. |
 | Statement guard | An allow-list (`SELECT`, `SHOW`, `WITH`, `EXPLAIN FORMAT=JSON`) runs before anything reaches the cursor. Side-effect and DoS functions inside a `SELECT` (`SLEEP`, `BENCHMARK`, `LOAD_FILE`, `GET_LOCK`, and others) are rejected. |
 | Account | A dedicated low-privilege user. `access_check` reports missing and excess privileges. |
+| Audit | `MCP_AUDIT_LOG=stderr` (or a file path) writes one JSON line per tool call: time, tool, target, duration, outcome. Never arguments or results. |
 | Output | SQL literals are redacted by default (`MYSQL_REDACT_SQL`); passwords never appear in logs or errors; output size is budgeted. |
 | Transport | stdio by default; HTTP binds to loopback and needs a bearer token elsewhere. |
 

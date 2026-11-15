@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -10,7 +11,7 @@ import pymysql
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
-from .. import findings_config
+from .. import audit, findings_config
 from ..budget import response_budget_kb, trim_to_budget
 from ..db import Settings, open_session as open_session
 from ..rules._core import apply_suppressions
@@ -113,20 +114,29 @@ def _degraded(fn: Callable[..., Any], exc: pymysql.err.MySQLError) -> dict[str, 
 def run(
     fn: Callable[..., Any], *args: Any, target: str | None = None, **kwargs: Any
 ) -> dict[str, Any]:
+    started = time.monotonic()
+    name = getattr(fn, "__name__", "tool")
     settings: Settings | None = None
     try:
         settings = get_settings().for_target(target)
         with open_session(settings) as s:
             result: dict[str, Any] = fn(s, *args, **kwargs)
         result = apply_suppressions(result, findings_config.suppress_rules())
-        return trim_to_budget(result, response_budget_kb())
+        result = trim_to_budget(result, response_budget_kb())
+        audit.record(name, target, started, "ok")
+        return result
     except pymysql.err.MySQLError as exc:
-        if exc.args and exc.args[0] in _PRIVILEGE_DENIED:
+        code = exc.args[0] if exc.args and isinstance(exc.args[0], int) else None
+        if code in _PRIVILEGE_DENIED:
+            audit.record(name, target, started, "degraded", code)
             return _degraded(fn, exc)
+        audit.record(name, target, started, "error", code)
         raise ToolError(map_error(exc, settings)) from exc
     except (ConnectionError, TimeoutError) as exc:
+        audit.record(name, target, started, "error")
         raise ToolError(map_error(exc, settings)) from exc
     except ValueError as exc:
+        audit.record(name, target, started, "rejected")
         raise ToolError(str(exc)) from exc
 
 

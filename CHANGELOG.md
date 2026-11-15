@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `MCP_AUDIT_LOG` (`stderr` or a file path): one JSON line per tool call with time, tool, target, duration and outcome; never arguments or results.
+- `Dockerfile` (HTTP transport, non-root) and `server.json` for the MCP registry.
+- `py.typed` marker, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, issue and PR templates.
+
 ## [0.15.1] - 2026-11-12
 
 ### Fixed
