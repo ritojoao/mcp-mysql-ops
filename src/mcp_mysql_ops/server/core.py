@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from collections.abc import Callable
 from typing import Any
@@ -115,7 +116,8 @@ def run(
     fn: Callable[..., Any], *args: Any, target: str | None = None, **kwargs: Any
 ) -> dict[str, Any]:
     started = time.monotonic()
-    name = getattr(fn, "__name__", "tool")
+    # The caller is the registered tool function, so its name is the public tool name.
+    name = sys._getframe(1).f_code.co_name
     settings: Settings | None = None
     try:
         settings = get_settings().for_target(target)

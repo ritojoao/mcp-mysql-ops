@@ -32,10 +32,13 @@ def _lines(path):
 
 
 def test_ok_call_is_logged_without_arguments(log_file):
-    def my_tool(session, secret_filter=None):
+    def collector(session, secret_filter=None):
         return {"rows": [1]}
 
-    core.run(my_tool, secret_filter="password123", target="db1")
+    def my_tool():
+        return core.run(collector, secret_filter="password123", target="db1")
+
+    my_tool()
     (entry,) = _lines(log_file)
     assert entry["tool"] == "my_tool" and entry["target"] == "db1" and entry["outcome"] == "ok"
     assert "password123" not in log_file.read_text()
