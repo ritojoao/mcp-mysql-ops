@@ -387,6 +387,11 @@ _FORBIDDEN = re.compile(
     re.I,
 )
 _ALLOWED_START = re.compile(r"(?:SELECT|SHOW|WITH)\b|EXPLAIN\s+FORMAT\s*=\s*JSON\b", re.I)
+# MySQL 8.0 accepts WITH ... DELETE/UPDATE (and the parser tolerates INSERT/REPLACE forms), so a
+# statement starting with WITH is only read-only when no DML keyword follows. INSERT( and REPLACE(
+# are string functions; a name after a dot (t.update) is an identifier.
+_WITH_DML = re.compile(r"(?<!\.)\b(?:DELETE|UPDATE|(?:INSERT|REPLACE)(?!\s*\())\b", re.I)
+_WITH_START = re.compile(r"WITH\b", re.I)
 _LEADING_NOISE = re.compile(r"(?:\s+|/\*(?!!|M!).*?\*/|--[ \t][^\n]*|--(?=\n)|#[^\n]*)*", re.S)
 
 
@@ -439,6 +444,12 @@ def check_read_only(sql: str) -> None:
     m = _FORBIDDEN.search(masked)
     if m:
         raise ReadOnlyViolation(f"clause not allowed in read-only mode: {m.group(0).upper()}")
+    if _WITH_START.match(body):
+        m = _WITH_DML.search(masked)
+        if m:
+            raise ReadOnlyViolation(
+                f"WITH must lead into a SELECT, not {m.group(0).upper()}, in read-only mode"
+            )
 
 
 _SET_SESSION = re.compile(r"\s*SET\s+SESSION\s+[^;'\"`#/-]+$", re.I)
