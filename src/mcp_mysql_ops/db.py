@@ -395,8 +395,16 @@ _WITH_START = re.compile(r"WITH\b", re.I)
 _LEADING_NOISE = re.compile(r"(?:\s+|/\*(?!!|M!).*?\*/|--[ \t][^\n]*|--(?=\n)|#[^\n]*)*", re.S)
 
 
-def _mask_literals(sql: str) -> str:
-    """Blank quoted strings, identifiers and comments; executable comments become ';'."""
+_QUOTE_READINGS = ("'\"", "", "'")
+
+
+def _mask_literals(sql: str, escaped_quotes: str = "'\"") -> str:
+    """Blank quoted strings, identifiers and comments; executable comments become ';'.
+
+    ``escaped_quotes`` lists the quote characters whose contents honour backslash escapes. The
+    default is the server default. ``""`` is NO_BACKSLASH_ESCAPES, where ``'\\'`` is a complete
+    string; ``"'"`` is ANSI_QUOTES alone, where ``"..."`` is an identifier without escapes.
+    """
     out: list[str] = []
     i, n = 0, len(sql)
     while i < n:
@@ -404,7 +412,7 @@ def _mask_literals(sql: str) -> str:
         if c in "'\"`":
             j = i + 1
             while j < n:
-                if sql[j] == "\\" and c != "`":
+                if sql[j] == "\\" and c in escaped_quotes:
                     j += 2
                     continue
                 if sql[j] == c:
@@ -438,18 +446,21 @@ def check_read_only(sql: str) -> None:
     body = _LEADING_NOISE.sub("", sql, count=1).lstrip("( \t\r\n")
     if not _ALLOWED_START.match(body):
         raise ReadOnlyViolation(f"statement not allowed in read-only mode: {body[:40]!r}")
-    masked = _mask_literals(sql)
-    if ";" in masked:
-        raise ReadOnlyViolation("multiple statements or executable comments are not allowed")
-    m = _FORBIDDEN.search(masked)
-    if m:
-        raise ReadOnlyViolation(f"clause not allowed in read-only mode: {m.group(0).upper()}")
-    if _WITH_START.match(body):
-        m = _WITH_DML.search(masked)
+    # The guard cannot know the server's sql_mode, so it checks every way the server can read the
+    # quotes: the default, NO_BACKSLASH_ESCAPES (with or without ANSI_QUOTES) and ANSI_QUOTES alone.
+    # The server's own reading is one of these, so a clause it would run cannot stay hidden.
+    for masked in dict.fromkeys(_mask_literals(sql, quotes) for quotes in _QUOTE_READINGS):
+        if ";" in masked:
+            raise ReadOnlyViolation("multiple statements or executable comments are not allowed")
+        m = _FORBIDDEN.search(masked)
         if m:
-            raise ReadOnlyViolation(
-                f"WITH must lead into a SELECT, not {m.group(0).upper()}, in read-only mode"
-            )
+            raise ReadOnlyViolation(f"clause not allowed in read-only mode: {m.group(0).upper()}")
+        if _WITH_START.match(body):
+            m = _WITH_DML.search(masked)
+            if m:
+                raise ReadOnlyViolation(
+                    f"WITH must lead into a SELECT, not {m.group(0).upper()}, in read-only mode"
+                )
 
 
 _SET_SESSION = re.compile(r"\s*SET\s+SESSION\s+[^;'\"`#/-]+$", re.I)
