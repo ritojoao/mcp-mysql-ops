@@ -395,6 +395,36 @@ _WITH_START = re.compile(r"WITH\b", re.I)
 _LEADING_NOISE = re.compile(r"(?:\s+|/\*(?!!|M!).*?\*/|--[ \t][^\n]*|--(?=\n)|#[^\n]*)*", re.S)
 
 
+# Names of the functions _FORBIDDEN refuses. MySQL runs `sleep`(1) as the built-in SLEEP (and
+# "sleep"(1) under ANSI_QUOTES), so a quoted name from this set stays in the masked text.
+_REFUSED_FUNCTIONS = frozenset(
+    {
+        "BENCHMARK",
+        "GET_LOCK",
+        "LOAD_FILE",
+        "MASTER_POS_WAIT",
+        "RELEASE_ALL_LOCKS",
+        "RELEASE_LOCK",
+        "SLEEP",
+        "SOURCE_POS_WAIT",
+        "WAIT_FOR_EXECUTED_GTID_SET",
+    }
+)
+
+
+def _quoted_name(sql: str, quote: str, start: int, end: int) -> str:
+    """Masked form of the quoted text sql[start:end + 1].
+
+    A quoted identifier that names a refused function is kept, so _FORBIDDEN still sees a call
+    to it; comments between the name and "(" are blanked later in the same pass. Any other
+    quoted text is blanked.
+    """
+    name = sql[start + 1 : end]
+    if quote != "'" and name.upper() in _REFUSED_FUNCTIONS:
+        return f" {name} "
+    return " "
+
+
 _QUOTE_READINGS = ("'\"", "", "'")
 
 
@@ -404,6 +434,8 @@ def _mask_literals(sql: str, escaped_quotes: str = "'\"") -> str:
     ``escaped_quotes`` lists the quote characters whose contents honour backslash escapes. The
     default is the server default. ``""`` is NO_BACKSLASH_ESCAPES, where ``'\\'`` is a complete
     string; ``"'"`` is ANSI_QUOTES alone, where ``"..."`` is an identifier without escapes.
+
+    A quoted name of a refused function stays visible (see _quoted_name).
     """
     out: list[str] = []
     i, n = 0, len(sql)
@@ -421,7 +453,7 @@ def _mask_literals(sql: str, escaped_quotes: str = "'\"") -> str:
                         continue
                     break
                 j += 1
-            out.append(" ")
+            out.append(_quoted_name(sql, c, i, j))
             i = j + 1
         elif sql.startswith("/*", i):
             if sql.startswith(("/*!", "/*M!"), i):
