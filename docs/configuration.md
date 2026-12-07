@@ -129,6 +129,7 @@ holds a trimmed list gets `"truncated": true` and the result gains a top-level `
 
 Set `MCP_AUTH_TOKEN` (environment variable only, never a CLI argument) to require
 `Authorization: Bearer <token>` on every request; missing or wrong tokens get `401`. The token is never logged.
+The comparison is constant time (`hmac.compare_digest`).
 
 ```bash
 MCP_AUTH_TOKEN=... MYSQL_USER=mcp_monitor uv run mcp-mysql-ops --transport http --host 0.0.0.0

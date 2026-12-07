@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import ipaddress
 import logging
 import os
@@ -11,7 +12,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import pymysql
-from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+from fastmcp.server.auth import AccessToken, TokenVerifier
 
 from .. import __version__, findings_config, tools
 from ..budget import response_budget_kb
@@ -34,9 +35,38 @@ def is_loopback(host: str) -> bool:
         return False
 
 
-def build_auth(token: str) -> StaticTokenVerifier:
+class SharedTokenVerifier(TokenVerifier):
+    """Accepts exactly one shared bearer token, compared in constant time.
+
+    Replaces fastmcp's ``StaticTokenVerifier``, which its docstring marks as for testing only and
+    which looks the token up in a dict. The token is never logged and is kept out of ``repr``.
+    """
+
+    def __init__(self, token: str) -> None:
+        if not token:
+            raise ValueError("MCP_AUTH_TOKEN must not be empty")
+        super().__init__()
+        self._expected = token.encode("utf-8")
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(token=<redacted>)"
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        if not hmac.compare_digest(token.encode("utf-8"), self._expected):
+            return None
+        return AccessToken(
+            token=token,
+            client_id="mcp-mysql-ops",
+            scopes=[],
+            expires_at=None,
+            subject=None,
+            claims={"client_id": "mcp-mysql-ops", "scopes": []},
+        )
+
+
+def build_auth(token: str) -> SharedTokenVerifier:
     """Bearer-token auth for the HTTP transport. The token itself is never logged."""
-    return StaticTokenVerifier({token: {"client_id": "mcp-mysql-ops", "scopes": []}})
+    return SharedTokenVerifier(token)
 
 
 TOOL_GROUPS = {
