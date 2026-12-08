@@ -651,6 +651,9 @@ def explain_digest(s: Session, digest: str) -> dict[str, Any]:
     try:
         if schema:
             s.conn.select_db(schema)  # COM_INIT_DB: not SQL text
+        # MySQL 9.x defaults to the version 2 JSON tree; the plan readers below read version 1.
+        # A server without the variable (5.7, 8.0, MariaDB) refuses the SET, which try_set absorbs.
+        s.try_set("SET SESSION explain_json_format_version = 1")
         row = s.one("EXPLAIN FORMAT=JSON " + sample.strip())
     except pymysql.err.MySQLError as exc:
         return {
