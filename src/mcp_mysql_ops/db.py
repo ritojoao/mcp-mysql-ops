@@ -387,11 +387,56 @@ _FORBIDDEN = re.compile(
     re.I,
 )
 _ALLOWED_START = re.compile(r"(?:SELECT|SHOW|WITH)\b|EXPLAIN\s+FORMAT\s*=\s*JSON\b", re.I)
+# MySQL 8.0 accepts WITH ... DELETE/UPDATE (and the parser tolerates INSERT/REPLACE forms), so a
+# statement starting with WITH is only read-only when no DML keyword follows. INSERT( and REPLACE(
+# are string functions; a name after a dot (t.update) is an identifier.
+_WITH_DML = re.compile(r"(?<!\.)\b(?:DELETE|UPDATE|(?:INSERT|REPLACE)(?!\s*\())\b", re.I)
+_WITH_START = re.compile(r"WITH\b", re.I)
 _LEADING_NOISE = re.compile(r"(?:\s+|/\*(?!!|M!).*?\*/|--[ \t][^\n]*|--(?=\n)|#[^\n]*)*", re.S)
 
 
-def _mask_literals(sql: str) -> str:
-    """Blank quoted strings, identifiers and comments; executable comments become ';'."""
+# Names of the functions _FORBIDDEN refuses. MySQL runs `sleep`(1) as the built-in SLEEP (and
+# "sleep"(1) under ANSI_QUOTES), so a quoted name from this set stays in the masked text.
+_REFUSED_FUNCTIONS = frozenset(
+    {
+        "BENCHMARK",
+        "GET_LOCK",
+        "LOAD_FILE",
+        "MASTER_POS_WAIT",
+        "RELEASE_ALL_LOCKS",
+        "RELEASE_LOCK",
+        "SLEEP",
+        "SOURCE_POS_WAIT",
+        "WAIT_FOR_EXECUTED_GTID_SET",
+    }
+)
+
+
+def _quoted_name(sql: str, quote: str, start: int, end: int) -> str:
+    """Masked form of the quoted text sql[start:end + 1].
+
+    A quoted identifier that names a refused function is kept, so _FORBIDDEN still sees a call
+    to it; comments between the name and "(" are blanked later in the same pass. Any other
+    quoted text is blanked.
+    """
+    name = sql[start + 1 : end]
+    if quote != "'" and name.upper() in _REFUSED_FUNCTIONS:
+        return f" {name} "
+    return " "
+
+
+_QUOTE_READINGS = ("'\"", "", "'")
+
+
+def _mask_literals(sql: str, escaped_quotes: str = "'\"") -> str:
+    """Blank quoted strings, identifiers and comments; executable comments become ';'.
+
+    ``escaped_quotes`` lists the quote characters whose contents honour backslash escapes. The
+    default is the server default. ``""`` is NO_BACKSLASH_ESCAPES, where ``'\\'`` is a complete
+    string; ``"'"`` is ANSI_QUOTES alone, where ``"..."`` is an identifier without escapes.
+
+    A quoted name of a refused function stays visible (see _quoted_name).
+    """
     out: list[str] = []
     i, n = 0, len(sql)
     while i < n:
@@ -399,7 +444,7 @@ def _mask_literals(sql: str) -> str:
         if c in "'\"`":
             j = i + 1
             while j < n:
-                if sql[j] == "\\" and c != "`":
+                if sql[j] == "\\" and c in escaped_quotes:
                     j += 2
                     continue
                 if sql[j] == c:
@@ -408,7 +453,7 @@ def _mask_literals(sql: str) -> str:
                         continue
                     break
                 j += 1
-            out.append(" ")
+            out.append(_quoted_name(sql, c, i, j))
             i = j + 1
         elif sql.startswith("/*", i):
             if sql.startswith(("/*!", "/*M!"), i):
@@ -433,12 +478,21 @@ def check_read_only(sql: str) -> None:
     body = _LEADING_NOISE.sub("", sql, count=1).lstrip("( \t\r\n")
     if not _ALLOWED_START.match(body):
         raise ReadOnlyViolation(f"statement not allowed in read-only mode: {body[:40]!r}")
-    masked = _mask_literals(sql)
-    if ";" in masked:
-        raise ReadOnlyViolation("multiple statements or executable comments are not allowed")
-    m = _FORBIDDEN.search(masked)
-    if m:
-        raise ReadOnlyViolation(f"clause not allowed in read-only mode: {m.group(0).upper()}")
+    # The guard cannot know the server's sql_mode, so it checks every way the server can read the
+    # quotes: the default, NO_BACKSLASH_ESCAPES (with or without ANSI_QUOTES) and ANSI_QUOTES alone.
+    # The server's own reading is one of these, so a clause it would run cannot stay hidden.
+    for masked in dict.fromkeys(_mask_literals(sql, quotes) for quotes in _QUOTE_READINGS):
+        if ";" in masked:
+            raise ReadOnlyViolation("multiple statements or executable comments are not allowed")
+        m = _FORBIDDEN.search(masked)
+        if m:
+            raise ReadOnlyViolation(f"clause not allowed in read-only mode: {m.group(0).upper()}")
+        if _WITH_START.match(body):
+            m = _WITH_DML.search(masked)
+            if m:
+                raise ReadOnlyViolation(
+                    f"WITH must lead into a SELECT, not {m.group(0).upper()}, in read-only mode"
+                )
 
 
 _SET_SESSION = re.compile(r"\s*SET\s+SESSION\s+[^;'\"`#/-]+$", re.I)
