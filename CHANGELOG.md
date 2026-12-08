@@ -30,10 +30,11 @@ First release on PyPI, as `mysql-ops-mcp`. It holds the HTTP auth, container bui
 - Read-only guard refuses MariaDB sequence writes: `NEXTVAL()`, `SETVAL()`, `NEXT VALUE FOR` and `seq.nextval` (sql_mode=ORACLE). `LASTVAL()`, `PREVIOUS VALUE FOR` and `seq.currval` stay allowed.
 - `explain_digest` gate also runs the read-only guard, so it refuses the same samples.
 - `MYSQL_REDACT_SQL`: statement text whose quotes pair differently under `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` (a backslash before a quote) or that any of those readings leaves a quote open (truncated sample) is masked whole, so no literal can come out unredacted. Such text no longer shows its non-literal parts.
+
 ### Verified
 
-- Unit suite: 1914 passed, 110 skipped, coverage 94.42% (before this section was added, its own check was the only failure).
-- `DB_IMAGE=mysql:8.0.39 WITH_REPLICA=1 bash scripts/test-docker.sh -q`: 2018 passed, 5 skipped (same note).
+- Unit suite: 1914 passed, 110 skipped, coverage 94.42%.
+- `DB_IMAGE=mysql:8.0.39 WITH_REPLICA=1 bash scripts/test-docker.sh -q`: 2018 passed, 5 skipped. That run was before this Verified section existed, so `test_changelog_has_a_verified_section_for_the_version` also failed there; it passes now.
 - `uv build` gives `mysql_ops_mcp-0.16.0-py3-none-any.whl` and `mysql_ops_mcp-0.16.0.tar.gz`; the wheel in a clean venv and the Docker image both print `0.16.0` for `--version`.
 - Injection probe against the 46 tools that take a string argument (MySQL 8.0.39, MariaDB 11.4, MySQL with `NO_BACKSLASH_ESCAPES,ANSI_QUOTES`; a user with write grants on a scratch table): payloads with `';`, `` `;``, `OR 1=1` and `UNION` reached the server only as escaped literals, and no row changed.
 
