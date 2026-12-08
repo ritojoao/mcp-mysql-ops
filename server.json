@@ -7,7 +7,7 @@
   "packages": [
     {
       "registryType": "pypi",
-      "identifier": "mcp-mysql-ops",
+      "identifier": "mysql-ops-mcp",
       "version": "0.15.1",
       "transport": { "type": "stdio" },
       "environmentVariables": [

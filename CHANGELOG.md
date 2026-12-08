@@ -14,6 +14,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Renamed the PyPI package to `mysql-ops-mcp`, because `mcp-mysql-ops` on PyPI belongs to another project. The new console script `mysql-ops-mcp` is added (so `uvx mysql-ops-mcp` works); `mcp-mysql-ops` stays as an alias. The Python module stays `mcp_mysql_ops`.
 - `Dockerfile` installs runtime dependencies from `uv.lock` (`--require-hashes`) and the wheel with `--no-deps`; uv comes from `ghcr.io/astral-sh/uv:0.13.12`.
 
 ### Fixed
