@@ -187,4 +187,4 @@ def test_docs_list_every_registered_prompt():
 
 
 def test_version_matches_metadata():
-    assert mcp_mysql_ops.__version__ == metadata.version("mcp-mysql-ops")
+    assert mcp_mysql_ops.__version__ == metadata.version("mysql-ops-mcp")

@@ -84,7 +84,7 @@ Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 MYSQL_HOST=127.0.0.1 MYSQL_USER=mcp_monitor MYSQL_PASSWORD_FILE=~/.secrets/mysql_pw \
-  uvx mcp-mysql-ops --doctor        # connects, checks grants and TLS; exit 0 or 1
+  uvx mysql-ops-mcp --doctor        # connects, checks grants and TLS; exit 0 or 1
 ```
 
 **3. Add it to your client.** Claude Code:
@@ -93,7 +93,7 @@ MYSQL_HOST=127.0.0.1 MYSQL_USER=mcp_monitor MYSQL_PASSWORD_FILE=~/.secrets/mysql
 claude mcp add mysql-ops \
   -e MYSQL_HOST=127.0.0.1 -e MYSQL_USER=mcp_monitor \
   -e MYSQL_PASSWORD_FILE=/home/me/.secrets/mysql_monitor_password \
-  -- uvx mcp-mysql-ops
+  -- uvx mysql-ops-mcp
 ```
 
 Claude Desktop (`claude_desktop_config.json`):
@@ -103,7 +103,7 @@ Claude Desktop (`claude_desktop_config.json`):
   "mcpServers": {
     "mysql-ops": {
       "command": "uvx",
-      "args": ["mcp-mysql-ops"],
+      "args": ["mysql-ops-mcp"],
       "env": {
         "MYSQL_HOST": "127.0.0.1",
         "MYSQL_PORT": "3306",
@@ -124,8 +124,9 @@ Cursor, several instances, Windows and HTTP: [docs/clients.md](docs/clients.md).
 requires `MCP_AUTH_TOKEN` ([HTTP authentication](docs/configuration.md#http-authentication)). Every
 environment variable: [docs/configuration.md](docs/configuration.md#environment).
 
-> The package is not on PyPI yet. Until it is, install from source:
-> `git clone https://github.com/Riquinho/mcp-mysql-ops && cd mcp-mysql-ops && uv sync && uv run mcp-mysql-ops --doctor`
+> The PyPI package is `mysql-ops-mcp` (`uvx mysql-ops-mcp`, `pipx install mysql-ops-mcp` or
+> `pip install mysql-ops-mcp`). The `mcp-mysql-ops` package on PyPI is a different project. From source:
+> `git clone https://github.com/Riquinho/mcp-mysql-ops && cd mcp-mysql-ops && uv sync && uv run mysql-ops-mcp --doctor`
 
 ## Safety model
 

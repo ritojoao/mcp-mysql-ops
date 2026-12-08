@@ -34,7 +34,7 @@ jobs:
           uv build
           python -m venv "$RUNNER_TEMP/smoke"
           "$RUNNER_TEMP/smoke/bin/pip" install dist/*.whl
-          "$RUNNER_TEMP/smoke/bin/mcp-mysql-ops" --version
+          "$RUNNER_TEMP/smoke/bin/mysql-ops-mcp" --version
 
   audit:
     runs-on: ubuntu-latest

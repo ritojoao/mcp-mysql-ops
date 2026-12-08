@@ -16,7 +16,7 @@ The account should be the read-only monitoring account from the
   "mcpServers": {
     "mysql-ops": {
       "command": "uvx",
-      "args": ["mcp-mysql-ops"],
+      "args": ["mysql-ops-mcp"],
       "env": {
         "MYSQL_HOST": "<db-host>",
         "MYSQL_PORT": "3306",
@@ -36,7 +36,7 @@ Several instances: add `MYSQL_TARGETS_FILE` (the format is in
   "mcpServers": {
     "mysql-ops": {
       "command": "uvx",
-      "args": ["mcp-mysql-ops"],
+      "args": ["mysql-ops-mcp"],
       "env": {
         "MYSQL_HOST": "<db-host>",
         "MYSQL_USER": "<monitor-user>",
@@ -55,7 +55,7 @@ claude mcp add mysql-ops \
   -e MYSQL_HOST=<db-host> -e MYSQL_USER=<monitor-user> \
   -e MYSQL_PASSWORD_FILE=/path/to/mysql_monitor_password \
   -e MYSQL_TARGETS_FILE=/path/to/targets.json \
-  -- uvx mcp-mysql-ops
+  -- uvx mysql-ops-mcp
 ```
 
 Drop the `MYSQL_TARGETS_FILE` line for a single instance. Add `--scope project` to write a shared `.mcp.json`
@@ -70,7 +70,7 @@ Drop the `MYSQL_TARGETS_FILE` line for a single instance. Add `--scope project` 
   "mcpServers": {
     "mysql-ops": {
       "command": "uvx",
-      "args": ["mcp-mysql-ops"],
+      "args": ["mysql-ops-mcp"],
       "env": {
         "MYSQL_HOST": "<db-host>",
         "MYSQL_USER": "<monitor-user>",
@@ -84,7 +84,7 @@ Drop the `MYSQL_TARGETS_FILE` line for a single instance. Add `--scope project` 
 
 ## Notes
 
-- `uvx` needs [uv](https://docs.astral.sh/uv/); `pipx run mcp-mysql-ops` works too.
+- `uvx` needs [uv](https://docs.astral.sh/uv/); `pipx run mysql-ops-mcp` works too.
 - Python 3.10 or newer is required.
 - On Windows use full paths with forward slashes or doubled backslashes in JSON.
 - For HTTP transport and the token a non-loopback bind needs, see
