@@ -35,7 +35,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/smoke"
           "$RUNNER_TEMP/smoke/bin/pip" install dist/*.whl
           expected="$(python3 -c "import re,pathlib;print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', pathlib.Path('src/mcp_mysql_ops/__init__.py').read_text()).group(1))")"
-          test "$("$RUNNER_TEMP/smoke/bin/mcp-mysql-ops" --version)" = "${expected}"
+          test "$("$RUNNER_TEMP/smoke/bin/mysql-ops-mcp" --version)" = "${expected}"
       - uses: actions/upload-artifact@v7
         with:
           name: dist
