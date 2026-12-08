@@ -241,15 +241,9 @@ are in [docs/tools.md](docs/tools.md).
   HTTP authentication, security model.
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md).
 
-## Professional services
+## Contact
 
-Running MySQL or MariaDB in production? Beyond the open-source server, consulting is available for:
-
-- database health, performance and capacity reviews;
-- upgrade planning (5.7 and 8.0 end of life, 8.4 LTS) and zero-downtime migrations;
-- replication, failover and backup strategy;
-- adopting AI-assisted database operations safely: read-only access, least privilege, audit trail;
-- custom MCP tools and integrations for your stack.
+Questions and bug reports: [GitHub issues](https://github.com/ritojoao/mcp-mysql-ops/issues). For anything else, contact the maintainer through the [ritojoao](https://github.com/ritojoao) GitHub profile.
 
 ## Contributing
 
