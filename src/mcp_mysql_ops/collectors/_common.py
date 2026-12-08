@@ -140,6 +140,7 @@ def _mask_sql(sql: str) -> tuple[str | None, str | None]:
 
 
 REDACTED_UNPARSEABLE = "[redacted: statement text is truncated or cannot be parsed]"
+_OPEN_CHECK = "\n\x00end"
 _NUMBER_RE = re.compile(
     r"0[xX][0-9a-fA-F]+|0[bB][01]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?"
 )
@@ -159,8 +160,11 @@ def redact_sql(text: str | None) -> str | None:
     sql = str(text)
     # The scan below reads backslash as an escape (server default). Under NO_BACKSLASH_ESCAPES or
     # ANSI_QUOTES the same text can pair its quotes differently and leave a literal outside every
-    # string; when the readings disagree, mask the whole text rather than guess.
-    if len({_mask_literals(sql, quotes) for quotes in _QUOTE_READINGS}) > 1:
+    # string, or leave a quote open (truncated sample). Mask the whole text when the readings
+    # disagree or any of them leaves a quote or comment open: the sentinel survives only when
+    # the text ends outside every quote and comment.
+    masks = {_mask_literals(sql + _OPEN_CHECK, quotes) for quotes in _QUOTE_READINGS}
+    if len(masks) > 1 or not next(iter(masks)).endswith(_OPEN_CHECK):
         return REDACTED_UNPARSEABLE
     out: list[str] = []
     i, n = 0, len(sql)

@@ -48,6 +48,10 @@ def test_gate_still_accepts_plain_selects(sql: str) -> None:
         "SELECT 'a\\' AS c, 'SECRET' -- '",
         "SELECT * FROM u WHERE pw = 'x\\' OR pw = 'SECRET' #'",
         'SELECT "a\\" AS c, "SECRET" -- "',
+        # truncated sample: under NO_BACKSLASH_ESCAPES the last literal is left open and holds
+        # what the default reading takes for a backtick identifier
+        "SELECT * FROM t WHERE pw = 'x\\' ' `SECRET`",
+        "SELECT * FROM t WHERE pw = 'x\\' \" `SECRET`",
     ],
 )
 def test_redaction_never_leaks_a_literal_read_without_escapes(sql: str) -> None:
