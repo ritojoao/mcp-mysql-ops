@@ -22,6 +22,11 @@ REJECTED = [
     "SELECT `SETVAL`(s, 1)",
     "WITH x AS (SELECT NEXTVAL(s) AS n) SELECT n FROM x",
     "SELECT 1 FROM t WHERE id = NEXTVAL(s)",
+    # sql_mode=ORACLE: seq.nextval advances the sequence (MariaDB 11.4, tested)
+    "SELECT s.nextval",
+    "SELECT db.s.NEXTVAL",
+    "SELECT s . nextval FROM dual",
+    "SELECT s.`nextval`",
 ]
 
 ACCEPTED = [
@@ -31,6 +36,8 @@ ACCEPTED = [
     "SELECT `next value for` FROM t",
     "SELECT nextval_count FROM t",
     "SELECT next_value, for_x FROM t",
+    "SELECT s.currval",
+    "SELECT t.nextval_at FROM t",
 ]
 
 
