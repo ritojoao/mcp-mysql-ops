@@ -22,8 +22,9 @@ All notable changes to this project are documented here. The format follows
 - Read-only guard refuses `WITH ... DELETE` / `WITH ... UPDATE` (MySQL 8.0 runs them).
 - Read-only guard reads quotes in every way the server can (default, `NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`), so a string such as `'\'` can no longer hide `INTO`, `FOR UPDATE`, `;` or DML after it.
 - Read-only guard refuses quoted names of refused functions (`` `sleep`(1) ``, `` `get_lock`(...) ``).
-- Read-only guard refuses MariaDB sequence writes: `NEXTVAL()`, `SETVAL()`, `NEXT VALUE FOR`. `LASTVAL()` and `PREVIOUS VALUE FOR` stay allowed.
+- Read-only guard refuses MariaDB sequence writes: `NEXTVAL()`, `SETVAL()`, `NEXT VALUE FOR` and `seq.nextval` (sql_mode=ORACLE). `LASTVAL()`, `PREVIOUS VALUE FOR` and `seq.currval` stay allowed.
 - `explain_digest` gate also runs the read-only guard, so it refuses the same samples.
+- `MYSQL_REDACT_SQL`: statement text whose quotes pair differently under `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` (a backslash before a quote) is masked whole, so no literal can come out unredacted. Such text no longer shows its non-literal parts.
 
 ## [0.15.1] - 2026-11-12
 

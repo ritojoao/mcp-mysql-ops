@@ -7,7 +7,7 @@ from typing import Any
 
 import pymysql
 
-from ..db import Session
+from ..db import _QUOTE_READINGS, Session, _mask_literals
 
 SYSTEM_SCHEMAS = ("mysql", "information_schema", "performance_schema", "sys")
 _SYS_PLACEHOLDERS = ",".join(["%s"] * len(SYSTEM_SCHEMAS))
@@ -89,8 +89,7 @@ def _quote_end(sql: str, i: int) -> int:
 
     Reads backslash as an escape (the server default). This copy is not the safety guard:
     is_explainable also runs db.check_read_only, which reads the quotes in every sql_mode, and
-    redact_sql fails closed (unparseable marker) when a NO_BACKSLASH_ESCAPES text does not split
-    the same way.
+    redact_sql first checks that every quote reading splits the text the same way.
     """
     ch, n = sql[i], len(sql)
     j = i + 1
@@ -158,6 +157,11 @@ def redact_sql(text: str | None) -> str | None:
     if text is None:
         return None
     sql = str(text)
+    # The scan below reads backslash as an escape (server default). Under NO_BACKSLASH_ESCAPES or
+    # ANSI_QUOTES the same text can pair its quotes differently and leave a literal outside every
+    # string; when the readings disagree, mask the whole text rather than guess.
+    if len({_mask_literals(sql, quotes) for quotes in _QUOTE_READINGS}) > 1:
+        return REDACTED_UNPARSEABLE
     out: list[str] = []
     i, n = 0, len(sql)
 

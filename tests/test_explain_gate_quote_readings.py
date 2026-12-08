@@ -40,10 +40,14 @@ def test_gate_still_accepts_plain_selects(sql: str) -> None:
 @pytest.mark.parametrize(
     "sql",
     [
-        # Valid under NO_BACKSLASH_ESCAPES: the escape-only reading never leaves SECRET outside a
-        # literal; it fails closed to the unparseable marker instead.
+        # Valid under NO_BACKSLASH_ESCAPES or ANSI_QUOTES: the readings split the literals
+        # differently, so redact_sql must fail closed to the unparseable marker.
         "SELECT * FROM t WHERE a='x\\' AND b='SECRET' AND c='\\'",
         "SELECT * FROM t WHERE pw='a\\' AND token='SECRET' AND q='b\\'",
+        # even quote count: a trailing comment holding a quote closes the pairing
+        "SELECT 'a\\' AS c, 'SECRET' -- '",
+        "SELECT * FROM u WHERE pw = 'x\\' OR pw = 'SECRET' #'",
+        'SELECT "a\\" AS c, "SECRET" -- "',
     ],
 )
 def test_redaction_never_leaks_a_literal_read_without_escapes(sql: str) -> None:
