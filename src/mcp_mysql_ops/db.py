@@ -382,8 +382,10 @@ class ReadOnlyViolation(Exception):
 
 _FORBIDDEN = re.compile(
     r"\b(?:INTO|FOR\s+(?:UPDATE|SHARE)|LOCK\s+IN\s+SHARE\s+MODE|GET_LOCK)\b"
+    r"|\bNEXT\s+VALUE\s+FOR\b"  # MariaDB sequence: advances it, like NEXTVAL()
+    r"|\.\s*NEXTVAL\b"  # MariaDB sql_mode=ORACLE: seq.nextval advances it too
     r"|\b(?:SLEEP|BENCHMARK|LOAD_FILE|RELEASE_LOCK|RELEASE_ALL_LOCKS|MASTER_POS_WAIT"
-    r"|SOURCE_POS_WAIT|WAIT_FOR_EXECUTED_GTID_SET)\s*\(",
+    r"|SOURCE_POS_WAIT|WAIT_FOR_EXECUTED_GTID_SET|NEXTVAL|SETVAL)\s*\(",
     re.I,
 )
 _ALLOWED_START = re.compile(r"(?:SELECT|SHOW|WITH)\b|EXPLAIN\s+FORMAT\s*=\s*JSON\b", re.I)
@@ -403,8 +405,10 @@ _REFUSED_FUNCTIONS = frozenset(
         "GET_LOCK",
         "LOAD_FILE",
         "MASTER_POS_WAIT",
+        "NEXTVAL",
         "RELEASE_ALL_LOCKS",
         "RELEASE_LOCK",
+        "SETVAL",
         "SLEEP",
         "SOURCE_POS_WAIT",
         "WAIT_FOR_EXECUTED_GTID_SET",

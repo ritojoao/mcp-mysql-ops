@@ -12,6 +12,20 @@ All notable changes to this project are documented here. The format follows
 - `Dockerfile` (HTTP transport, non-root) and `server.json` for the MCP registry.
 - `py.typed` marker, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, issue and PR templates.
 
+### Changed
+
+- `Dockerfile` installs runtime dependencies from `uv.lock` (`--require-hashes`) and the wheel with `--no-deps`; uv comes from `ghcr.io/astral-sh/uv:0.13.12`.
+
+### Fixed
+
+- `MCP_AUTH_TOKEN` is compared in constant time (`hmac.compare_digest`) by a small verifier instead of fastmcp's `StaticTokenVerifier`; an empty token is refused.
+- Read-only guard refuses `WITH ... DELETE` / `WITH ... UPDATE` (MySQL 8.0 runs them).
+- Read-only guard reads quotes in every way the server can (default, `NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`), so a string such as `'\'` can no longer hide `INTO`, `FOR UPDATE`, `;` or DML after it.
+- Read-only guard refuses quoted names of refused functions (`` `sleep`(1) ``, `` `get_lock`(...) ``).
+- Read-only guard refuses MariaDB sequence writes: `NEXTVAL()`, `SETVAL()`, `NEXT VALUE FOR` and `seq.nextval` (sql_mode=ORACLE). `LASTVAL()`, `PREVIOUS VALUE FOR` and `seq.currval` stay allowed.
+- `explain_digest` gate also runs the read-only guard, so it refuses the same samples.
+- `MYSQL_REDACT_SQL`: statement text whose quotes pair differently under `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` (a backslash before a quote) or that any of those readings leaves a quote open (truncated sample) is masked whole, so no literal can come out unredacted. Such text no longer shows its non-literal parts.
+
 ## [0.15.1] - 2026-11-12
 
 ### Fixed

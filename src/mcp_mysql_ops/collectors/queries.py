@@ -11,7 +11,7 @@ from typing import Any
 import pymysql
 
 from .. import advisor, digest_baseline
-from ..db import Session
+from ..db import ReadOnlyViolation, Session, check_read_only
 from ._common import (
     _ACCESS_DENIED,
     _PS_TO_MS,
@@ -516,6 +516,12 @@ def is_explainable(sql: str | None, max_len: int | None = None) -> tuple[bool, s
     for pattern, reason in _BLOCKED_WORDS:
         if pattern.search(low):
             return False, reason
+    # The mask above reads backslash as an escape only. The read-only guard reads the quotes in
+    # every way the server can (NO_BACKSLASH_ESCAPES, ANSI_QUOTES), so ask it too.
+    try:
+        check_read_only(text)
+    except ReadOnlyViolation as exc:
+        return False, f"read-only guard: {exc}"
     return True, "ok"
 
 

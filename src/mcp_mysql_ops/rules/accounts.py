@@ -167,7 +167,11 @@ def _grouped_account_findings(
 
 
 def _skip_quoted(text: str, i: int) -> int:
-    """Index just after the quoted string that starts at text[i]."""
+    """Index just after the quoted string that starts at text[i].
+
+    Input is SHOW GRANTS output, which the server writes itself; this parses a report and is
+    not a safety guard.
+    """
     quote, n, j = text[i], len(text), i + 1
     while j < n:
         c = text[j]

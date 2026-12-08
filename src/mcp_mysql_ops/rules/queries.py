@@ -289,6 +289,9 @@ def normalize_sql_text(text: str) -> str:
 
 
 def _strip_parens(expr: str) -> str:
+    """Outer parentheses removed. Input is digest text (literals already ``?``); the quote
+    skipping here only keeps ( ) inside a rare remaining literal out of the depth count.
+    It is a report helper, not a safety guard."""
     expr = expr.strip()
     while expr.startswith("(") and expr.endswith(")"):
         depth, i, n = 0, 0, len(expr)

@@ -42,8 +42,16 @@ def test_redact_sql_replaces_literals(raw, expected):
 
 
 def test_redact_sql_escaped_quotes_stay_inside_the_literal():
+    out = tools.redact_sql("SELECT 'dou''ble secret', \"tri\"\"ple secret\"")
+    assert out == "SELECT ?, ?"
+    assert "secret" not in out
+
+
+def test_redact_sql_backslash_quote_is_masked_whole():
+    # A backslash before a quote pairs the quotes differently under NO_BACKSLASH_ESCAPES or
+    # ANSI_QUOTES, and redact_sql cannot know the server's sql_mode: it masks the whole text.
     out = tools.redact_sql("SELECT 'it\\'s secret', 'dou''ble secret', \"x\\\"y secret\"")
-    assert out == "SELECT ?, ?, ?"
+    assert out == tools.REDACTED_UNPARSEABLE
     assert "secret" not in out
 
 
