@@ -1,10 +1,10 @@
 # mcp-mysql-ops
 
-<!-- mcp-name: io.github.riquinho/mcp-mysql-ops -->
+<!-- mcp-name: io.github.ritojoao/mysql-ops-mcp -->
 
 **Ask your AI assistant what your MySQL or MariaDB server is doing, and let it look. It can't touch anything.**
 
-[![CI](https://github.com/Riquinho/mcp-mysql-ops/actions/workflows/ci.yml/badge.svg)](https://github.com/Riquinho/mcp-mysql-ops/actions/workflows/ci.yml)
+[![CI](https://github.com/ritojoao/mcp-mysql-ops/actions/workflows/ci.yml/badge.svg)](https://github.com/ritojoao/mcp-mysql-ops/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![MySQL 5.7 | 8.0 | 8.4](https://img.shields.io/badge/MySQL-5.7%20%7C%208.0%20%7C%208.4-00758f)
@@ -126,7 +126,7 @@ environment variable: [docs/configuration.md](docs/configuration.md#environment)
 
 > The PyPI package is `mysql-ops-mcp` (`uvx mysql-ops-mcp`, `pipx install mysql-ops-mcp` or
 > `pip install mysql-ops-mcp`). The `mcp-mysql-ops` package on PyPI is a different project. From source:
-> `git clone https://github.com/Riquinho/mcp-mysql-ops && cd mcp-mysql-ops && uv sync && uv run mysql-ops-mcp --doctor`
+> `git clone https://github.com/ritojoao/mcp-mysql-ops && cd mcp-mysql-ops && uv sync && uv run mysql-ops-mcp --doctor`
 
 ## Safety model
 

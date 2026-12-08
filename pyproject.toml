@@ -29,10 +29,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Riquinho/mcp-mysql-ops"
-Repository = "https://github.com/Riquinho/mcp-mysql-ops"
-Issues = "https://github.com/Riquinho/mcp-mysql-ops/issues"
-Changelog = "https://github.com/Riquinho/mcp-mysql-ops/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/ritojoao/mcp-mysql-ops"
+Repository = "https://github.com/ritojoao/mcp-mysql-ops"
+Issues = "https://github.com/ritojoao/mcp-mysql-ops/issues"
+Changelog = "https://github.com/ritojoao/mcp-mysql-ops/blob/main/CHANGELOG.md"
 
 [project.scripts]
 mysql-ops-mcp = "mcp_mysql_ops.server:main"
