@@ -85,7 +85,13 @@ def _deadlock_count(s: Session, status: dict[str, Any]) -> int | None:
 
 
 def _quote_end(sql: str, i: int) -> int:
-    """Index of the quote closing the literal opened at ``sql[i]``, or -1 when unterminated."""
+    """Index of the quote closing the literal opened at ``sql[i]``, or -1 when unterminated.
+
+    Reads backslash as an escape (the server default). This copy is not the safety guard:
+    is_explainable also runs db.check_read_only, which reads the quotes in every sql_mode, and
+    redact_sql fails closed (unparseable marker) when a NO_BACKSLASH_ESCAPES text does not split
+    the same way.
+    """
     ch, n = sql[i], len(sql)
     j = i + 1
     while j < n:
