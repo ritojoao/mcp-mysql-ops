@@ -241,17 +241,9 @@ are in [docs/tools.md](docs/tools.md).
   HTTP authentication, security model.
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md).
 
-## Professional services
+## Contact
 
-Running MySQL or MariaDB in production? Beyond the open-source server, consulting is available for:
-
-- database health, performance and capacity reviews;
-- upgrade planning (5.7 and 8.0 end of life, 8.4 LTS) and zero-downtime migrations;
-- replication, failover and backup strategy;
-- adopting AI-assisted database operations safely: read-only access, least privilege, audit trail;
-- custom MCP tools and integrations for your stack.
-
-<!-- TODO: add consulting contact (email, site or LinkedIn) before making the repo public. -->
+Questions and bug reports: [GitHub issues](https://github.com/ritojoao/mcp-mysql-ops/issues). For anything else, contact the maintainer through the [ritojoao](https://github.com/ritojoao) GitHub profile.
 
 ## Contributing
 
@@ -263,8 +255,8 @@ Bug reports, test results from other versions or platforms, and pull requests ar
 
 ```bash
 uv sync
-uv run python -I -m pytest -q -m "not slow"   # fast path, about 20 s
-uv run python -I -m pytest -q                  # everything, as CI does (about 2.5 min); integration tests skip without MYSQL_TEST_HOST
+uv run python -I -m pytest -q -m "not slow"   # fast path, about 10 s on an Apple-silicon laptop
+uv run python -I -m pytest -q                  # everything, as CI does (about 80 s on the same laptop); integration tests skip without MYSQL_TEST_HOST
 uv run ruff check . && uv run ruff format --check . && uv run mypy src
 DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh
 DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh
