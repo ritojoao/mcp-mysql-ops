@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The read-only guard refuses `MASTER_GTID_WAIT()` (MariaDB) and `WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS()` (MySQL 5.7), blocking functions of the same class as `MASTER_POS_WAIT()`, which it already refused.
 - MySQL 9.x (checked on 9.7.4): `config_review` plugin inventory no longer fails with a syntax error
   (`library` is a reserved word there, the alias is quoted); `explain_digest` and `index_advice` ask for
   `explain_json_format_version = 1`, because 9.x defaults to a version 2 plan tree that the plan readers

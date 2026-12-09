@@ -25,6 +25,8 @@ REJECTED = [
     "SELECT `wait_for_executed_gtid_set`('uuid:1', 1)",
     "SELECT `release_all_locks`()",
     "SELECT `master_pos_wait`('f', 4)",
+    "SELECT `master_gtid_wait`('0-1-1', 100)",
+    "SELECT `wait_until_sql_thread_after_gtids`('a:1')",
 ]
 
 ACCEPTED = [
