@@ -266,18 +266,32 @@ def _binlog_retention(c: _Ctx) -> Any:
     days = c.num("expire_logs_days") or 0.0
     effective = seconds if seconds > 0 else days * 86400
     if effective == 0:
+        # binlog_expire_logs_seconds: MySQL 8.0.1+, MariaDB 10.6.1+. Older servers only have days.
+        has_seconds_var = (
+            c.info.at_least(10, 6, 1) if c.info.is_mariadb else c.info.at_least(8, 0, 1)
+        )
+        if has_seconds_var:
+            detail = (
+                "Both binlog_expire_logs_seconds and expire_logs_days are 0, so binlog files grow "
+                "until the disk is full."
+            )
+            advice = (
+                "Set binlog_expire_logs_seconds to at least the backup interval plus the replica "
+                "lag budget (for example 604800)."
+            )
+        else:
+            detail = "expire_logs_days is 0, so binlog files grow until the disk is full."
+            advice = (
+                "Set expire_logs_days to at least the backup interval plus the replica lag budget, "
+                "in days (for example 7)."
+            )
         return make_finding(
             "binlog_never_purged",
             "warning",
             "storage",
             "Binary logs are never purged automatically",
-            "Both binlog_expire_logs_seconds and expire_logs_days are 0, so binlog files grow "
-            "until the disk is full.",
-            managed_binlog_hint(
-                c.platform,
-                "Set binlog_expire_logs_seconds to at least the backup interval plus the replica "
-                "lag budget (for example 604800).",
-            ),
+            detail,
+            managed_binlog_hint(c.platform, advice),
         )
     if effective < 86400:
         return make_finding(
