@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `upgrade_check` no longer sends `VARIABLE_NAME IN ()` to `performance_schema.variables_info` when the upgrade step has no variable rules (8.4 -> 9.0, the default on 8.4): MySQL rejected it with a syntax error, so every default 8.4 report listed a false `variables_info` entry in `skipped_checks`. The query is skipped when there is nothing to look up.
 - The read-only guard refuses `MASTER_GTID_WAIT()` (MariaDB) and `WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS()` (MySQL 5.7), blocking functions of the same class as `MASTER_POS_WAIT()`, which it already refused.
 - MySQL 9.x (checked on 9.7.4): `config_review` plugin inventory no longer fails with a syntax error
   (`library` is a reserved word there, the alias is quoted); `explain_digest` and `index_advice` ask for
