@@ -25,10 +25,21 @@ def plug(name, status="ACTIVE", library=None):
     return {"name": name, "status": status, "type": "X", "library": library}
 
 
-def session(info, plugins, components=None, superusers=0, user_error=None):
+def probe(have):
+    """Answer the zero-row column probe like the server: unknown column raises 1054."""
+
+    def answer(sql, args):
+        col = sql.split()[1]
+        return [] if col in have else pymysql.err.OperationalError(1054, f"Unknown column '{col}'")
+
+    return answer
+
+
+def session(info, plugins, components=None, superusers=0, user_error=None, user_cols=()):
     responses = [
         (r"information_schema\.PLUGINS", plugins),
         (r"mysql\.component", components if components is not None else []),
+        (r"LIMIT 0", probe(user_cols)),
         (
             r"FROM mysql\.user",
             user_error or [{"n": superusers}],
@@ -126,12 +137,55 @@ def test_no_remote_superusers_no_audit_finding():
     assert "audit_plugin_missing" not in out
 
 
+def _count_sql(s):
+    return next(q for q, _ in s.queries if q.startswith("SELECT COUNT"))
+
+
+def test_locked_accounts_and_roles_are_excluded_when_columns_exist():
+    s = session(MYSQL84, [plug("InnoDB")], user_cols=["account_locked"])
+    plugin_review(s)
+    sql = _count_sql(s)
+    assert "account_locked <> 'Y'" in sql and "is_role" not in sql  # MySQL 8 has no is_role
+    s = session(MARIADB106, [plug("InnoDB")], user_cols=["account_locked", "is_role"])
+    plugin_review(s)
+    sql = _count_sql(s)
+    assert "account_locked <> 'Y'" in sql and "is_role <> 'Y'" in sql
+
+
+def test_only_locked_superuser_gives_zero_and_no_audit_finding():
+    # the server applies the filter; the fake answers 1 without it and 0 with it
+    def count(sql, args):
+        return [{"n": 0 if "account_locked <> 'Y'" in sql else 1}]
+
+    s = FakeSession(
+        MYSQL84,
+        [
+            (r"information_schema\.PLUGINS", [plug("InnoDB")]),
+            (r"mysql\.component", []),
+            (r"LIMIT 0", probe(["account_locked"])),
+            (r"FROM mysql\.user", count),
+            (r"SELECT @@", [{}]),
+        ],
+    )
+    inv = plugin_review(s)
+    assert inv["remote_superusers"] == 0
+    assert "audit_plugin_missing" not in {f["id"] for f in _findings(s)}
+
+
+def test_old_server_without_columns_keeps_plain_query():
+    s = session(MYSQL57, [plug("InnoDB")], superusers=2)
+    assert plugin_review(s)["remote_superusers"] == 2
+    sql = _count_sql(s)
+    assert "account_locked" not in sql and "is_role" not in sql
+
+
 def test_collector_fails_soft():
     s = FakeSession(
         MYSQL84,
         [
             (r"information_schema\.PLUGINS", pymysql.err.OperationalError(1227, "denied")),
             (r"mysql\.component", pymysql.err.OperationalError(1142, "denied")),
+            (r"LIMIT 0", pymysql.err.OperationalError(1142, "denied")),
             (r"FROM mysql\.user", pymysql.err.OperationalError(1142, "denied")),
         ],
     )
