@@ -344,6 +344,8 @@ def _err(code, msg):
         (_err(3024, "Query execution was interrupted"), "statement timeout"),
         (_err(1969, "Query execution was interrupted"), "statement timeout"),
         (ConnectionRefusedError("refused"), "host unreachable"),
+        (_err(2006, "MySQL server has gone away"), "lost after"),
+        (_err(2013, "Lost connection"), "lost after"),
     ],
 )
 def test_run_maps_errors(monkeypatch, exc, needle):
@@ -355,6 +357,24 @@ def test_run_maps_errors(monkeypatch, exc, needle):
     finally:
         server.set_settings(None)
     assert "hunter2" not in str(got.value)
+
+
+@pytest.mark.parametrize("code", [2006, 2013])
+def test_map_error_connection_lost_names_code_host_and_attempts(code):
+    exc = _err(code, "gone")
+    exc.mcp_attempts = 2  # type: ignore[attr-defined]
+    text = server.map_error(exc, Settings(host="db1", port=3307))
+    assert text.startswith(f"MySQL error {code}: connection to db1:3307 lost after 2 attempt(s)")
+    assert "Retry the call." in text
+
+
+def test_map_error_without_code_returns_plain_text():
+    assert server.map_error(ValueError("x"), None) == "x"
+
+
+def test_map_error_without_settings_names_the_server():
+    text = server.map_error(_err(2006, "gone"), None)
+    assert "connection to the server lost after 1 attempt(s)" in text
 
 
 def test_run_reports_attempts(monkeypatch):
