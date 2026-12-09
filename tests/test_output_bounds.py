@@ -218,6 +218,19 @@ def test_run_trims_any_result(huge, monkeypatch):
     assert out["rows"] and out["truncated"] is True
 
 
+def test_trim_returns_over_limit_result_when_no_list_can_shrink():
+    big = {
+        "findings": [{"id": "a", "detail": "x" * 5000} for _ in range(10)],
+        "blob": "y" * 3000,
+    }
+    out = trim_to_budget(big, 1)
+    assert json_size(out) > 1024
+    assert out["response_truncated"]["items_kept"] == {"findings": {"kept": 1, "of": 10}}
+    assert out["findings"] == big["findings"][:1]
+    assert out["truncated"] is True
+    assert out["blob"] == big["blob"]
+
+
 # --- the audit itself must be able to fail -------------------------------------------------
 
 
