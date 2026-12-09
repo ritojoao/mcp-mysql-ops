@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ssl
+
 import pymysql
 import pytest
 
@@ -238,3 +240,57 @@ def test_connect_retries_env():
         Settings.from_env({"MYSQL_CONNECT_RETRIES": "abc"})
     with pytest.raises(ValueError, match="MYSQL_CONNECT_RETRIES"):
         Settings.from_env({"MYSQL_CONNECT_RETRIES": "99"})
+
+
+def _wrapped(code, cause):
+    err = pymysql.err.OperationalError(code, "Can't connect")
+    err.__cause__ = cause
+    return err
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ssl.SSLCertVerificationError("certificate verify failed"),
+        FileNotFoundError(2, "No such file or directory"),
+        PermissionError(13, "Permission denied"),
+        _wrapped(2003, ssl.SSLError("CERTIFICATE_VERIFY_FAILED")),
+        _wrapped(2003, FileNotFoundError(2, "No such file or directory")),
+        _wrapped(2003, PermissionError(13, "Permission denied")),
+    ],
+    ids=["ssl", "no-file", "perm", "wrapped-ssl", "wrapped-no-file", "wrapped-perm"],
+)
+def test_tls_config_errors_are_not_retried(monkeypatch, error):
+    calls = flaky(monkeypatch, [error] * 5)
+    sleeps: list[float] = []
+    with pytest.raises(type(error)) as exc:
+        with db.open_session(Settings(), sleep=sleeps.append):
+            pass
+    assert len(calls) == 1 and sleeps == [] and exc.value.mcp_attempts == 1
+
+
+def test_context_ssl_error_is_not_retried(monkeypatch):
+    err = pymysql.err.OperationalError(2003, "Can't connect")
+    err.__context__ = ssl.SSLError("bad")
+    calls = flaky(monkeypatch, [err] * 5)
+    with pytest.raises(pymysql.err.OperationalError):
+        with db.open_session(Settings(), sleep=lambda _w: None):
+            pass
+    assert len(calls) == 1
+
+
+def test_2003_without_ssl_cause_still_retried(monkeypatch):
+    calls = flaky(monkeypatch, [_wrapped(2003, ConnectionRefusedError("refused"))] * 5)
+    sleeps: list[float] = []
+    with pytest.raises(pymysql.err.OperationalError):
+        with db.open_session(Settings(), sleep=sleeps.append):
+            pass
+    assert len(calls) == 3 and sleeps == [0.5, 1.0]
+
+
+def test_missing_unix_socket_is_still_retried(monkeypatch):
+    err = _wrapped(2002, FileNotFoundError(2, "No such file or directory"))
+    calls = flaky(monkeypatch, [err])
+    with db.open_session(Settings(unix_socket="/run/mysqld.sock"), sleep=lambda _w: None):
+        pass
+    assert len(calls) == 2
