@@ -844,7 +844,7 @@ def _table_indexes_detail(s: Session, schema: str, table: str, rows: int | None)
     if _perf_schema_on(s):
         try:
             for r in s.all(
-                """SELECT INDEX_NAME AS index_name, COUNT_READ AS reads, COUNT_WRITE AS writes
+                """SELECT INDEX_NAME AS index_name, COUNT_READ AS `reads`, COUNT_WRITE AS `writes`
                    FROM performance_schema.table_io_waits_summary_by_index_usage
                    WHERE OBJECT_SCHEMA = %s AND OBJECT_NAME = %s AND INDEX_NAME IS NOT NULL""",
                 [schema, table],
@@ -1125,8 +1125,8 @@ def table_detail(s: Session, schema: str, table: str) -> dict[str, Any]:
                 "available": True,
                 **(
                     s.all(
-                        """SELECT COUNT_STAR AS operations, COUNT_READ AS reads,
-                                  COUNT_WRITE AS writes, SUM_TIMER_READ AS timer_read,
+                        """SELECT COUNT_STAR AS operations, COUNT_READ AS `reads`,
+                                  COUNT_WRITE AS `writes`, SUM_TIMER_READ AS timer_read,
                                   SUM_TIMER_WRITE AS timer_write
                            FROM performance_schema.table_lock_waits_summary_by_table
                            WHERE OBJECT_SCHEMA = %s AND OBJECT_NAME = %s""",
