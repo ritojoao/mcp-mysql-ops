@@ -832,7 +832,7 @@ def transaction_health(
         return out
     try:
         rows = s.all(
-            "SELECT COUNT_STAR AS total, COUNT_READ_WRITE AS read_write, "
+            "SELECT COUNT_STAR AS total, COUNT_READ_WRITE AS `read_write`, "
             "COUNT_READ_ONLY AS read_only "
             "FROM performance_schema.events_transactions_summary_global_by_event_name "
             "WHERE EVENT_NAME = 'transaction'"
