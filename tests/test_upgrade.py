@@ -165,6 +165,24 @@ def test_native_password_severity_depends_on_target():
     assert "upgrade_native_password" not in ids(tools.upgrade_check(make(MYSQL80)))
 
 
+def test_native_password_title_counts_exact_below_the_row_cap():
+    rows = [{"User": f"u{i}", "Host": "%"} for i in range(3)]
+    f = ids(tools.upgrade_check(make(MYSQL80, native=rows)))["upgrade_native_password"]
+    assert f["title"].startswith("3 account(s) use mysql_native_password")
+
+
+def test_native_password_title_says_at_least_when_capped():
+    rows = [{"User": f"u{i}", "Host": "%"} for i in range(200)]
+    f = ids(tools.upgrade_check(make(MYSQL80, native=rows)))["upgrade_native_password"]
+    assert f["title"].startswith("at least 200 account(s) use mysql_native_password")
+
+
+def test_partition_title_says_at_least_when_capped():
+    rows = [{"schema_name": "d", "table_name": f"t{i}", "engine": "MyISAM"} for i in range(200)]
+    f = ids(tools.upgrade_check(make(MYSQL57, parts=rows)))["upgrade_non_innodb_partitions"]
+    assert f["title"].startswith("at least 200 partitioned table(s)")
+
+
 # --- schema ------------------------------------------------------------------------------
 
 
