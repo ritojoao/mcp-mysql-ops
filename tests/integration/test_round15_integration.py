@@ -9,7 +9,7 @@ import pytest
 from mcp_mysql_ops import server, tools
 from mcp_mysql_ops.db import Settings
 
-from .conftest import HOST, PORT
+from .conftest import HOST, PORT, ROOT_PASSWORD
 
 pytestmark = pytest.mark.integration
 
@@ -83,6 +83,24 @@ def test_access_check_expands_default_role(root, role_user):
         )
     # the role privilege is visible to the grant assessment: SELECT on mysql.* is not excess
     assert "errors" not in out
+
+
+def test_users_expands_roles_and_ignores_role_rows(root, role_user):
+    """users() sees role edges without an is_role column and does not flag the role row."""
+    maria = _is_mariadb(root)
+    with root.cursor() as c:
+        c.execute(f"GRANT SUPER ON *.* TO '{ROLE}'")
+    out = _run(Settings(host=HOST, port=PORT, user="root", password=ROOT_PASSWORD), tools.users)
+    by_name = {a["User"]: a for a in out["accounts"]}
+    role_row = by_name[ROLE]
+    assert "empty_password" not in role_row["flags"]
+    if maria:
+        return  # role expansion reads mysql.role_edges, which MariaDB does not have
+    assert out["role_edges"] >= 1
+    acct = by_name[USER]
+    assert acct["roles"] == [f"'{ROLE}'@'%'"]
+    assert acct["superuser_via_role"] is True
+    assert "remote_superuser" in acct["flags"]
 
 
 def test_role_cleanup_leaves_nothing(root):

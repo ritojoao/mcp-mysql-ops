@@ -193,6 +193,7 @@ def test_users_never_selects_password_columns():
         [
             ("information_schema.COLUMNS", [{"c": c} for c in names]),
             ("FROM mysql.user", [{"User": "app", "Host": "%", "plugin": "x", "empty_password": 0}]),
+            (r"mysql\.(role_edges|default_roles)", []),
         ],
     )
     res = tools.users(s)

@@ -8,6 +8,7 @@ from mcp_mysql_ops import advisor, tools
 
 from .fakes import MARIADB118, MYSQL84, FakeSession
 
+# MySQL 8 has no is_role column; MariaDB adds it.
 COLS = [
     "Host",
     "User",
@@ -17,7 +18,6 @@ COLS = [
     "password_expired",
     "password_lifetime",
     "ssl_type",
-    "is_role",
     "Select_priv",
     "Super_priv",
     "Grant_priv",
@@ -35,7 +35,6 @@ def acct(user, host, **kw):
         "password_expired": "N",
         "password_lifetime": 90,
         "ssl_type": "ANY",
-        "is_role": "N",
         "Select_priv": "N",
         "Super_priv": "N",
         "Grant_priv": "N",
@@ -52,7 +51,10 @@ def session(rows, *, edges=None, defaults=(), secure="OFF", lifetime="0", info=M
         return [{"Variable_name": n, "Value": data[n]} for n in args]
 
     responses = [
-        ("information_schema.COLUMNS", [{"c": c} for c in COLS]),
+        (
+            "information_schema.COLUMNS",
+            [{"c": c} for c in ([*COLS, "is_role"] if info.is_mariadb else COLS)],
+        ),
         ("FROM mysql.user", rows),
         ("SHOW GLOBAL VARIABLES", variables),
         ("mysql.default_roles", list(defaults)),
@@ -132,8 +134,8 @@ def test_role_privileges_are_expanded_transitively():
     admin_role = ("dba_role", "%")
     outer_role = ("ops_role", "%")
     rows = [
-        acct(*admin_role, is_role="Y", account_locked="Y", Super_priv="Y"),
-        acct(*outer_role, is_role="Y", account_locked="Y"),
+        acct(*admin_role, account_locked="Y", Super_priv="Y"),
+        acct(*outer_role, account_locked="Y"),
         acct("carol", "10.1.%"),
         acct("dave", "10.1.%"),
     ]
@@ -155,12 +157,36 @@ def test_role_privileges_are_expanded_transitively():
     assert res["role_edges"] == 2
 
 
+def test_role_row_is_not_risky_and_user_gets_superuser_via_role():
+    role = ("rr1", "%")
+    rows = [
+        acct(*role, account_locked="Y", Super_priv="Y", empty_password=1),
+        acct("u1", "%", ssl_type="ANY"),
+    ]
+    res = tools.users(session(rows, edges=[edge(role, ("u1", "%"))]))
+    role_row = next(a for a in res["accounts"] if a["User"] == "rr1")
+    assert "empty_password" not in role_row["flags"] and role_row["empty_password"] is False
+    assert role_row["is_role_account"] is True
+    assert res["risky_count"] == 0
+    u1 = next(a for a in res["accounts"] if a["User"] == "u1")
+    assert u1["superuser_via_role"] is True and "remote_superuser" in u1["flags"]
+    assert res["role_edges"] == 1
+
+
+def test_mariadb_role_row_is_not_risky_and_edges_are_not_read():
+    rows = [acct("dba", "", is_role="Y", account_locked="Y", empty_password=1)]
+    s = session(rows, info=MARIADB118)
+    res = tools.users(s)
+    assert res["risky_count"] == 0 and res["role_edges"] == 0
+    assert not s.sql_seen("role_edges")
+
+
 def test_role_cycle_terminates():
     a, b = ("a_role", "%"), ("b_role", "%")
     assert tools.expand_roles([(a, b), (b, a)]) == {a: [b], b: [a]}
     rows = [
-        acct(*a, is_role="Y", account_locked="Y", Super_priv="Y"),
-        acct(*b, is_role="Y", account_locked="Y"),
+        acct(*a, account_locked="Y", Super_priv="Y"),
+        acct(*b, account_locked="Y"),
         acct("u", "%"),
     ]
     res = tools.users(session(rows, edges=[edge(a, b), edge(b, a), edge(b, ("u", "%"))]))
