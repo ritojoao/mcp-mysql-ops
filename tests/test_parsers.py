@@ -85,6 +85,25 @@ def test_normalize_replica_row_broken():
     assert out["summary"]["lag_seconds"] is None
 
 
+def test_normalize_replica_row_connecting_with_sql_stopped_is_broken():
+    for io_key, sql_key, lag_key in (
+        ("Replica_IO_Running", "Replica_SQL_Running", "Seconds_Behind_Source"),
+        ("Slave_IO_Running", "Slave_SQL_Running", "Seconds_Behind_Master"),
+    ):
+        out = normalize_replica_row({io_key: "Connecting", sql_key: "No", lag_key: None})
+        assert out["summary"]["health"] == "broken"
+        assert out["summary"]["Replica_SQL_Running"] == "No"
+
+
+def test_normalize_replica_row_connecting_with_sql_running():
+    for io_key, sql_key in (
+        ("Replica_IO_Running", "Replica_SQL_Running"),
+        ("Slave_IO_Running", "Slave_SQL_Running"),
+    ):
+        out = normalize_replica_row({io_key: "Connecting", sql_key: "Yes"})
+        assert out["summary"]["health"] == "connecting"
+
+
 def test_summarize_status_findings():
     status = {
         "Uptime": "1000",
