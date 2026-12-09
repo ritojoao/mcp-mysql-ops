@@ -7,6 +7,7 @@ import decimal
 import json
 import os
 import re
+import ssl
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -598,8 +599,33 @@ def connect(settings: Settings) -> pymysql.connections.Connection:
     return pymysql.connect(**kwargs)
 
 
-def is_retryable_connect_error(exc: BaseException) -> bool:
-    """True for transient connection-establishment failures (never auth or too many connections)."""
+_TLS_TRANSIENT = (ssl.SSLEOFError, ssl.SSLZeroReturnError)
+
+
+def _is_tls_config_error(exc: BaseException, unix_socket: bool) -> bool:
+    """True if the exception or its cause/context is a TLS or CA-file failure (not transient)."""
+    kinds: tuple[type[BaseException], ...] = (ssl.SSLError,)
+    if not unix_socket:  # a missing socket file is transient; a missing CA file is not
+        kinds += (FileNotFoundError, PermissionError)
+    seen: set[int] = set()
+    stack: list[BaseException | None] = [exc]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, _TLS_TRANSIENT):  # connection cut mid-handshake: network, not config
+            continue
+        if isinstance(cur, kinds):
+            return True
+        stack.extend((cur.__cause__, cur.__context__))
+    return False
+
+
+def is_retryable_connect_error(exc: BaseException, unix_socket: bool = False) -> bool:
+    """True for transient connect failures (never auth, TLS or too many connections)."""
+    if _is_tls_config_error(exc, unix_socket):
+        return False
     if isinstance(exc, pymysql.err.MySQLError):
         return bool(exc.args) and exc.args[0] in RETRYABLE_CONNECT_ERRORS
     return isinstance(exc, (OSError, ConnectionError))
@@ -631,7 +657,7 @@ def _establish(
                 except Exception:  # noqa: BLE001 - the connection is already broken
                     pass
             exc.mcp_attempts = attempt  # type: ignore[attr-defined]
-            if attempt > retries or not is_retryable_connect_error(exc):
+            if attempt > retries or not is_retryable_connect_error(exc, bool(settings.unix_socket)):
                 raise
             wait = CONNECT_BACKOFF_SECONDS[min(attempt - 1, len(CONNECT_BACKOFF_SECONDS) - 1)]
             sleep(wait)
