@@ -18,13 +18,30 @@ def _error(exc: BaseException) -> str:
     return str(exc.args[-1]) if exc.args else str(exc)
 
 
+def _user_columns(s: Session) -> set[str]:
+    """Which of account_locked / is_role mysql.user has; a failed probe counts as absent.
+
+    A zero-row SELECT of the column is the probe, so a missing column (error 1054) or an
+    unreadable table leaves the plain count query in place.
+    """
+    found: set[str] = set()
+    for col in ("account_locked", "is_role"):
+        try:
+            s.all(f"SELECT {col} FROM mysql.user LIMIT 0")
+        except pymysql.err.MySQLError:
+            continue
+        found.add(col)
+    return found
+
+
 def plugin_review(s: Session) -> dict[str, Any]:
     """Loaded plugins, MySQL 8.0+ components and the remote superuser count.
 
     ``plugins`` come from information_schema.PLUGINS (MySQL and MariaDB); ``components`` from
     mysql.component on MySQL 8.0+ (``None`` when not applicable or not readable);
-    ``remote_superusers`` counts mysql.user accounts with SUPER outside localhost (``None`` when
-    unreadable). Nothing is installed or changed. Unreadable parts are listed in ``errors``.
+    ``remote_superusers`` counts mysql.user accounts with SUPER outside localhost, skipping locked
+    accounts and roles (``None`` when unreadable). Nothing is installed or changed.
+    Unreadable parts are listed in ``errors``.
     """
     errors: dict[str, str] = {}
     plugins: list[dict[str, Any]] | None = None
@@ -60,9 +77,13 @@ def plugin_review(s: Session) -> dict[str, Any]:
     remote_superusers: int | None = None
     try:
         marks = ",".join(["%s"] * len(_LOCAL_HOSTS))
+        # Locked accounts and roles cannot log in. account_locked exists on MySQL 5.7.6+ and
+        # MariaDB 10.4+, is_role on MariaDB 10.0+ only; filter on the columns the server has.
+        cols = _user_columns(s)
+        extra = "".join(f" AND {c} <> 'Y'" for c in ("account_locked", "is_role") if c in cols)
         row = s.one(
             "SELECT COUNT(*) AS n FROM mysql.user "
-            f"WHERE Super_priv = 'Y' AND Host NOT IN ({marks})",
+            f"WHERE Super_priv = 'Y' AND Host NOT IN ({marks}){extra}",
             list(_LOCAL_HOSTS),
         )
         if row is not None:
