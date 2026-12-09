@@ -294,3 +294,42 @@ def test_missing_unix_socket_is_still_retried(monkeypatch):
     with db.open_session(Settings(unix_socket="/run/mysqld.sock"), sleep=lambda _w: None):
         pass
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ssl.SSLEOFError(8, "EOF occurred in violation of protocol"),
+        ssl.SSLZeroReturnError(6, "TLS/SSL connection has been closed"),
+        _wrapped(2013, ssl.SSLEOFError(8, "EOF occurred in violation of protocol")),
+        _wrapped(2013, ssl.SSLZeroReturnError(6, "TLS/SSL connection has been closed")),
+    ],
+    ids=["eof", "zero-return", "wrapped-eof", "wrapped-zero-return"],
+)
+def test_tls_handshake_reset_is_retried(monkeypatch, error):
+    calls = flaky(monkeypatch, [error] * 5)
+    sleeps: list[float] = []
+    with pytest.raises(type(error)) as exc:
+        with db.open_session(Settings(), sleep=sleeps.append):
+            pass
+    assert len(calls) == 3 and sleeps == [0.5, 1.0] and exc.value.mcp_attempts == 3
+
+
+def test_context_ssl_eof_is_retried(monkeypatch):
+    err = pymysql.err.OperationalError(2013, "Lost connection")
+    err.__context__ = ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+    calls = flaky(monkeypatch, [err] * 5)
+    sleeps: list[float] = []
+    with pytest.raises(pymysql.err.OperationalError):
+        with db.open_session(Settings(), sleep=sleeps.append):
+            pass
+    assert len(calls) == 3 and sleeps == [0.5, 1.0]
+
+
+def test_cert_verification_error_wrapped_in_2013_is_not_retried(monkeypatch):
+    calls = flaky(monkeypatch, [_wrapped(2013, ssl.SSLCertVerificationError("bad cert"))] * 5)
+    sleeps: list[float] = []
+    with pytest.raises(pymysql.err.OperationalError):
+        with db.open_session(Settings(), sleep=sleeps.append):
+            pass
+    assert len(calls) == 1 and sleeps == []

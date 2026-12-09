@@ -599,6 +599,9 @@ def connect(settings: Settings) -> pymysql.connections.Connection:
     return pymysql.connect(**kwargs)
 
 
+_TLS_TRANSIENT = (ssl.SSLEOFError, ssl.SSLZeroReturnError)
+
+
 def _is_tls_config_error(exc: BaseException, unix_socket: bool) -> bool:
     """True if the exception or its cause/context is a TLS or CA-file failure (not transient)."""
     kinds: tuple[type[BaseException], ...] = (ssl.SSLError,)
@@ -611,6 +614,8 @@ def _is_tls_config_error(exc: BaseException, unix_socket: bool) -> bool:
         if cur is None or id(cur) in seen:
             continue
         seen.add(id(cur))
+        if isinstance(cur, _TLS_TRANSIENT):  # connection cut mid-handshake: network, not config
+            continue
         if isinstance(cur, kinds):
             return True
         stack.extend((cur.__cause__, cur.__context__))
