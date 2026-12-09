@@ -100,8 +100,12 @@ def users(s: Session) -> dict[str, Any]:
             if st:
                 inherited["superuser"] |= st["superuser"]
                 inherited["grant"] |= st["grant"]
-        is_role = r.get("is_role") == "Y" or acct in roles["role_accounts"]
-        locked = r.get("account_locked") == "Y" or is_role
+        # MySQL lets a login account be granted as a role: only a locked account that is
+        # granted counts as a role (CREATE ROLE locks it). Unlocked accounts keep every flag.
+        is_role = r.get("is_role") == "Y" or (
+            acct in roles["role_accounts"] and r.get("account_locked") == "Y"
+        )
+        locked = r.get("account_locked") == "Y" or r.get("is_role") == "Y"
         remote = str(r.get("Host")) not in LOCAL_HOSTS
         if not locked and remote and (priv_state["superuser"] or inherited["superuser"]):
             flags.append("remote_superuser")

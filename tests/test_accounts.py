@@ -173,6 +173,45 @@ def test_role_row_is_not_risky_and_user_gets_superuser_via_role():
     assert res["role_edges"] == 1
 
 
+def test_unlocked_login_user_granted_as_role_keeps_empty_password():
+    login = ("rv_login", "%")
+    rows = [
+        acct(*login, empty_password=1),
+        acct("rv_m", "%", account_locked="Y"),
+    ]
+    res = tools.users(session(rows, edges=[edge(login, ("rv_m", "%"))]))
+    row = next(a for a in res["accounts"] if a["User"] == "rv_login")
+    assert "empty_password" in row["flags"] and row["empty_password"] is True
+    assert not row.get("is_role_account")
+    assert res["risky_count"] == 1
+
+
+def test_unlocked_super_user_granted_as_role_keeps_remote_flags():
+    login = ("rv_admin", "%")
+    rows = [
+        acct(*login, Super_priv="Y", ssl_type=""),
+        acct("rv_m", "%"),
+    ]
+    res = tools.users(session(rows, edges=[edge(login, ("rv_m", "%"))]))
+    flags = flags_of(res, "rv_admin", "%")
+    assert "remote_superuser" in flags and "remote_without_tls" in flags
+    row = next(a for a in res["accounts"] if a["User"] == "rv_admin")
+    assert not row.get("is_role_account")
+
+
+def test_locked_created_role_is_role_account_and_not_counted_for_empty_password():
+    role = ("rv_role", "%")
+    rows = [
+        acct(*role, account_locked="Y", empty_password=1),
+        acct("rv_m", "%"),
+    ]
+    res = tools.users(session(rows, edges=[edge(role, ("rv_m", "%"))]))
+    row = next(a for a in res["accounts"] if a["User"] == "rv_role")
+    assert row["is_role_account"] is True
+    assert "empty_password" not in row["flags"] and row["empty_password"] is False
+    assert res["risky_count"] == 0
+
+
 def test_mariadb_role_row_is_not_risky_and_edges_are_not_read():
     rows = [acct("dba", "", is_role="Y", account_locked="Y", empty_password=1)]
     s = session(rows, info=MARIADB118)
