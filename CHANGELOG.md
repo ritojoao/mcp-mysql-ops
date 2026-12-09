@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Tests: two regexes in `tests/test_storage_review.py` are raw strings, so the suite no longer warns about an invalid escape sequence; `tests/test_source_hygiene.py` fails on any such warning in `src` or `tests`. No change to the package.
+
 ## [0.16.1] - 2026-12-08
 
 ### Changed
