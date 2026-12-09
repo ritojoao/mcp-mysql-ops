@@ -624,7 +624,11 @@ def deadlock_analysis(s: Session) -> dict[str, Any]:
                 "see access_check"
             )
         raise
-    latest = parse_deadlock((row or {}).get("Status", "") or "")
+    status_text = (row or {}).get("Status", "") or ""
+    if "LATEST DETECTED DEADLOCK" in parse_innodb_status(status_text):
+        latest = parse_deadlock(status_text)
+    else:
+        latest = {"found": False}  # server never logged a deadlock: no section in the status
     if getattr(s, "redact_sql", True):
         latest = redact_deadlock(latest)
     status = s.status(["Innodb_deadlocks"])  # MariaDB counter; MySQL uses INNODB_METRICS
