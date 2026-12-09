@@ -23,6 +23,9 @@ All notable changes to this project are documented here. The format follows
 - Connect no longer retries TLS failures (certificate verify, missing or unreadable CA file); they fail on the first attempt. A TLS EOF or close during the handshake is still retried.
 - `upgrade_check` titles no longer present the 200-row cap as the exact count of accounts or partitioned tables; they say `at least 200`.
 - `plugin_review` no longer counts roles and locked accounts in `remote_superusers`. On MariaDB only roles are left out, because `mysql.user` has no `account_locked` column there.
+- `connection_summary` keeps the full IPv6 address in `client_host` instead of collapsing it to its first group or an empty string.
+- `session_detail` statement and wait rows report `timer_ms: null` when performance_schema returns a NULL timer, instead of `0.0`.
+- `users` expands roles on MySQL 8, where `mysql.user` has no `is_role` column: it reads `mysql.role_edges`, adds `is_role_account`, and no longer counts a locked role account in `risky_count` for `empty_password`. An unlocked account that is granted as a role keeps all its flags.
 - `deadlock_analysis` no longer reports `found: true` with a `parse_error` when the server has logged no deadlock; `latest` is `{"found": false}`.
 - Tests: the read-only guard suite pins the refusal of executable comments that hold no forbidden clause. No change to the package.
 
