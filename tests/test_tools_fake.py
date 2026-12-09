@@ -824,3 +824,24 @@ def test_connection_summary_and_long_transactions_use_processlist_source():
     assert s.sql_seen("FROM performance_schema.processlist")
     assert s.sql_seen("JOIN performance_schema.processlist p")
     assert not s.sql_seen("information_schema.PROCESSLIST")
+
+
+def test_connection_summary_strips_only_the_last_port_for_ipv6_hosts():
+    s = FakeSession(
+        MYSQL84,
+        [
+            ps_state(True),
+            ("FROM performance_schema.processlist", []),
+            ("SHOW GLOBAL STATUS", []),
+            ("SHOW GLOBAL VARIABLES", []),
+        ],
+    )
+    tools.connection_summary(s)
+    sql = next(q for q, _ in s.queries if "client_host" in q)
+    expr = (
+        "IF(HOST LIKE '%:%', "
+        "LEFT(HOST, CHAR_LENGTH(HOST) - CHAR_LENGTH(SUBSTRING_INDEX(HOST, ':', -1)) - 1), HOST)"
+    )
+    assert f"{expr} AS client_host" in sql
+    assert f"GROUP BY USER, {expr}, DB, COMMAND" in sql
+    assert "SUBSTRING_INDEX(HOST, ':', 1)" not in sql

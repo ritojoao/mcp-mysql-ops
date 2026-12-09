@@ -831,3 +831,11 @@ def test_table_detail_degrades_without_mysql_stats_and_perf_schema(info):
     for key in ("io", "lock_waits", "top_digests"):
         assert d[key]["reason"] == "performance_schema is OFF"
     assert not s.sql_seen("performance_schema.table_")
+
+
+def test_stmt_row_timer_ms_is_null_when_server_did_not_time_the_statement():
+    from mcp_mysql_ops.collectors.activity import _stmt_row
+
+    assert _stmt_row({"query": "x", "timer_wait": None})["timer_ms"] is None
+    assert _stmt_row({"query": "x", "timer_wait": 2_000_000_000})["timer_ms"] == 2.0
+    assert _stmt_row({"query": "x", "timer_wait": 0})["timer_ms"] == 0.0

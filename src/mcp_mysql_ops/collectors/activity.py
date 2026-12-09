@@ -59,12 +59,19 @@ def processlist(
     return {"count": len(rows), "sessions": _rd_rows(s, rows, "query")}
 
 
+# Strip only the trailing ":port" so IPv6 hosts such as "::1:49164" keep their address.
+_CLIENT_HOST = (
+    "IF(HOST LIKE '%:%', "
+    "LEFT(HOST, CHAR_LENGTH(HOST) - CHAR_LENGTH(SUBSTRING_INDEX(HOST, ':', -1)) - 1), HOST)"
+)
+
+
 def connection_summary(s: Session) -> dict[str, Any]:
     by = s.all(
-        f"""SELECT USER AS user, SUBSTRING_INDEX(HOST, ':', 1) AS client_host, DB AS db,
+        f"""SELECT USER AS user, {_CLIENT_HOST} AS client_host, DB AS db,
                   COMMAND AS command, COUNT(*) AS sessions, MAX(TIME) AS max_time_seconds
            FROM {_processlist_table(s)}
-           GROUP BY USER, SUBSTRING_INDEX(HOST, ':', 1), DB, COMMAND
+           GROUP BY USER, {_CLIENT_HOST}, DB, COMMAND
            ORDER BY sessions DESC"""
     )
     status = s.status(["Threads_connected", "Threads_running", "Max_used_connections"])
@@ -354,7 +361,8 @@ def _stmt_row(r: dict[str, Any], redact: bool = True) -> dict[str, Any]:
     r = dict(r)
     if redact and isinstance(r.get("query"), str):
         r["query"] = redact_sql(r["query"])
-    r["timer_ms"] = round(_ms(r.pop("timer_wait", None)), 3)
+    timer = r.pop("timer_wait", None)
+    r["timer_ms"] = None if timer is None else round(_ms(timer), 3)
     return r
 
 
