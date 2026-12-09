@@ -1,10 +1,10 @@
 # mcp-mysql-ops
 
-<!-- mcp-name: io.github.riquinho/mcp-mysql-ops -->
+<!-- mcp-name: io.github.ritojoao/mysql-ops-mcp -->
 
 **Ask your AI assistant what your MySQL or MariaDB server is doing, and let it look. It can't touch anything.**
 
-[![CI](https://github.com/Riquinho/mcp-mysql-ops/actions/workflows/ci.yml/badge.svg)](https://github.com/Riquinho/mcp-mysql-ops/actions/workflows/ci.yml)
+[![CI](https://github.com/ritojoao/mcp-mysql-ops/actions/workflows/ci.yml/badge.svg)](https://github.com/ritojoao/mcp-mysql-ops/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![MySQL 5.7 | 8.0 | 8.4](https://img.shields.io/badge/MySQL-5.7%20%7C%208.0%20%7C%208.4-00758f)
@@ -126,7 +126,7 @@ environment variable: [docs/configuration.md](docs/configuration.md#environment)
 
 > The PyPI package is `mysql-ops-mcp` (`uvx mysql-ops-mcp`, `pipx install mysql-ops-mcp` or
 > `pip install mysql-ops-mcp`). The `mcp-mysql-ops` package on PyPI is a different project. From source:
-> `git clone https://github.com/Riquinho/mcp-mysql-ops && cd mcp-mysql-ops && uv sync && uv run mysql-ops-mcp --doctor`
+> `git clone https://github.com/ritojoao/mcp-mysql-ops && cd mcp-mysql-ops && uv sync && uv run mysql-ops-mcp --doctor`
 
 ## Safety model
 
@@ -241,17 +241,9 @@ are in [docs/tools.md](docs/tools.md).
   HTTP authentication, security model.
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md).
 
-## Professional services
+## Contact
 
-Running MySQL or MariaDB in production? Beyond the open-source server, consulting is available for:
-
-- database health, performance and capacity reviews;
-- upgrade planning (5.7 and 8.0 end of life, 8.4 LTS) and zero-downtime migrations;
-- replication, failover and backup strategy;
-- adopting AI-assisted database operations safely: read-only access, least privilege, audit trail;
-- custom MCP tools and integrations for your stack.
-
-<!-- TODO: add consulting contact (email, site or LinkedIn) before making the repo public. -->
+Questions and bug reports: [GitHub issues](https://github.com/ritojoao/mcp-mysql-ops/issues). For anything else, contact the maintainer through the [ritojoao](https://github.com/ritojoao) GitHub profile.
 
 ## Contributing
 
@@ -263,8 +255,8 @@ Bug reports, test results from other versions or platforms, and pull requests ar
 
 ```bash
 uv sync
-uv run python -I -m pytest -q -m "not slow"   # fast path, about 20 s
-uv run python -I -m pytest -q                  # everything, as CI does (about 2.5 min); integration tests skip without MYSQL_TEST_HOST
+uv run python -I -m pytest -q -m "not slow"   # fast path, about 10 s on an Apple-silicon laptop
+uv run python -I -m pytest -q                  # everything, as CI does (about 80 s on the same laptop); integration tests skip without MYSQL_TEST_HOST
 uv run ruff check . && uv run ruff format --check . && uv run mypy src
 DB_IMAGE=mysql:8.4 WITH_REPLICA=1 scripts/test-docker.sh
 DB_IMAGE=mariadb:11.8 WITH_REPLICA=1 scripts/test-docker.sh
