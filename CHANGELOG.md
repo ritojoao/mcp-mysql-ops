@@ -17,6 +17,14 @@ All notable changes to this project are documented here. The format follows
   and `config_review` report MySQL 9.7 as an LTS series (the 9.7 manual names it the LTS after 8.4), not innovation.
 - Tests: two regexes in `tests/test_storage_review.py` are raw strings, so the suite no longer warns about an invalid escape sequence; `tests/test_source_hygiene.py` fails on any such warning in `src` or `tests`. No change to the package.
 - `scripts/test-docker.sh` and `scripts/record-fixtures.sh` are committed with mode 100755, as the README and CONTRIBUTING invoke them directly; `tests/test_script_modes.py` keeps the bit set.
+- `days_to_full` no longer reads the wrong disk when the datadir only shares a string prefix with a mount point (for example `/var2` and `/var`); the mount must match on a path boundary.
+- Replication health is `broken`, not `connecting`, when the IO thread is `Connecting` and the SQL thread is stopped.
+- `binlog_never_purged` no longer advises `binlog_expire_logs_seconds` on MySQL 5.7 and MariaDB below 10.6.1, where the variable does not exist; it advises `expire_logs_days`.
+- Connect no longer retries TLS failures (certificate verify, missing or unreadable CA file); they fail on the first attempt. A TLS EOF or close during the handshake is still retried.
+- `upgrade_check` titles no longer present the 200-row cap as the exact count of accounts or partitioned tables; they say `at least 200`.
+- `plugin_review` no longer counts roles and locked accounts in `remote_superusers`. On MariaDB only roles are left out, because `mysql.user` has no `account_locked` column there.
+- `deadlock_analysis` no longer reports `found: true` with a `parse_error` when the server has logged no deadlock; `latest` is `{"found": false}`.
+- Tests: the read-only guard suite pins the refusal of executable comments that hold no forbidden clause. No change to the package.
 
 ## [0.16.1] - 2026-12-08
 
