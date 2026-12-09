@@ -42,6 +42,22 @@ def upgrade_check(s: Session, target: str | None = None) -> dict[str, Any]:
             "counts_by_severity": advisor.counts_by_severity([]),
             "skipped_checks": [{"check": "all", "reason": reason}],
         }
+    if target is None and advisor.upgrade_current(s.info.version) == advisor.UPGRADE_TARGETS[-1]:
+        # Not a caller error: the server already runs the newest series these rules know.
+        reason = (
+            f"MySQL {s.info.version_str} is already on the newest series these upgrade rules "
+            f"cover ({advisor.UPGRADE_TARGETS[-1]}); there is no later target to check"
+        )
+        return {
+            "server": server,
+            "target": None,
+            "unsupported_target": True,
+            "reason": reason,
+            "path": [],
+            "findings": [],
+            "counts_by_severity": advisor.counts_by_severity([]),
+            "skipped_checks": [{"check": "all", "reason": reason}],
+        }
     path = advisor.upgrade_path(s.info.version, target)
     target = path[-1][1]
     steps = set(path)

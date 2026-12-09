@@ -152,9 +152,9 @@ def parse_version(version: str, version_comment: str = "") -> ServerInfo:
 
 # --- version lifecycle ---------------------------------------------------------------------------
 
-# (major, minor) -> status. Static and deliberately small; MySQL 9.x innovation releases are
-# handled by major version. Dates move, so the table only encodes the state, not dates.
-_MYSQL_SUPPORT = {(5, 7): "eol", (8, 0): "eol", (8, 4): "lts"}
+# (major, minor) -> status. Static and deliberately small; MySQL 9.x series not listed here are
+# innovation releases, handled by major version. Dates move, so the table only encodes the state.
+_MYSQL_SUPPORT = {(5, 7): "eol", (8, 0): "eol", (8, 4): "lts", (9, 7): "lts"}
 _MARIADB_LTS = {(10, 6), (10, 11), (11, 4), (11, 8)}
 _STATUS_NOTES = {
     "lts": "long-term support series",
@@ -168,7 +168,8 @@ _STATUS_NOTES = {
 def support_status(info: ServerInfo) -> dict[str, str]:
     """Lifecycle of the server series: ``lts``, ``innovation``, ``eol`` or ``unknown``. Pure.
 
-    MySQL: 5.7 and 8.0 are EOL, 8.4 is LTS, 9.x is innovation. MariaDB: 10.5 and older are EOL,
+    MySQL: 5.7 and 8.0 are EOL, 8.4 and 9.7 are LTS, other 9.x series are innovation.
+    MariaDB: 10.5 and older are EOL,
     10.6, 10.11, 11.4 and 11.8 are LTS, other 11.x series are short-term (innovation).
     """
     major, minor = info.version[0], info.version[1]

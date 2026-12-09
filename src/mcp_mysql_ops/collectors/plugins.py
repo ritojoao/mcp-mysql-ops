@@ -31,7 +31,8 @@ def plugin_review(s: Session) -> dict[str, Any]:
     try:
         rows = s.all(
             "SELECT PLUGIN_NAME AS name, PLUGIN_STATUS AS status, PLUGIN_TYPE AS type, "
-            "PLUGIN_LIBRARY AS library FROM information_schema.PLUGINS "
+            # `library` is a reserved word in MySQL 9.x, so the alias is quoted
+            "PLUGIN_LIBRARY AS `library` FROM information_schema.PLUGINS "
             f"ORDER BY PLUGIN_NAME LIMIT {PLUGIN_LIMIT}"
         )
         plugins = [
