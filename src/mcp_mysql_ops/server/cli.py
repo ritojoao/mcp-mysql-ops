@@ -348,9 +348,17 @@ def run_doctor(out: Any = None) -> int:
     return 0 if ok else 1
 
 
+# Names logging.basicConfig accepted on main (after upper()).
+_LOG_LEVELS = ("CRITICAL", "FATAL", "ERROR", "WARNING", "WARN", "INFO", "DEBUG", "NOTSET")
+
+
 def _validate_startup_args(args: argparse.Namespace) -> None:
     """Check transport, port and log level (flag or env var); normalise them in place."""
-    if args.transport not in ("stdio", "http"):
+    # main treated any value other than exactly "http" as stdio, so keep every spelling of
+    # stdio (case, surrounding whitespace) working; "http" stays exact.
+    if args.transport.strip().lower() == "stdio":
+        args.transport = "stdio"
+    elif args.transport != "http":
         raise ValueError("MCP_TRANSPORT must be stdio or http")
     try:
         port = int(args.port)
@@ -362,9 +370,9 @@ def _validate_startup_args(args: argparse.Namespace) -> None:
         raise ValueError(f"MCP_PORT must be an integer from 1 to 65535, got {args.port!r}")
     args.port = port
     level = str(args.log_level).upper()
-    if level not in ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"):
+    if level not in _LOG_LEVELS:
         raise ValueError(
-            f"MCP_LOG_LEVEL must be one of CRITICAL, ERROR, WARNING, INFO, DEBUG, "
+            f"MCP_LOG_LEVEL must be one of {', '.join(_LOG_LEVELS)} (any case), "
             f"got {args.log_level!r}"
         )
     args.log_level = level

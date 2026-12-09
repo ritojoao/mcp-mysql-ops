@@ -99,3 +99,40 @@ def test_transport_flag_overrides_bad_env(
     monkeypatch.setenv("MCP_TRANSPORT", "ftp")
     cli.main(["--transport", "stdio"])
     assert runs[0]["transport"] == "stdio"
+
+
+@pytest.mark.parametrize("value", ["STDIO", "Stdio", " stdio ", "stdio\n", "\tSTDIO"])
+def test_stdio_spellings_from_main_still_start_stdio(
+    monkeypatch: pytest.MonkeyPatch, runs: list[dict[str, Any]], value: str
+) -> None:
+    monkeypatch.setenv("MCP_TRANSPORT", value)
+    cli.main([])
+    assert runs[0]["transport"] == "stdio"
+
+
+def test_http_still_selects_http(
+    monkeypatch: pytest.MonkeyPatch, runs: list[dict[str, Any]]
+) -> None:
+    monkeypatch.setenv("MCP_TRANSPORT", "http")
+    cli.main([])
+    assert runs[0]["transport"] == "http"
+    assert runs[0]["port"] == 8000
+
+
+@pytest.mark.parametrize("value", ["debug", "DEBUG", "Warn", "WARN", "fatal", "NOTSET", "Info"])
+def test_log_levels_accepted_on_main_still_work(
+    monkeypatch: pytest.MonkeyPatch, runs: list[dict[str, Any]], value: str
+) -> None:
+    monkeypatch.setenv("MCP_LOG_LEVEL", value)
+    cli.main([])
+    assert runs[0]["transport"] == "stdio"
+
+
+@pytest.mark.parametrize("value", ["8080", " 8080 ", "\t8080\n", "+8080"])
+def test_port_spellings_that_parse_on_main_still_parse(
+    monkeypatch: pytest.MonkeyPatch, runs: list[dict[str, Any]], value: str
+) -> None:
+    monkeypatch.setenv("MCP_TRANSPORT", "http")
+    monkeypatch.setenv("MCP_PORT", value)
+    cli.main([])
+    assert runs[0]["port"] == 8080
