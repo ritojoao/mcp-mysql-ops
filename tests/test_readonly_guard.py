@@ -64,6 +64,8 @@ REJECT = [
     "# x\nUPDATE t SET a=1",
     "/*!50000 DROP TABLE t */",
     "SELECT 1 /*!50000 ; DROP TABLE t */",
+    "SELECT 1 /*!50000 +1 */",
+    "SELECT 1 /*M!100000 +1 */",
     "INSERT INTO t VALUES (1)",
     "CALL p()",
     "",
