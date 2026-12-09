@@ -58,7 +58,7 @@ module is pending, so a release or CI step can use it as a gate. It currently ex
 
 1. Add the flavor to the module in `tests/integration/VERIFIED.json`, with the date.
 2. Run `python -I scripts/verification_status.py` and update the block above to match.
-3. Remove the row from the table and note the run in the CHANGELOG `Verified` section.
+3. If the module was listed in the text block above, delete its line from that block. Then note the run under the `Verified` heading of the current version in `CHANGELOG.md`.
 
 A new `tests/integration/test_*.py` must be added to `VERIFIED.json` (with the flavors that ran
 it) or appear in the pending block above; `tests/test_verification_ledger.py` fails otherwise.
