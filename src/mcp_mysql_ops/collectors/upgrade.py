@@ -175,6 +175,14 @@ def _upgrade_variables(
         )
 
 
+_UPGRADE_ROW_CAP = 200
+
+
+def _count_text(n: int) -> str:
+    """Return the count, prefixed with "at least" when the row cap truncated the result."""
+    return f"at least {n}" if n >= _UPGRADE_ROW_CAP else str(n)
+
+
 def _upgrade_native(s: Session, target: str, findings: list[dict[str, Any]]) -> None:
     severity = advisor.UPGRADE_NATIVE_PASSWORD_SEVERITY.get(target)
     if severity is None:
@@ -182,7 +190,7 @@ def _upgrade_native(s: Session, target: str, findings: list[dict[str, Any]]) -> 
     rows = s.all(
         "SELECT User, Host FROM mysql.user WHERE plugin = 'mysql_native_password' "
         "AND User NOT IN ('mysql.sys', 'mysql.session', 'mysql.infoschema') "
-        "ORDER BY User, Host LIMIT 200"
+        f"ORDER BY User, Host LIMIT {_UPGRADE_ROW_CAP}"
     )
     if not rows:
         return
@@ -191,7 +199,7 @@ def _upgrade_native(s: Session, target: str, findings: list[dict[str, Any]]) -> 
         advisor.upgrade_finding(
             "upgrade_native_password",
             severity,
-            f"{len(rows)} account(s) use mysql_native_password, {state}",
+            f"{_count_text(len(rows))} account(s) use mysql_native_password, {state}",
             [f"'{r['User']}'@'{r['Host']}'" for r in rows[:50]],
             "ALTER USER ... IDENTIFIED WITH caching_sha2_password BY '...' after checking that "
             "client libraries support it; this server never changes accounts.",
@@ -294,7 +302,8 @@ def _upgrade_partitions(s: Session, findings: list[dict[str, Any]]) -> None:
         "SELECT TABLE_SCHEMA AS schema_name, TABLE_NAME AS table_name, ENGINE AS engine "
         "FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' "
         "AND LOCATE('partitioned', CREATE_OPTIONS) > 0 AND ENGINE <> 'InnoDB' "
-        f"AND TABLE_SCHEMA NOT IN ({marks}) ORDER BY TABLE_SCHEMA, TABLE_NAME LIMIT 200",
+        f"AND TABLE_SCHEMA NOT IN ({marks}) ORDER BY TABLE_SCHEMA, TABLE_NAME "
+        f"LIMIT {_UPGRADE_ROW_CAP}",
         args,
     )
     if rows:
@@ -302,7 +311,8 @@ def _upgrade_partitions(s: Session, findings: list[dict[str, Any]]) -> None:
             advisor.upgrade_finding(
                 "upgrade_non_innodb_partitions",
                 "critical",
-                f"{len(rows)} partitioned table(s) use an engine without native partitioning",
+                f"{_count_text(len(rows))} partitioned table(s) use an engine without "
+                "native partitioning",
                 rows,
                 "MySQL 8.0 supports partitioning only in InnoDB; ALTER TABLE ... ENGINE=InnoDB "
                 "or remove the partitioning before the upgrade.",
