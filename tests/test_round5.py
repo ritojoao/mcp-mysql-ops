@@ -112,6 +112,28 @@ def test_deadlock_analysis_reports_counter_and_age(info, flavor):
     assert r["age_seconds"] is not None and r["age_seconds"] >= 0
 
 
+@pytest.mark.parametrize("info,flavor", [(MYSQL84, "mysql9"), (MARIADB118, "mariadb118")])
+def test_deadlock_analysis_without_deadlock_section_is_not_found(info, flavor):
+    # Real SHOW ENGINE INNODB STATUS of a fresh server (no deadlock yet), trimmed.
+    text = (FIX / f"nodeadlock_{flavor}.txt").read_text(encoding="utf-8")
+    assert "LATEST DETECTED DEADLOCK" not in text
+    s = FakeSession(
+        info,
+        [
+            ("SHOW ENGINE INNODB STATUS", [{"Status": text}]),
+            ("SHOW GLOBAL STATUS", [{"Variable_name": "Innodb_deadlocks", "Value": "0"}]),
+            (
+                "SHOW GLOBAL VARIABLES",
+                [{"Variable_name": "innodb_print_all_deadlocks", "Value": "OFF"}],
+            ),
+            ("SELECT NOW", [{"NOW()": datetime.fromisoformat("2026-12-09 12:52:29")}]),
+            ("INNODB_METRICS", [{"COUNT": 0}]),
+        ],
+    )
+    r = tools.deadlock_analysis(s)
+    assert r["latest"] == {"found": False}
+
+
 def test_deadlock_analysis_denied_is_unavailable():
     s = FakeSession(MYSQL84, [("SHOW ENGINE INNODB STATUS", PROCESS_DENIED)])
     r = tools.deadlock_analysis(s)
