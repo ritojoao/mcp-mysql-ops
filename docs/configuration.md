@@ -125,6 +125,8 @@ A tool result above `MCP_MAX_RESPONSE_KB` (default 256) is trimmed: the longest 
 repeatedly, until it fits. Lists keep their head, so ranked `findings` keep the most severe entries. Each dict that
 holds a trimmed list gets `"truncated": true` and the result gains a top-level `response_truncated`. `0` disables it.
 
+The limit can still be exceeded. Trimming stops when no list is left to cut (every list has at most one item); the result is then returned over the limit, with the marker. Large strings and dicts are never cut.
+
 ## HTTP authentication
 
 Set `MCP_AUTH_TOKEN` (environment variable only, never a CLI argument) to require
