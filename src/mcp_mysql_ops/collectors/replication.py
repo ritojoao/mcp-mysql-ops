@@ -52,7 +52,7 @@ def normalize_replica_row(row: dict[str, Any]) -> dict[str, Any]:
     lag = full.get("Seconds_Behind_Source")
     if io == "Yes" and sql == "Yes":
         health = "running"
-    elif io == "Connecting":
+    elif io == "Connecting" and sql == "Yes":
         health = "connecting"
     else:
         health = "broken"
