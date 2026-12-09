@@ -35,7 +35,7 @@ TABLES = [_size("events", 9 * GIB, 3 * GIB), _size("users", 1 * GIB)]
 DENIED = pymysql.err.OperationalError(1142, "SELECT command denied")
 
 
-def _session(info, *, files=None, stats=None, disks=None, tables=TABLES):
+def _session(info, *, files=None, stats=None, disks=None, tables=TABLES, datadir="/var/lib/mysql/"):
     resp = [
         (r"SELECT NOW\(\)", [{"n": NOW}]),
         (
@@ -90,7 +90,7 @@ def _session(info, *, files=None, stats=None, disks=None, tables=TABLES):
             ],
         ),
         (r"information_schema\.DISKS", disks if disks is not None else DENIED),
-        (r"SHOW GLOBAL VARIABLES", [{"Variable_name": "datadir", "Value": "/var/lib/mysql/"}]),
+        (r"SHOW GLOBAL VARIABLES", [{"Variable_name": "datadir", "Value": datadir}]),
         (r"ENGINE AS engine", tables),
     ]
     return FakeSession(info, resp)
@@ -131,6 +131,27 @@ def test_mariadb_days_to_full_from_disks():
     out = tools.table_sizes(s, capacity=True)["capacity"]
     assert out["datadir_free_bytes"] == 10**8 * 1024
     assert out["days_to_full"] is not None and out["days_to_full"] > 0
+
+
+def test_days_to_full_ignores_mount_that_only_shares_a_string_prefix():
+    disks = [
+        {"Path": "/", "Total": 1000, "Used": 100, "Available": 900},
+        {"Path": "/var", "Total": 10, "Used": 9, "Available": 1},
+    ]
+    s = _session(MARIADB118, disks=disks, datadir="/var2/lib/mysql/")
+    out = tools.table_sizes(s, capacity=True)["capacity"]
+    assert out["datadir_free_bytes"] == 900 * 1024
+
+
+def test_days_to_full_matches_mount_on_path_boundary():
+    disks = [
+        {"Path": "/", "Total": 1000, "Used": 100, "Available": 900},
+        {"Path": "/var/", "Total": 10, "Used": 9, "Available": 1},
+        {"Path": "/var/lib", "Total": 10, "Used": 5, "Available": 5},
+    ]
+    s = _session(MARIADB118, disks=disks, datadir="/var/lib/mysql/")
+    out = tools.table_sizes(s, capacity=True)["capacity"]
+    assert out["datadir_free_bytes"] == 5 * 1024
 
 
 def test_mariadb_without_disks_plugin_says_so():

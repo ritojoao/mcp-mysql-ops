@@ -131,7 +131,9 @@ def _datadir_free(s: Session) -> tuple[float | None, str]:
     best: dict[str, Any] | None = None
     for d in disks:
         path = str(d.get("Path") or "")
-        if datadir.startswith(path) and (best is None or len(path) > len(str(best["Path"]))):
+        mount = path.rstrip("/")
+        covers = datadir.rstrip("/") == mount or datadir.startswith(mount + "/")
+        if covers and (best is None or len(path) > len(str(best["Path"]))):
             best = d
     if best is None:
         return None, "no information_schema.DISKS row covers @@datadir; days_to_full is not guessed"
