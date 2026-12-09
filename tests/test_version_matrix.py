@@ -210,3 +210,36 @@ def test_binlog_retention_hint_on_rds_is_text_only_advice():
     hints = [f["recommendation"] for f in report["findings"] if f["id"] == "binlog_never_purged"]
     assert hints and "mysql.rds_set_configuration('binlog retention hours'" in hints[0]
     assert not s.sql_seen(r"rds_set_configuration")  # never called
+
+
+@pytest.mark.parametrize(
+    ("version", "comment", "legacy"),
+    [
+        ("5.7.44", "", True),
+        ("10.5.25-MariaDB", "", True),
+        ("10.6.18-MariaDB", "", False),
+        ("8.0.36", "", False),
+        ("8.4.3", "", False),
+    ],
+)
+def test_binlog_never_purged_advice_names_variable_that_exists(version, comment, legacy):
+    from mcp_mysql_ops.compat import parse_version
+    from mcp_mysql_ops.rules.config import run_config_rules
+
+    variables = {
+        "log_bin": "ON",
+        "innodb_buffer_pool_size": str(8 << 30),
+        "expire_logs_days": "0",
+    }
+    if not legacy:
+        variables["binlog_expire_logs_seconds"] = "0"
+    findings, _ = run_config_rules(variables, {}, parse_version(version, comment))
+    found = [f for f in findings if f["id"] == "binlog_never_purged"]
+    assert found
+    text = found[0]["recommendation"]
+    if legacy:
+        assert "expire_logs_days" in text
+        assert "binlog_expire_logs_seconds" not in text
+        assert "binlog_expire_logs_seconds" not in found[0]["detail"]
+    else:
+        assert "binlog_expire_logs_seconds" in text
