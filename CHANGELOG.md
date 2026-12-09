@@ -14,6 +14,7 @@ All notable changes to this project are documented here. The format follows
   do not understand (no scan was found, so no advice came back); `upgrade_check` on a server already
   on the newest series it knows returns `unsupported_target: true` with a reason instead of raising; `server_info`
   and `config_review` report MySQL 9.7 as an LTS series (the 9.7 manual names it the LTS after 8.4), not innovation.
+- Tests: two regexes in `tests/test_storage_review.py` are raw strings, so the suite no longer warns about an invalid escape sequence; `tests/test_source_hygiene.py` fails on any such warning in `src` or `tests`. No change to the package.
 
 ## [0.16.1] - 2026-12-08
 
