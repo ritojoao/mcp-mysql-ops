@@ -348,16 +348,38 @@ def run_doctor(out: Any = None) -> int:
     return 0 if ok else 1
 
 
+def _validate_startup_args(args: argparse.Namespace) -> None:
+    """Check transport, port and log level (flag or env var); normalise them in place."""
+    if args.transport not in ("stdio", "http"):
+        raise ValueError("MCP_TRANSPORT must be stdio or http")
+    try:
+        port = int(args.port)
+    except ValueError:
+        raise ValueError(
+            f"MCP_PORT must be an integer from 1 to 65535, got {args.port!r}"
+        ) from None
+    if not 1 <= port <= 65535:
+        raise ValueError(f"MCP_PORT must be an integer from 1 to 65535, got {args.port!r}")
+    args.port = port
+    level = str(args.log_level).upper()
+    if level not in ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"):
+        raise ValueError(
+            f"MCP_LOG_LEVEL must be one of CRITICAL, ERROR, WARNING, INFO, DEBUG, "
+            f"got {args.log_level!r}"
+        )
+    args.log_level = level
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="mcp-mysql-ops", description=__doc__)
     parser.add_argument(
         "--transport",
         choices=["stdio", "http"],
-        default=os.environ.get("MCP_TRANSPORT", "stdio"),
+        default=os.environ.get("MCP_TRANSPORT") or "stdio",
     )
     parser.add_argument("--host", default=os.environ.get("MCP_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("MCP_PORT", "8000")))
-    parser.add_argument("--log-level", default=os.environ.get("MCP_LOG_LEVEL", "WARNING"))
+    parser.add_argument("--port", default=os.environ.get("MCP_PORT") or "8000")
+    parser.add_argument("--log-level", default=os.environ.get("MCP_LOG_LEVEL") or "WARNING")
     parser.add_argument(
         "--allow-unauthenticated",
         action="store_true",
@@ -381,7 +403,12 @@ def main(argv: list[str] | None = None) -> None:
         "(0 ok, 1 failed); does not start the server",
     )
     args = parser.parse_args(argv)
-    logging.basicConfig(level=args.log_level.upper())
+    try:
+        _validate_startup_args(args)
+    except ValueError as exc:
+        print(f"mcp-mysql-ops: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+    logging.basicConfig(level=args.log_level)
 
     if args.doctor:
         try:
