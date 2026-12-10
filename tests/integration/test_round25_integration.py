@@ -194,3 +194,42 @@ def test_table_names_that_contain_a_partition_marker_keep_their_own_statistics(
         with root.cursor() as c:
             for name in ddl:
                 c.execute(f"DROP TABLE IF EXISTS opsdb.`{name}`")
+
+
+@pytest.mark.parametrize(
+    "operation,alter",
+    [
+        ("add_column", "ADD COLUMN extra INT NULL"),
+        ("drop_column", "DROP COLUMN note"),
+        ("optimize", "FORCE"),
+    ],
+)
+def test_ddl_advice_on_a_table_with_a_fulltext_index_is_honored_by_the_server(
+    root, monitor_settings, operation, alter
+):
+    """A FULLTEXT index forbids INSTANT and LOCK=NONE; the advised pair must be accepted and
+    the pair the advice used to give for a plain table must be refused."""
+    with root.cursor() as c:
+        c.execute("DROP TABLE IF EXISTS opsdb.ft_ddl")
+        c.execute(
+            "CREATE TABLE opsdb.ft_ddl (id INT PRIMARY KEY, note VARCHAR(40), body VARCHAR(200),"
+            " FULLTEXT KEY ft_body (body))"
+        )
+    try:
+        with open_session(monitor_settings) as s:
+            out = tools.ddl_advice(s, "opsdb", "ft_ddl", operation)
+            maria = s.info.is_mariadb
+        assert (out["algorithm"], out["lock"]) == ("INPLACE" if maria else "COPY", "SHARED")
+        assert out["rebuild"] is True
+        with root.cursor() as c:
+            # The plain-table answer is refused on this table.
+            plain = "ALGORITHM=INPLACE, LOCK=NONE"
+            if operation == "add_column":
+                plain = "ALGORITHM=INSTANT"
+            with pytest.raises(pymysql.err.MySQLError):
+                c.execute(f"ALTER TABLE opsdb.ft_ddl {alter}, {plain}")
+            advised = f"ALGORITHM={out['algorithm']}, LOCK={out['lock']}"
+            c.execute(f"ALTER TABLE opsdb.ft_ddl {alter}, {advised}")
+    finally:
+        with root.cursor() as c:
+            c.execute("DROP TABLE IF EXISTS opsdb.ft_ddl")

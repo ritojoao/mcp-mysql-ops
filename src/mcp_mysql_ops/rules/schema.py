@@ -40,6 +40,7 @@ from .schema_indexes import (  # noqa: F401
     auto_increment_risks as auto_increment_risks,
     auto_increment_usage_pct as auto_increment_usage_pct,
     find_redundant_indexes as find_redundant_indexes,
+    fk_backing_indexes as fk_backing_indexes,
     index_removal_advice as index_removal_advice,
     safer_step as safer_step,
     tables_with_unique_not_null as tables_with_unique_not_null,

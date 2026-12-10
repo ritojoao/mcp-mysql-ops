@@ -21,8 +21,11 @@ def ddl_advice(s: Session, schema: str, table: str, operation: str) -> dict[str,
     detail = table_detail(s, schema, table)
     if not detail.get("found"):
         return {"found": False, "schema": schema, "table": table, "operation": operation}
+    index_info = detail.get("indexes")
+    index_list = index_info.get("indexes") if isinstance(index_info, dict) else None
+    has_fulltext = any(str(i.get("type") or "").upper() == "FULLTEXT" for i in index_list or [])
     entry = rules.advise_operation(
-        operation, s.info, detail.get("row_format"), detail.get("engine")
+        operation, s.info, detail.get("row_format"), detail.get("engine"), has_fulltext
     )
     total = None
     if detail.get("data_bytes") is not None and detail.get("index_bytes") is not None:

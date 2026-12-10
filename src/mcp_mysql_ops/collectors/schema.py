@@ -338,6 +338,52 @@ def index_sizes(s: Session, schema: str | None = None, limit: int = 30) -> dict[
     return out
 
 
+def _fk_rows(s: Session, schema: str, tables: list[str]) -> list[dict[str, Any]]:
+    """Foreign key columns of ``tables`` (referencing side). Fail-soft: unreadable means none."""
+    marks = ", ".join(["%s"] * len(tables))
+    try:
+        return s.all(
+            f"""SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION, COLUMN_NAME
+                FROM information_schema.KEY_COLUMN_USAGE
+                WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN ({marks})
+                  AND REFERENCED_TABLE_NAME IS NOT NULL""",
+            [schema, *tables],
+        )
+    except pymysql.err.MySQLError:
+        return []
+
+
+def _fk_backed(s: Session, tables: set[tuple[str, str]]) -> set[tuple[str, str, str]]:
+    """Indexes in ``tables`` that are the only index serving a foreign key (see advisor).
+
+    One foreign key read per 100 tables of a schema, and an index read only for tables that have
+    a foreign key. Fail-soft: an unreadable catalog marks nothing, which keeps the old behaviour.
+    """
+    by_schema: dict[str, list[str]] = {}
+    for sch, tbl in sorted(tables):
+        by_schema.setdefault(sch, []).append(tbl)
+    backed: set[tuple[str, str, str]] = set()
+    for sch, names in by_schema.items():
+        for i in range(0, len(names), 100):
+            fks = _fk_rows(s, sch, names[i : i + 100])
+            keyed = sorted({r["TABLE_NAME"] for r in fks if r.get("TABLE_NAME")})
+            if not keyed:
+                continue
+            marks = ", ".join(["%s"] * len(keyed))
+            try:
+                stats = s.all(
+                    f"""SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX,
+                               COLUMN_NAME, SUB_PART, INDEX_TYPE
+                        FROM information_schema.STATISTICS
+                        WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN ({marks})""",
+                    [sch, *keyed],
+                )
+            except pymysql.err.MySQLError:
+                continue
+            backed |= advisor.fk_backing_indexes(stats, fks)
+    return backed
+
+
 def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> dict[str, Any]:
     if not _perf_schema_on(s):
         return _unavailable("performance_schema is OFF")
@@ -352,7 +398,8 @@ def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> di
     if schema:
         where.append("u.OBJECT_SCHEMA = %s")
         args.append(schema)
-    args.append(clamp(limit, 1, 1000))
+    limit = clamp(limit, 1, 1000)
+    args.append(1000)  # read the cap, drop foreign key indexes, then cut to ``limit``
     rows = s.all(
         f"""SELECT u.OBJECT_SCHEMA AS table_schema, u.OBJECT_NAME AS table_name,
                    u.INDEX_NAME AS index_name, u.COUNT_WRITE AS writes_since_start
@@ -366,6 +413,10 @@ def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> di
         args,
     )
     uptime = int(_num(s.status(["Uptime"]).get("Uptime")))
+    backed = _fk_backed(s, {(r["table_schema"], r["table_name"]) for r in rows})
+    kept = [r for r in rows if (r["table_schema"], r["table_name"], r["index_name"]) not in backed]
+    skipped = len(rows) - len(kept)
+    rows = kept[:limit]
     for row in rows:
         advisor.with_safer_step(s.info, row)
     result: dict[str, Any] = {
@@ -373,9 +424,12 @@ def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> di
         "indexes": rows,
         "observed_for_seconds": uptime,
         "note": "Non-unique indexes never read since server start (writes still cost). UNIQUE "
-        "indexes are never listed because they enforce constraints. Counters reset on "
+        "indexes are never listed because they enforce constraints, nor is the only index "
+        "serving a foreign key (the engine refuses to drop it). Counters reset on "
         "restart; an index used only by monthly jobs can look unused.",
     }
+    if skipped:
+        result["foreign_key_indexes_skipped"] = skipped
     removal_note = advisor.index_removal_advice(s.info)[1]
     if removal_note and rows:
         result["safer_step_note"] = removal_note
@@ -845,7 +899,7 @@ def _table_indexes_detail(s: Session, schema: str, table: str, rows: int | None)
     if _perf_schema_on(s):
         try:
             for r in s.all(
-                """SELECT INDEX_NAME AS index_name, COUNT_READ AS reads, COUNT_WRITE AS writes
+                """SELECT INDEX_NAME AS index_name, COUNT_READ AS `reads`, COUNT_WRITE AS `writes`
                    FROM performance_schema.table_io_waits_summary_by_index_usage
                    WHERE OBJECT_SCHEMA = %s AND OBJECT_NAME = %s AND INDEX_NAME IS NOT NULL""",
                 [schema, table],
@@ -1142,8 +1196,8 @@ def table_detail(s: Session, schema: str, table: str) -> dict[str, Any]:
                 "available": True,
                 **(
                     s.all(
-                        """SELECT COUNT_STAR AS operations, COUNT_READ AS reads,
-                                  COUNT_WRITE AS writes, SUM_TIMER_READ AS timer_read,
+                        """SELECT COUNT_STAR AS operations, COUNT_READ AS `reads`,
+                                  COUNT_WRITE AS `writes`, SUM_TIMER_READ AS timer_read,
                                   SUM_TIMER_WRITE AS timer_write
                            FROM performance_schema.table_lock_waits_summary_by_table
                            WHERE OBJECT_SCHEMA = %s AND OBJECT_NAME = %s""",
