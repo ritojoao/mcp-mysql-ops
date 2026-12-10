@@ -119,6 +119,13 @@ def _env_int(e: Mapping[str, str], name: str, default: int) -> int:
         raise ConfigError(f"{name} must be an integer (got {raw!r})") from None
 
 
+def _env_int_range(e: Mapping[str, str], name: str, default: int, low: int, high: int) -> int:
+    value = _env_int(e, name, default)
+    if not low <= value <= high:
+        raise ConfigError(f"{name} must be between {low} and {high} (got {value})")
+    return value
+
+
 def _connect_retries(e: Mapping[str, str]) -> int:
     n = _env_int(e, "MYSQL_CONNECT_RETRIES", DEFAULT_CONNECT_RETRIES)
     if n < 0 or n > 10:
@@ -210,7 +217,7 @@ class Settings:
         targets = load_targets(targets_file, e) if targets_file else {}
         return cls(
             host=e.get("MYSQL_HOST", "127.0.0.1"),
-            port=_env_int(e, "MYSQL_PORT", 3306),
+            port=_env_int_range(e, "MYSQL_PORT", 3306, 1, 65535),
             user=e.get("MYSQL_USER", "root"),
             password=password,
             database=e.get("MYSQL_DATABASE") or None,
@@ -220,7 +227,7 @@ class Settings:
             ssl_key=ssl_key,
             ssl_verify_identity=_env_bool(e, "MYSQL_SSL_VERIFY_IDENTITY"),
             ssl_mode=mode_raw or None,
-            connect_timeout=_env_int(e, "MYSQL_CONNECT_TIMEOUT", 10),
+            connect_timeout=_env_int_range(e, "MYSQL_CONNECT_TIMEOUT", 10, 1, 31536000),
             query_timeout=_env_int(e, "MYSQL_QUERY_TIMEOUT", 30),
             redact_sql=_env_bool(e, "MYSQL_REDACT_SQL") is not False,
             lock_wait_timeout=_env_int(e, "MYSQL_LOCK_WAIT_TIMEOUT", 5),
