@@ -610,13 +610,13 @@ def parse_gtid_set(text: str | None) -> dict[str, list[tuple[int, int]]]:
             continue
         uuid, *parts = entry.split(":")
         uuid = uuid.lower()
-        if not _UUID_RE.match(uuid) or not parts:
+        if not _UUID_RE.fullmatch(uuid) or not parts:
             raise ValueError(f"malformed GTID set entry: {entry[:60]!r}")
         found = out.setdefault(uuid, [])
         for part in parts:
-            m = _INTERVAL_RE.match(part)
+            m = _INTERVAL_RE.fullmatch(part)
             if m is None:
-                if _GTID_TAG_RE.match(part):
+                if _GTID_TAG_RE.fullmatch(part):
                     continue  # tag
                 raise ValueError(f"malformed GTID interval: {part[:30]!r}")
             lo = int(m.group(1))
