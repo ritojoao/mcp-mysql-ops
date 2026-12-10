@@ -82,6 +82,57 @@ def fragmentation_items(
     return sorted(out, key=lambda i: -i["data_free_bytes"])
 
 
+_PARTITION_MARKER = re.compile(r"#[pP]#")
+
+
+def stats_owner(database: str, stat_table_name: str, known: set[tuple[str, str]]) -> str | None:
+    """The table a mysql.innodb_table_stats row belongs to, or None when no known table owns it.
+
+    A table's own row is named after it. A partitioned table has no such row: it has one per
+    partition, ``tbl#p#part`` (MySQL 8) or ``tbl#P#part`` (5.7, MariaDB), plus ``#sp#`` or
+    ``#SP#`` for a subpartition. A table name may itself contain ``#p#``, so a marker only
+    counts when the text before it is a real table (``known`` holds ``(schema, table)``) and
+    the row name is not itself a table; the longest such prefix wins.
+    """
+    name = str(stat_table_name)
+    if (database, name) in known:
+        return name
+    for m in reversed(list(_PARTITION_MARKER.finditer(name))):
+        head = name[: m.start()]
+        if head and (database, head) in known:
+            return head
+    return None
+
+
+def stats_by_table(
+    stats: Iterable[dict[str, Any]], known: set[tuple[str, str]]
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """One row per table: the row itself, or for partitions the oldest ``last_update`` and the
+    sum of ``n_rows``. Rows no known table owns are dropped."""
+    by_name: dict[tuple[str, str], dict[str, Any]] = {}
+    merged: set[tuple[str, str]] = set()
+    for r in stats:
+        owner = stats_owner(r["database_name"], r["table_name"], known)
+        if owner is None:
+            continue
+        key = (r["database_name"], owner)
+        prev = by_name.get(key)
+        if prev is None:
+            by_name[key] = r
+            continue
+        if key not in merged:
+            prev = by_name[key] = dict(prev)
+            merged.add(key)
+        if hasattr(r.get("last_update"), "year") and (
+            not hasattr(prev.get("last_update"), "year") or r["last_update"] < prev["last_update"]
+        ):
+            prev["last_update"] = r["last_update"]
+        prev["n_rows"] = int(_to_float(prev.get("n_rows")) or 0) + int(
+            _to_float(r.get("n_rows")) or 0
+        )
+    return by_name
+
+
 def stale_stats_items(
     tables: Iterable[dict[str, Any]],
     stats: Iterable[dict[str, Any]],
@@ -94,7 +145,9 @@ def stale_stats_items(
     mysql.innodb_table_stats: database_name, table_name, last_update (datetime), n_rows.
     ``now`` is the server's NOW().
     """
-    by_name = {(r["database_name"], r["table_name"]): r for r in stats}
+    tables = list(tables)
+    known = {(r["TABLE_SCHEMA"], r["TABLE_NAME"]) for r in tables}
+    by_name = stats_by_table(stats, known)
     out = []
     for r in tables:
         if str(r.get("ENGINE") or "").lower() != "innodb":

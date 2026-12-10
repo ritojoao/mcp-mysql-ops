@@ -10,6 +10,7 @@ import pymysql
 
 from .. import advisor
 from ..db import Session
+from ..rules.schema_partitions import stats_by_table
 from ._common import (
     _ACCESS_DENIED,
     _SYS_PLACEHOLDERS,
@@ -1131,17 +1132,33 @@ def table_detail(s: Session, schema: str, table: str) -> dict[str, Any]:
     out["partitions"] = _guarded("partitions", lambda: _partitions_detail(s, schema, table))
 
     def stats_age() -> dict[str, Any]:
+        # A partitioned table has one row per partition (`tbl#p#part`, `tbl#P#part` on 5.7 and
+        # MariaDB), none named `tbl`. LEFT() avoids LIKE escaping under NO_BACKSLASH_ESCAPES.
         r = s.all(
-            """SELECT last_update, n_rows FROM mysql.innodb_table_stats
-               WHERE database_name = %s AND table_name = %s""",
-            [schema, table],
+            """SELECT table_name, last_update, n_rows FROM mysql.innodb_table_stats
+               WHERE database_name = %s
+                 AND (table_name = %s OR LEFT(table_name, CHAR_LENGTH(%s) + 3) IN (%s, %s))""",
+            [schema, table, table, f"{table}#p#", f"{table}#P#"],
         )
-        if not r:
+        own = [row for row in r if row.get("table_name", table) == table]
+        merged = own[0] if own else None
+        if merged is None and r:
+            # Partition rows. Another table may be named like `tbl#p#x`: ask which names exist.
+            near = s.all(
+                """SELECT TABLE_NAME AS name FROM information_schema.TABLES
+                   WHERE TABLE_SCHEMA = %s
+                     AND LEFT(TABLE_NAME, CHAR_LENGTH(%s) + 3) IN (%s, %s)""",
+                [schema, table, f"{table}#p#", f"{table}#P#"],
+            )
+            known = {(schema, table)} | {(schema, str(x["name"])) for x in near}
+            rows = [{**row, "database_name": schema} for row in r]
+            merged = stats_by_table(rows, known).get((schema, table))
+        if merged is None:
             return {"available": True, "present": False}
         age = None
         now = _server_now(s)
         try:
-            last = r[0]["last_update"]
+            last = merged.get("last_update")
             last = last if isinstance(last, datetime) else datetime.fromisoformat(str(last))
             age = (now - last).total_seconds() / 86400 if now else None
         except ValueError:
@@ -1149,9 +1166,9 @@ def table_detail(s: Session, schema: str, table: str) -> dict[str, Any]:
         return {
             "available": True,
             "present": True,
-            "last_update": r[0]["last_update"],
+            "last_update": merged.get("last_update"),
             "age_days": round(age, 1) if age is not None else None,
-            "n_rows": r[0]["n_rows"],
+            "n_rows": merged.get("n_rows"),
         }
 
     out["innodb_stats"] = _guarded("mysql.innodb_table_stats", stats_age)
