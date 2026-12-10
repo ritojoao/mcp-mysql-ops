@@ -614,7 +614,7 @@ def _redact_plan(node: Any) -> Any:
 
 def explain_digest(s: Session, digest: str) -> dict[str, Any]:
     """EXPLAIN FORMAT=JSON of a statement captured by performance_schema, never of caller SQL."""
-    if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
+    if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
         raise ValueError("digest must be 32-64 lowercase hex characters (see top_queries)")
     if not _perf_schema_on(s):
         return _unavailable("performance_schema is OFF")
@@ -744,7 +744,7 @@ def digest_detail(s: Session, digest: str) -> dict[str, Any]:
     schemas, plus one row per schema), first/last seen, latency percentiles from the histogram
     (MySQL 8.0+), a redacted sample and the query_review findings for it. Read-only: runs no
     EXPLAIN (use explain_digest) and no caller-supplied SQL; the digest is validated first."""
-    if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
+    if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
         raise ValueError("digest must be 32-64 lowercase hex characters (see top_queries)")
     if not _perf_schema_on(s):
         return _unavailable("performance_schema is OFF")
@@ -974,7 +974,7 @@ def index_advice(
     cache: dict[tuple[str, str], dict[str, Any]] = {}
     for d in digests:
         digest = d["digest"]
-        if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
+        if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
             continue
         result = explain_digest(s, digest)
         if not result.get("available"):

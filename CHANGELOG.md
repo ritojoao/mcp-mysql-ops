@@ -28,6 +28,7 @@ All notable changes to this project are documented here. The format follows
 - `users` expands roles on MySQL 8, where `mysql.user` has no `is_role` column: it reads `mysql.role_edges`, adds `is_role_account`, and no longer counts a locked role account in `risky_count` for `empty_password`. An unlocked account that is granted as a role keeps all its flags.
 - `deadlock_analysis` no longer reports `found: true` with a `parse_error` when the server has logged no deadlock; `latest` is `{"found": false}`.
 - Tests: the read-only guard suite pins the refusal of executable comments that hold no forbidden clause. No change to the package.
+- A digest (`explain_digest`, `digest_detail`) or a targets-file name that ends in a newline is refused; `$` in the validating patterns accepted a trailing `\n`, so they now match the whole string.
 
 ## [0.16.1] - 2026-12-08
 
