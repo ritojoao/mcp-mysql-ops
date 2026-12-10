@@ -9,6 +9,7 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - `upgrade_check` no longer sends `VARIABLE_NAME IN ()` to `performance_schema.variables_info` when the upgrade step has no variable rules (8.4 -> 9.0, the default on 8.4): MySQL rejected it with a syntax error, so every default 8.4 report listed a false `variables_info` entry in `skipped_checks`. The query is skipped when there is nothing to look up.
+- `transaction_health` (and the tools that embed it) reads the read-write and read-only transaction split on every MySQL series: `READ_WRITE` is a reserved word, the unquoted `AS read_write` alias was a syntax error, so the split was reported as unavailable with a syntax-error reason (checked on 8.0, 8.4 and 9.x); the alias is quoted.
 - The read-only guard refuses `MASTER_GTID_WAIT()` (MariaDB) and `WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS()` (MySQL 5.7), blocking functions of the same class as `MASTER_POS_WAIT()`, which it already refused.
 - MySQL 9.x (checked on 9.7.4): `config_review` plugin inventory no longer fails with a syntax error
   (`library` is a reserved word there, the alias is quoted); `explain_digest` and `index_advice` ask for
@@ -24,6 +25,9 @@ All notable changes to this project are documented here. The format follows
 - Connect no longer retries TLS failures (certificate verify, missing or unreadable CA file); they fail on the first attempt. A TLS EOF or close during the handshake is still retried.
 - `upgrade_check` titles no longer present the 200-row cap as the exact count of accounts or partitioned tables; they say `at least 200`.
 - `plugin_review` no longer counts roles and locked accounts in `remote_superusers`. On MariaDB only roles are left out, because `mysql.user` has no `account_locked` column there.
+- `connection_summary` keeps the full IPv6 address in `client_host` instead of collapsing it to its first group or an empty string.
+- `session_detail` statement and wait rows report `timer_ms: null` when performance_schema returns a NULL timer, instead of `0.0`.
+- `users` expands roles on MySQL 8, where `mysql.user` has no `is_role` column: it reads `mysql.role_edges`, adds `is_role_account`, and no longer counts a locked role account in `risky_count` for `empty_password`. An unlocked account that is granted as a role keeps all its flags.
 - `deadlock_analysis` no longer reports `found: true` with a `parse_error` when the server has logged no deadlock; `latest` is `{"found": false}`.
 - Tests: the read-only guard suite pins the refusal of executable comments that hold no forbidden clause. No change to the package.
 

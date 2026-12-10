@@ -71,7 +71,7 @@ def users(s: Session) -> dict[str, Any]:
         (r.get("User"), r.get("Host")): _priv_state(r, [c for c in cols if c.endswith("_priv")])
         for r in rows
     }
-    roles = _role_expansion(s, cols)
+    roles = _role_expansion(s)
     lazy: dict[str, Any] = {}
 
     def secure_transport() -> bool | None:  # read once, only if an account needs it
@@ -100,6 +100,11 @@ def users(s: Session) -> dict[str, Any]:
             if st:
                 inherited["superuser"] |= st["superuser"]
                 inherited["grant"] |= st["grant"]
+        # MySQL lets a login account be granted as a role: only a locked account that is
+        # granted counts as a role (CREATE ROLE locks it). Unlocked accounts keep every flag.
+        is_role = r.get("is_role") == "Y" or (
+            acct in roles["role_accounts"] and r.get("account_locked") == "Y"
+        )
         locked = r.get("account_locked") == "Y" or r.get("is_role") == "Y"
         remote = str(r.get("Host")) not in LOCAL_HOSTS
         if not locked and remote and (priv_state["superuser"] or inherited["superuser"]):
@@ -124,6 +129,9 @@ def users(s: Session) -> dict[str, Any]:
             flags.append("anonymous_user")
         if r.get("Host") == "%":
             flags.append("any_host")
+        if is_role:
+            r["is_role_account"] = True
+            r["empty_password"] = 0  # a role has no credentials and cannot log in
         if int(_num(r.get("empty_password"))):
             flags.append("empty_password")
         if r.get("Super_priv") == "Y":
@@ -166,15 +174,20 @@ def _priv_state(row: dict[str, Any], priv_cols: Sequence[str]) -> dict[str, bool
     }
 
 
-def _role_expansion(s: Session, cols: Sequence[str]) -> dict[str, Any]:
-    empty: dict[str, Any] = {"by_account": {}, "edges": 0}
-    if s.info.is_mariadb or not s.info.at_least(8, 0, 0) or "is_role" not in cols:
+def _role_expansion(s: Session) -> dict[str, Any]:
+    empty: dict[str, Any] = {"by_account": {}, "edges": 0, "role_accounts": set()}
+    # MySQL 8.0+ has no is_role column: roles are the FROM side of mysql.role_edges.
+    if s.info.is_mariadb or not s.info.at_least(8, 0, 0):
         return empty
     graph = read_role_graph(s)
     if graph["edges"] is None:
         return {**empty, "error": graph["error"]}
     edges = graph["edges"]
-    result: dict[str, Any] = {"by_account": expand_roles(edges), "edges": len(edges)}
+    result: dict[str, Any] = {
+        "by_account": expand_roles(edges),
+        "edges": len(edges),
+        "role_accounts": {role for role, _ in edges},
+    }
     if graph["defaults"] is not None:
         result["default_roles"] = graph["defaults"]
     if graph["error"]:

@@ -9,7 +9,7 @@ import pytest
 from mcp_mysql_ops import server, tools
 from mcp_mysql_ops.db import Settings
 
-from .conftest import HOST, PORT
+from .conftest import HOST, PORT, ROOT_PASSWORD
 
 pytestmark = pytest.mark.integration
 
@@ -83,6 +83,80 @@ def test_access_check_expands_default_role(root, role_user):
         )
     # the role privilege is visible to the grant assessment: SELECT on mysql.* is not excess
     assert "errors" not in out
+
+
+def test_users_expands_roles_and_ignores_role_rows(root, role_user):
+    """users() sees role edges without an is_role column and does not flag the role row."""
+    maria = _is_mariadb(root)
+    with root.cursor() as c:
+        c.execute(f"GRANT SUPER ON *.* TO '{ROLE}'")
+    out = _run(Settings(host=HOST, port=PORT, user="root", password=ROOT_PASSWORD), tools.users)
+    by_name = {a["User"]: a for a in out["accounts"]}
+    role_row = by_name[ROLE]
+    assert "empty_password" not in role_row["flags"]
+    if maria:
+        return  # role expansion reads mysql.role_edges, which MariaDB does not have
+    assert out["role_edges"] >= 1
+    acct = by_name[USER]
+    assert acct["roles"] == [f"'{ROLE}'@'%'"]
+    assert acct["superuser_via_role"] is True
+    assert "remote_superuser" in acct["flags"]
+
+
+LOGIN = "r15_login"
+SUPER = "r15_superlogin"
+HOLDER = "r15_holder"
+
+
+@pytest.fixture
+def granted_accounts(root):
+    """Login accounts granted to another account as roles, plus a locked CREATE ROLE role."""
+    if _is_mariadb(root):
+        pytest.skip("role_edges is MySQL 8 only")
+    with root.cursor() as c:
+        c.execute("SELECT VERSION() AS v")
+        if str(c.fetchone()["v"]).startswith("5."):
+            pytest.skip("roles need MySQL 8.0+")
+    names = (LOGIN, SUPER, HOLDER)
+
+    def clean() -> None:
+        with root.cursor() as c:
+            for n in names:
+                c.execute(f"DROP USER IF EXISTS '{n}'@'%'")
+            c.execute(f"DROP ROLE IF EXISTS '{ROLE}'")
+
+    clean()
+    try:
+        with root.cursor() as c:
+            c.execute(f"CREATE USER '{LOGIN}'@'%' IDENTIFIED BY ''")
+            c.execute(f"CREATE USER '{SUPER}'@'%' IDENTIFIED BY 'x-test-only'")
+            c.execute(f"GRANT SUPER ON *.* TO '{SUPER}'@'%'")
+            c.execute(f"CREATE ROLE '{ROLE}'")
+            c.execute(f"CREATE USER '{HOLDER}'@'%' ACCOUNT LOCK")
+            for n in (LOGIN, SUPER, ROLE):
+                c.execute(f"GRANT '{n}' TO '{HOLDER}'@'%'")
+        yield
+    finally:
+        clean()
+
+
+def test_users_unlocked_login_granted_as_role_keeps_risk(root, granted_accounts):
+    out = _run(Settings(host=HOST, port=PORT, user="root", password=ROOT_PASSWORD), tools.users)
+    by_name = {a["User"]: a for a in out["accounts"]}
+    login = by_name[LOGIN]
+    assert "empty_password" in login["flags"] and login["empty_password"] is True
+    assert not login.get("is_role_account")
+    assert out["risky_count"] >= 1
+    sup = by_name[SUPER]
+    assert "remote_superuser" in sup["flags"]
+    assert not sup.get("is_role_account")
+
+
+def test_users_locked_created_role_is_role_account(root, granted_accounts):
+    out = _run(Settings(host=HOST, port=PORT, user="root", password=ROOT_PASSWORD), tools.users)
+    role_row = {a["User"]: a for a in out["accounts"]}[ROLE]
+    assert role_row["is_role_account"] is True
+    assert "empty_password" not in role_row["flags"]
 
 
 def test_role_cleanup_leaves_nothing(root):
