@@ -56,6 +56,11 @@ _HOUSEKEEPING_PROBE = re.compile(
 # scripted
 _CONNECT_ATTRS_PROBE = re.compile(r"performance_schema\.session_connect_attrs", re.I)
 
+# unused_indexes looks for foreign keys that need an index; none unless scripted
+_FK_BACKING_PROBE = re.compile(
+    r"KEY_COLUMN_USAGE\s+WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN", re.I
+)
+
 # config_review counts the named time zones; unreadable unless scripted
 _TZ_PROBE = re.compile(r"mysql\.time_zone_name", re.I)
 
@@ -110,6 +115,8 @@ class FakeSession(Session):
             return []
         if _HOUSEKEEPING_PROBE.search(sql) or _TZ_PROBE.search(sql):
             return []
+        if _FK_BACKING_PROBE.search(sql):
+            return []  # no foreign keys unless a test scripts them
         if _CONNECT_ATTRS_PROBE.search(sql):
             return []  # no proxy evidence unless a test scripts it
         if _PLUGIN_PROBE.search(sql):

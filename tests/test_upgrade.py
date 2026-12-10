@@ -276,3 +276,11 @@ def test_every_rule_is_read_only_selects():
     tools.upgrade_check(s)
     for q, _ in s.queries:
         assert q.lstrip().upper().startswith(("SELECT", "SHOW")), q
+
+
+def test_no_variable_rules_on_the_step_sends_no_empty_in_list():
+    # 8.4 -> 9.0 carries no variable rules; ``IN ()`` is a syntax error on MySQL 8+.
+    s = make(MYSQL84, sources=[])
+    res = tools.upgrade_check(s)
+    assert not [q for q, _ in s.queries if "variables_info" in q]
+    assert not [x for x in res["skipped_checks"] if x["check"] == "variables_info"]

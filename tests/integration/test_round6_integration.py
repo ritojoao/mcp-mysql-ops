@@ -129,3 +129,12 @@ def test_schema_review_partition_finding(root, monitor_settings):
     gap = detail["partitions"]["next_range_boundary_gap"]
     assert gap["exhausted"] is True and gap["boundary_kind"] == "date", gap
     assert any(i["issue"] == "range_window_exhausted" for i in detail["partitions"]["findings"])
+
+
+def test_table_detail_reads_index_usage_and_lock_waits(monitor_settings):
+    """READS is a reserved word on MySQL 8.4; an unquoted alias made both sections unreadable."""
+    with open_session(monitor_settings) as s:
+        d = tools.table_detail(s, "opsdb", "orders")
+    assert not d["indexes"].get("notes"), d["indexes"].get("notes")
+    assert d["lock_waits"].get("available") is True, d["lock_waits"]
+    assert "reads" in d["lock_waits"], d["lock_waits"]

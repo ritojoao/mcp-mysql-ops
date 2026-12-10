@@ -147,6 +147,39 @@ def index_removal_advice(info: ServerInfo | None) -> tuple[str | None, str | Non
     )
 
 
+def fk_backing_indexes(
+    index_rows: Iterable[dict[str, Any]], fk_rows: Iterable[dict[str, Any]]
+) -> set[tuple[str, str, str]]:
+    """(schema, table, index) of every index that is the only one serving a foreign key. Pure.
+
+    index_rows are information_schema.STATISTICS rows; fk_rows are KEY_COLUMN_USAGE rows of the
+    referencing side (TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION, COLUMN_NAME).
+    An index serves a foreign key when the key columns are its leading columns, in order, with no
+    prefix length. The engine refuses to drop the sole such index (error 1553), so it must not be
+    advised for removal; when a second index also serves the key, either one may go.
+    """
+    groups = _index_groups(index_rows)
+    keys: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    for r in sorted(fk_rows, key=lambda r: int(r.get("ORDINAL_POSITION") or 0)):
+        if not all(
+            r.get(k) for k in ("TABLE_SCHEMA", "TABLE_NAME", "CONSTRAINT_NAME", "COLUMN_NAME")
+        ):
+            continue
+        keys[(r["TABLE_SCHEMA"], r["TABLE_NAME"], r["CONSTRAINT_NAME"])].append(r["COLUMN_NAME"])
+    backed: set[tuple[str, str, str]] = set()
+    for (schema, table, _constraint), cols in keys.items():
+        serving = [
+            name
+            for name, idx in groups.get((schema, table), {}).items()
+            if idx["type"] in ("BTREE", "HASH")
+            and [c for c, _ in idx["cols"][: len(cols)]] == cols
+            and all(sub is None for _, sub in idx["cols"][: len(cols)])
+        ]
+        if len(serving) == 1:
+            backed.add((schema, table, serving[0]))
+    return backed
+
+
 def safer_step(info: ServerInfo | None, schema: Any, table: Any, index: Any) -> str | None:
     """Advice text for hiding an index before dropping it (never executed). Pure."""
     verb, _ = index_removal_advice(info)
