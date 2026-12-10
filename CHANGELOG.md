@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `transaction_health` (and the tools that embed it) reads the read-write and read-only transaction split on every MySQL series: `READ_WRITE` is a reserved word, the unquoted `AS read_write` alias was a syntax error, so the split was reported as unavailable with a syntax-error reason (checked on 8.0, 8.4 and 9.x); the alias is quoted.
 - The read-only guard refuses `MASTER_GTID_WAIT()` (MariaDB) and `WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS()` (MySQL 5.7), blocking functions of the same class as `MASTER_POS_WAIT()`, which it already refused.
 - MySQL 9.x (checked on 9.7.4): `config_review` plugin inventory no longer fails with a syntax error
   (`library` is a reserved word there, the alias is quoted); `explain_digest` and `index_advice` ask for
