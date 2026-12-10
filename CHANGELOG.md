@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `ddl_advice` no longer promises INSTANT or LOCK=NONE for `add_column`, `add_column_not_null_default`, `drop_column` and `optimize` on an InnoDB table with a FULLTEXT index. The hidden `FTS_DOC_ID` column forces a rebuild that blocks writes: MySQL answers `ALGORITHM=COPY, LOCK=SHARED` (checked on 8.0 and 8.4), MariaDB `ALGORITHM=INPLACE, LOCK=SHARED` (checked on 10.6 and 11.4). The server refused the old advice: MySQL with error 1846 for INSTANT, MariaDB with error 1845 for INSTANT and error 1846 (`Fulltext index creation requires a lock`) for LOCK=NONE.
 - The read-only guard refuses `MASTER_GTID_WAIT()` (MariaDB) and `WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS()` (MySQL 5.7), blocking functions of the same class as `MASTER_POS_WAIT()`, which it already refused.
 - MySQL 9.x (checked on 9.7.4): `config_review` plugin inventory no longer fails with a syntax error
   (`library` is a reserved word there, the alias is quoted); `explain_digest` and `index_advice` ask for

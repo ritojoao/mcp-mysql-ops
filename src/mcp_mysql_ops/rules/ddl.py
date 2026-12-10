@@ -220,8 +220,20 @@ def _operation_entry(operation: str, info: ServerInfo) -> dict[str, Any]:
     )
 
 
+FULLTEXT_REBUILD_OPERATIONS = (
+    "add_column",
+    "add_column_not_null_default",
+    "drop_column",
+    "optimize",
+)
+
+
 def advise_operation(
-    operation: str, info: ServerInfo, row_format: str | None = None, engine: str | None = None
+    operation: str,
+    info: ServerInfo,
+    row_format: str | None = None,
+    engine: str | None = None,
+    has_fulltext: bool = False,
 ) -> dict[str, Any]:
     """Best algorithm, lock and rebuild flag for ``operation`` on this server version."""
     if operation not in OPERATIONS:
@@ -234,6 +246,23 @@ def advise_operation(
             rebuild=True,
             summary="ROW_FORMAT=COMPRESSED tables cannot use INSTANT: the change rebuilds the "
             "table in place.",
+        )
+    innodb = not engine or engine.lower() == "innodb"
+    if has_fulltext and innodb and operation in FULLTEXT_REBUILD_OPERATIONS:
+        # A table with an InnoDB FULLTEXT index carries a hidden FTS_DOC_ID column, so these
+        # operations rebuild it and block writes: no INSTANT, and no LOCK=NONE.
+        if info.is_mariadb:
+            algorithm, summary = "INPLACE", "A table with a FULLTEXT index is rebuilt in place"
+        else:
+            algorithm, summary = "COPY", "A table with a FULLTEXT index is rebuilt by copying it"
+        out.update(
+            algorithm=algorithm,
+            lock="SHARED",
+            rebuild=True,
+            summary=f"{summary}: concurrent writes are blocked while it runs.",
+        )
+        out["caveats"].append(
+            "Applies to any table with a FULLTEXT index, whatever the server version."
         )
     if engine and engine.lower() != "innodb":
         out.update(
