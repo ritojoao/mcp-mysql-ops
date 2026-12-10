@@ -7,6 +7,8 @@ import dataclasses
 import pytest
 
 from mcp_mysql_ops.collectors import fleet
+from mcp_mysql_ops.collectors.innodb import transaction_health
+from mcp_mysql_ops.db import open_session
 
 pytestmark = pytest.mark.integration
 
@@ -51,3 +53,11 @@ def test_innodb_metrics_transactions_section(monitor_settings):
     with open_session(monitor_settings) as s:
         out = tools.innodb_metrics(s)
     assert "transactions" in out or "transactions" in out.get("errors", {}), out
+
+
+def test_transaction_health_reads_the_read_write_split(monitor_settings):
+    """READ_WRITE is reserved; an unquoted alias made the split fail with a syntax error."""
+    with open_session(monitor_settings) as s:
+        tx = transaction_health(s, s.status(["Com_commit", "Com_rollback"]))
+    reason = tx["instrumentation"].get("reason", "")
+    assert "syntax" not in reason.lower(), tx["instrumentation"]
