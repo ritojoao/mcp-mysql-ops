@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `unused_indexes` no longer lists the only index that serves a foreign key. The engine refuses to drop it (error 1553), so the `safer_step` advice could not be followed. `foreign_key_indexes_skipped` counts the skipped indexes; the `limit` now applies after they are dropped. When a second index also serves the key, both stay listed.
 - The read-only guard refuses `MASTER_GTID_WAIT()` (MariaDB) and `WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS()` (MySQL 5.7), blocking functions of the same class as `MASTER_POS_WAIT()`, which it already refused.
 - MySQL 9.x (checked on 9.7.4): `config_review` plugin inventory no longer fails with a syntax error
   (`library` is a reserved word there, the alias is quoted); `explain_digest` and `index_advice` ask for
