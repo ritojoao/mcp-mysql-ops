@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `MYSQL_CONNECT_TIMEOUT` outside 1 to 31536000 and `MYSQL_PORT` outside 1 to 65535 are refused at startup with a `ConfigError` that names the variable; before, `0` or a negative timeout failed at the first connect with a bare PyMySQL `ValueError`.
 - The read-only guard refuses `MASTER_GTID_WAIT()` (MariaDB) and `WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS()` (MySQL 5.7), blocking functions of the same class as `MASTER_POS_WAIT()`, which it already refused.
 - MySQL 9.x (checked on 9.7.4): `config_review` plugin inventory no longer fails with a syntax error
   (`library` is a reserved word there, the alias is quoted); `explain_digest` and `index_advice` ask for
