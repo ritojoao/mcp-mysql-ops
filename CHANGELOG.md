@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `schema_review` no longer reports a partitioned InnoDB table as `missing_from_innodb_table_stats`, and `table_detail` shows its persistent statistics instead of "table has no row in mysql.innodb_table_stats". InnoDB keeps one row per partition (`tbl#p#part` on MySQL 8, `tbl#P#part` on 5.7 and MariaDB, plus `#sp#` for subpartitions) and none named after the table. The partition rows are now merged: oldest `last_update`, summed `n_rows`. A table whose own name contains `#p#` or `#P#` keeps its own row.
 - The read-only guard refuses `MASTER_GTID_WAIT()` (MariaDB) and `WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS()` (MySQL 5.7), blocking functions of the same class as `MASTER_POS_WAIT()`, which it already refused.
 - MySQL 9.x (checked on 9.7.4): `config_review` plugin inventory no longer fails with a syntax error
   (`library` is a reserved word there, the alias is quoted); `explain_digest` and `index_advice` ask for
