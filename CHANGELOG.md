@@ -33,6 +33,7 @@ All notable changes to this project are documented here. The format follows
 - `users` expands roles on MySQL 8, where `mysql.user` has no `is_role` column: it reads `mysql.role_edges`, adds `is_role_account`, and no longer counts a locked role account in `risky_count` for `empty_password`. An unlocked account that is granted as a role keeps all its flags.
 - `deadlock_analysis` no longer reports `found: true` with a `parse_error` when the server has logged no deadlock; `latest` is `{"found": false}`.
 - Tests: the read-only guard suite pins the refusal of executable comments that hold no forbidden clause. No change to the package.
+- `unused_indexes` no longer joins `performance_schema.table_io_waits_summary_by_index_usage` to `information_schema.STATISTICS`. MariaDB cannot push the join keys into `STATISTICS` and opened every table definition once per join-buffer pass: 13 s (limit 50) and 17 s (limit 1000) median for 4000 tables on 10.11.20; with `MYSQL_QUERY_TIMEOUT=10` the call failed with error 1969 (`max_statement_time exceeded`) after 10 s. The tool now reads the candidate indexes from `performance_schema`, then checks `NON_UNIQUE` in `STATISTICS` for at most 100 tables of one schema per statement, with constants in the `WHERE` clause: 0.23 s and 0.25 s on the same server, same rows in the same order.
 
 ## [0.16.1] - 2026-12-08
 

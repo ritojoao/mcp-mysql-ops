@@ -62,7 +62,13 @@ NOT_DRIVEN = {
 }
 
 # `limit` is applied in Python to a fixed-size fetch, so it is not a SQL bound.
-IN_MEMORY = {"query_review", "workload_sample", "schema_review", "account_workload"}
+IN_MEMORY = {
+    "query_review",
+    "workload_sample",
+    "schema_review",
+    "account_workload",
+    "unused_indexes",
+}
 
 ARGS: dict[str, Any] = {
     "pid": 1,

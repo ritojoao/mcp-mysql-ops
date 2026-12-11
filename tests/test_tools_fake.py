@@ -161,19 +161,31 @@ def test_explain_digest_rejects_bad_digest_before_any_sql(digest):
     assert s.queries == []
 
 
-def test_unused_indexes_joins_statistics_for_non_unique_only():
+def test_unused_indexes_checks_non_unique_without_joining_statistics():
     s = FakeSession(
         MYSQL84,
         [
             ("@@performance_schema", [{"v": 1}]),
-            ("table_io_waits_summary_by_index_usage", []),
+            (
+                "table_io_waits_summary_by_index_usage",
+                [
+                    {"table_schema": "app", "table_name": "t", "index_name": "i_a"},
+                    {"table_schema": "app", "table_name": "t", "index_name": "uq_b"},
+                ],
+            ),
+            ("information_schema.STATISTICS", [{"TABLE_NAME": "t", "INDEX_NAME": "i_a"}]),
             ("SHOW GLOBAL STATUS", [{"Variable_name": "Uptime", "Value": "100"}]),
         ],
     )
-    tools.unused_indexes(s)
-    sql = s.sql_seen("table_io_waits_summary_by_index_usage")[0]
-    assert "information_schema.STATISTICS" in sql
-    assert "NON_UNIQUE = 1" in sql
+    res = tools.unused_indexes(s)
+    # MariaDB cannot push join keys into information_schema.STATISTICS: the join was 16 s on 4000
+    # tables, so the catalog is read separately, with constants, for the candidate tables only
+    perf_sql = s.sql_seen("table_io_waits_summary_by_index_usage")[0]
+    assert "information_schema" not in perf_sql
+    stat_sql = s.sql_seen("information_schema.STATISTICS")[0]
+    assert "TABLE_SCHEMA = %s AND TABLE_NAME IN (%s)" in stat_sql
+    assert "NON_UNIQUE = 1" in stat_sql
+    assert [i["index_name"] for i in res["indexes"]] == ["i_a"]
 
 
 def test_users_never_selects_password_columns():
