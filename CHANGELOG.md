@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Verified
+
+- The full suite with the replica block ran with no failure on `mysql:8.0` (8.0.46, 2319 passed, 5 skipped), `mysql:8.4` (8.4.13, 2319 passed, 5 skipped), `mariadb:10.6` (10.6.28, 2315 passed, 9 skipped), `mariadb:10.11` (10.11.20, 2316 passed, 8 skipped), `mariadb:11.4` (11.4.14, 2316 passed, 8 skipped) and `mariadb:11.8` (2316 passed, 8 skipped). `tests/integration/VERIFIED.json` records the four older flavors for every module (2026-12-11).
+
 ### Fixed
 
 - `schema_review` no longer reports a partitioned InnoDB table as `missing_from_innodb_table_stats`, and `table_detail` shows its persistent statistics instead of "table has no row in mysql.innodb_table_stats". InnoDB keeps one row per partition (`tbl#p#part` on MySQL 8, `tbl#P#part` on 5.7 and MariaDB, plus `#sp#` for subpartitions) and none named after the table. The partition rows are now merged: oldest `last_update`, summed `n_rows`. A table whose own name contains `#p#` or `#P#` keeps its own row.

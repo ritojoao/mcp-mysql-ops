@@ -10,6 +10,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "VERIFICATION.md"
 LEDGER = ROOT / "tests" / "integration" / "VERIFIED.json"
+KNOWN_FLAVORS = {
+    "mysql:8.0",
+    "mysql:8.4",
+    "mariadb:10.6",
+    "mariadb:10.11",
+    "mariadb:11.4",
+    "mariadb:11.8",
+}
 
 
 def _script():
@@ -40,7 +48,14 @@ def test_every_integration_module_is_in_ledger_or_pending_list():
 def test_ledger_entries_have_flavors_and_date():
     for name, entry in json.loads(LEDGER.read_text(encoding="utf-8")).items():
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", entry["date"]), name
-        assert set(entry["flavors"]) <= {"mysql:8.4", "mariadb:11.8"}, name
+        assert set(entry["flavors"]) <= KNOWN_FLAVORS, name
+
+
+def test_ledger_records_the_older_series_the_ci_matrix_covers():
+    ledger = json.loads(LEDGER.read_text(encoding="utf-8"))
+    for name, entry in ledger.items():
+        for flavor in ("mysql:8.0", "mariadb:10.6", "mariadb:10.11", "mariadb:11.4"):
+            assert flavor in entry["flavors"], f"{name} not recorded on {flavor}"
 
 
 def test_doc_pending_block_matches_script_output():
