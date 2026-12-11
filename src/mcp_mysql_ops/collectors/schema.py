@@ -384,6 +384,47 @@ def _fk_backed(s: Session, tables: set[tuple[str, str]]) -> set[tuple[str, str, 
     return backed
 
 
+_UNUSED_CANDIDATE_CAP = 50000  # performance_schema rows read; the 1000-row cap applies after
+_UNUSED_ROW_CAP = 1000
+
+
+def _non_unique_candidates(
+    s: Session, candidates: list[dict[str, Any]], cap: int
+) -> list[dict[str, Any]]:
+    """Keep the candidates whose index is non-unique, in order, up to ``cap`` rows.
+
+    UNIQUE indexes enforce constraints and are never offered for removal. The check reads
+    ``information_schema.STATISTICS`` one schema and at most 100 tables at a time, with constants
+    in the WHERE clause, and stops once ``cap`` rows are kept.
+    """
+    kept: list[dict[str, Any]] = []
+    i = 0
+    while i < len(candidates) and len(kept) < cap:
+        schema = candidates[i]["table_schema"]
+        chunk: list[dict[str, Any]] = []
+        tables: list[str] = []
+        while i < len(candidates) and candidates[i]["table_schema"] == schema:
+            name = candidates[i]["table_name"]
+            if name not in tables:
+                if len(tables) == 100:
+                    break
+                tables.append(name)
+            chunk.append(candidates[i])
+            i += 1
+        marks = ", ".join(["%s"] * len(tables))
+        found = s.all(
+            f"""SELECT TABLE_NAME, INDEX_NAME FROM information_schema.STATISTICS
+                WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN ({marks})
+                  AND SEQ_IN_INDEX = 1 AND NON_UNIQUE = 1""",
+            [schema, *tables],
+        )
+        keys = {(str(r["TABLE_NAME"]).lower(), str(r["INDEX_NAME"]).lower()) for r in found}
+        for r in chunk:
+            if (str(r["table_name"]).lower(), str(r["index_name"]).lower()) in keys:
+                kept.append(r)
+    return kept[:cap]
+
+
 def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> dict[str, Any]:
     if not _perf_schema_on(s):
         return _unavailable("performance_schema is OFF")
@@ -391,7 +432,6 @@ def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> di
         "u.INDEX_NAME IS NOT NULL",
         "u.INDEX_NAME <> 'PRIMARY'",
         "u.COUNT_READ = 0",
-        "st.NON_UNIQUE = 1",  # UNIQUE indexes enforce constraints; never suggest dropping them
         f"u.OBJECT_SCHEMA NOT IN ({_SYS_PLACEHOLDERS})",
     ]
     args: list[Any] = list(SYSTEM_SCHEMAS)
@@ -399,19 +439,20 @@ def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> di
         where.append("u.OBJECT_SCHEMA = %s")
         args.append(schema)
     limit = clamp(limit, 1, 1000)
-    args.append(1000)  # read the cap, drop foreign key indexes, then cut to ``limit``
-    rows = s.all(
+    args.append(_UNUSED_CANDIDATE_CAP)
+    # No join with information_schema.STATISTICS: MariaDB cannot push the join keys into it and
+    # opens every table definition once per join-buffer pass (16 s for 4000 tables on 10.11).
+    candidates = s.all(
         f"""SELECT u.OBJECT_SCHEMA AS table_schema, u.OBJECT_NAME AS table_name,
                    u.INDEX_NAME AS index_name, u.COUNT_WRITE AS writes_since_start
             FROM performance_schema.table_io_waits_summary_by_index_usage u
-            JOIN information_schema.STATISTICS st
-              ON st.TABLE_SCHEMA = u.OBJECT_SCHEMA AND st.TABLE_NAME = u.OBJECT_NAME
-             AND st.INDEX_NAME = u.INDEX_NAME AND st.SEQ_IN_INDEX = 1
             WHERE {" AND ".join(where)}
             ORDER BY u.OBJECT_SCHEMA, u.OBJECT_NAME, u.INDEX_NAME
             LIMIT %s""",
         args,
     )
+    # read the cap, drop foreign key indexes, then cut to ``limit``
+    rows = _non_unique_candidates(s, candidates, _UNUSED_ROW_CAP)
     uptime = int(_num(s.status(["Uptime"]).get("Uptime")))
     backed = _fk_backed(s, {(r["table_schema"], r["table_name"]) for r in rows})
     kept = [r for r in rows if (r["table_schema"], r["table_name"], r["index_name"]) not in backed]

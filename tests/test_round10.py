@@ -34,6 +34,10 @@ def _unused_session(info):
                     }
                 ],
             ),
+            (
+                "information_schema.STATISTICS",
+                [{"TABLE_NAME": "t", "INDEX_NAME": "i_a"}],
+            ),
             ("SHOW GLOBAL STATUS", [{"Variable_name": "Uptime", "Value": "100"}]),
         ],
     )
