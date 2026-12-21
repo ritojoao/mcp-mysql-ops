@@ -110,7 +110,7 @@ def _upgrade_variables(
     names = [*rules, "sql_mode"]
     values = s.variables(names)
     set_by_user: set[str] | None = None
-    if s.info.at_least(8, 0, 0):
+    if rules and s.info.at_least(8, 0, 0):
         marks, args = _upgrade_sql_lists(list(rules))
         try:
             rows = s.all(

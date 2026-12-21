@@ -52,6 +52,7 @@ def test_inline_password_rejected(tmp_path):
         {"default": {"host": "h"}},
         {"a": {"nope": 1}},
         {"bad name": {"host": "h"}},
+        {"web\n": {"host": "h"}},
         {"a": "x"},
         [],
         {"a": {"port": "abc"}},

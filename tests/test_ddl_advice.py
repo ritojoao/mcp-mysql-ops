@@ -39,7 +39,9 @@ def head(engine="InnoDB", row_format="Dynamic", size=50 * ddl.MB):
     }
 
 
-def session(info, base_id="mysql-8.0.36", binlog_format="ROW", long_tx=0, **head_kw):
+def session(
+    info, base_id="mysql-8.0.36", binlog_format="ROW", long_tx=0, fulltext=False, **head_kw
+):
     base = next(p for p in PROFILES if p.id == base_id)
     profile = replace(base, info=info, variables={**base.variables, "binlog_format": binlog_format})
     s = profile_session(profile)
@@ -52,6 +54,33 @@ def session(info, base_id="mysql-8.0.36", binlog_format="ROW", long_tx=0, **head
             lambda sql, args: [head(**head_kw)],
         ),
     )
+    if fulltext:
+        s.responses.insert(
+            0,
+            (
+                re.compile(r"FROM information_schema\.STATISTICS", re.S),
+                lambda sql, args: [
+                    {
+                        "index_name": "PRIMARY",
+                        "non_unique": 0,
+                        "seq": 1,
+                        "column_name": "id",
+                        "sub_part": None,
+                        "index_type": "BTREE",
+                        "cardinality": 1000,
+                    },
+                    {
+                        "index_name": "ft_body",
+                        "non_unique": 1,
+                        "seq": 1,
+                        "column_name": "body",
+                        "sub_part": None,
+                        "index_type": "FULLTEXT",
+                        "cardinality": None,
+                    },
+                ],
+            ),
+        )
     if long_tx:
         s.responses.insert(
             0,
@@ -120,6 +149,30 @@ def test_compressed_and_non_innodb_downgrade_instant():
     r = advise(MY84, "add_column", row_format="Compressed")
     assert pair(r) == ("INPLACE", "NONE", True) and "COMPRESSED" in r["summary"]
     r = advise(MY84, "add_column", engine="MyISAM")
+    assert pair(r) == ("COPY", "SHARED", True) and "MyISAM" in r["summary"]
+
+
+@pytest.mark.parametrize(
+    "info, expected",
+    [(MY57, "COPY"), (MY84, "COPY"), (MARIA106, "INPLACE"), (MARIA118, "INPLACE")],
+)
+@pytest.mark.parametrize(
+    "op", ["add_column", "add_column_not_null_default", "drop_column", "optimize"]
+)
+def test_fulltext_index_blocks_instant_and_lock_none(info, expected, op):
+    r = advise(info, op, fulltext=True)
+    assert pair(r) == (expected, "SHARED", True)
+    assert "FULLTEXT" in r["summary"]
+    assert r["risks"]["rebuild"]["level"] != "none"
+
+
+def test_fulltext_index_leaves_other_operations_alone():
+    for op in ("rename_column", "add_index", "drop_index", "change_column_type"):
+        assert pair(advise(MY84, op, fulltext=True)) == pair(advise(MY84, op))
+
+
+def test_fulltext_index_does_not_override_a_non_innodb_engine():
+    r = advise(MY84, "add_column", fulltext=True, engine="MyISAM")
     assert pair(r) == ("COPY", "SHARED", True) and "MyISAM" in r["summary"]
 
 

@@ -14,7 +14,12 @@ Output of `python -I scripts/verification_status.py` (a unit test keeps this blo
 all verified
 ```
 
-Every module ran on both `mysql:8.4` and `mariadb:11.8` (ledger dates 2026-11-12).
+Every module ran on `mysql:8.4` and `mariadb:11.8`. On 2026-12-11 the full integration suite, replica block
+included, also ran on `mysql:8.0` (8.0.46), `mariadb:10.6` (10.6.28), `mariadb:10.11` (10.11.20) and
+`mariadb:11.4` (11.4.14), and again on `mysql:8.4` (8.4.13) and `mariadb:11.8`. No test failed. The ledger
+records those flavors for every module (date 2026-12-11). Skips: 5 on MySQL, 8 on MariaDB 10.11, 11.4 and 11.8, 9 on MariaDB 10.6. Reasons: no recorded fixtures (3), statement digest consumer off (1,
+`test_round25_integration`, every flavor), replica-only branch of `test_round33_integration` (1), `role_edges` is MySQL 8 only and
+MariaDB GTID format (3, MariaDB), JSON histograms need MariaDB 10.7+ (1, 10.6).
 `test_round33_integration` (failover_readiness) passed on `mysql:8.4` and on `mariadb:11.8` (5 passed,
 1 skipped each, 2026-11-12).
 `test_round31_integration` (TLS inputs, session defaults, GTID table and clone blocks) ran on both in
@@ -43,6 +48,8 @@ MSYS_NO_PATHCONV=1 DOCKER="wsl -d Ubuntu -e docker" DB_IMAGE=mariadb:11.8 WITH_R
 
 Without `DB_IMAGE` the script uses `mysql:8.4`. Only `mysql:8.4` and `mariadb:11.8` are supported
 without `PULL_OK=1`.
+Older series need `PULL_OK=1`, for example `PULL_OK=1 DB_IMAGE=mariadb:10.6 WITH_REPLICA=1 scripts/test-docker.sh`.
+`scripts/verification_status.py` still requires only `mysql:8.4` and `mariadb:11.8`.
 
 ## Disk requirement
 

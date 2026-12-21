@@ -6,9 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Verified
+
+- The full suite with the replica block ran with no failure on `mysql:8.0` (8.0.46, 2319 passed, 5 skipped), `mysql:8.4` (8.4.13, 2319 passed, 5 skipped), `mariadb:10.6` (10.6.28, 2315 passed, 9 skipped), `mariadb:10.11` (10.11.20, 2316 passed, 8 skipped), `mariadb:11.4` (11.4.14, 2316 passed, 8 skipped) and `mariadb:11.8` (2316 passed, 8 skipped). `tests/integration/VERIFIED.json` records the four older flavors for every module (2026-12-11).
+
 ### Fixed
 
 - `MYSQL_CONNECT_TIMEOUT` outside 1 to 31536000 and `MYSQL_PORT` outside 1 to 65535 are refused at startup with a `ConfigError` that names the variable; before, `0` or a negative timeout failed at the first connect with a bare PyMySQL `ValueError`.
+- `schema_review` no longer reports a partitioned InnoDB table as `missing_from_innodb_table_stats`, and `table_detail` shows its persistent statistics instead of "table has no row in mysql.innodb_table_stats". InnoDB keeps one row per partition (`tbl#p#part` on MySQL 8, `tbl#P#part` on 5.7 and MariaDB, plus `#sp#` for subpartitions) and none named after the table. The partition rows are now merged: oldest `last_update`, summed `n_rows`. A table whose own name contains `#p#` or `#P#` keeps its own row.
+- `ddl_advice` no longer promises INSTANT or LOCK=NONE for `add_column`, `add_column_not_null_default`, `drop_column` and `optimize` on an InnoDB table with a FULLTEXT index. The hidden `FTS_DOC_ID` column forces a rebuild that blocks writes: MySQL answers `ALGORITHM=COPY, LOCK=SHARED` (checked on 8.0 and 8.4), MariaDB `ALGORITHM=INPLACE, LOCK=SHARED` (checked on 10.6 and 11.4). The server refused the old advice: MySQL with error 1846 for INSTANT, MariaDB with error 1845 for INSTANT and error 1846 (`Fulltext index creation requires a lock`) for LOCK=NONE.
+- `unused_indexes` no longer lists the only index that serves a foreign key. The engine refuses to drop it (error 1553), so the `safer_step` advice could not be followed. `foreign_key_indexes_skipped` counts the skipped indexes; the `limit` now applies after they are dropped. When a second index also serves the key, both stay listed.
+- `upgrade_check` no longer sends `VARIABLE_NAME IN ()` to `performance_schema.variables_info` when the upgrade step has no variable rules (8.4 -> 9.0, the default on 8.4): MySQL rejected it with a syntax error, so every default 8.4 report listed a false `variables_info` entry in `skipped_checks`. The query is skipped when there is nothing to look up.
+- `transaction_health` (and the tools that embed it) reads the read-write and read-only transaction split on every MySQL series: `READ_WRITE` is a reserved word, the unquoted `AS read_write` alias was a syntax error, so the split was reported as unavailable with a syntax-error reason (checked on 8.0, 8.4 and 9.x); the alias is quoted.
 - The read-only guard refuses `MASTER_GTID_WAIT()` (MariaDB) and `WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS()` (MySQL 5.7), blocking functions of the same class as `MASTER_POS_WAIT()`, which it already refused.
 - MySQL 9.x (checked on 9.7.4): `config_review` plugin inventory no longer fails with a syntax error
   (`library` is a reserved word there, the alias is quoted); `explain_digest` and `index_advice` ask for
@@ -29,6 +38,7 @@ All notable changes to this project are documented here. The format follows
 - `users` expands roles on MySQL 8, where `mysql.user` has no `is_role` column: it reads `mysql.role_edges`, adds `is_role_account`, and no longer counts a locked role account in `risky_count` for `empty_password`. An unlocked account that is granted as a role keeps all its flags.
 - `deadlock_analysis` no longer reports `found: true` with a `parse_error` when the server has logged no deadlock; `latest` is `{"found": false}`.
 - Tests: the read-only guard suite pins the refusal of executable comments that hold no forbidden clause. No change to the package.
+- A digest (`explain_digest`, `digest_detail`) or a targets-file name that ends in a newline is refused; `$` in the validating patterns accepted a trailing `\n`, so they now match the whole string.
 
 ## [0.16.1] - 2026-12-08
 

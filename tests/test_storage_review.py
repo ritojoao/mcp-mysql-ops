@@ -8,6 +8,7 @@ import pymysql
 import pytest
 
 from mcp_mysql_ops import advisor, tools
+from mcp_mysql_ops.rules.schema_partitions import stats_by_table
 
 from .fakes import MARIADB118, MYSQL57, MYSQL84, FakeSession
 
@@ -121,6 +122,56 @@ def test_stale_stats_missing_only_flagged_when_persistent_on():
         "missing_from_innodb_table_stats"
     )
     assert advisor.stale_stats_items(tables, [], False, NOW) == []
+
+
+@pytest.mark.parametrize("marker", ["#p#", "#P#"])
+def test_partitioned_table_is_matched_through_its_partition_rows(marker):
+    tables = [table("part_r", rows=1000), table("part_gone", rows=1000)]
+    stats = [
+        stat(f"part_r{marker}p0", 2, 500),
+        stat(f"part_r{marker}p1", 2, 500),
+        stat(f"part_r{marker}p1{marker.replace('p', 'sp').replace('P', 'SP')}s0", 2, 0),
+    ]
+    items = advisor.stale_stats_items(tables, stats, True, NOW)
+    assert [(i["table_name"], i["reason"]) for i in items] == [
+        ("part_gone", "missing_from_innodb_table_stats")
+    ]
+
+
+def test_partitioned_table_stale_uses_oldest_partition_and_summed_rows():
+    tables = [table("part_r", rows=1000)]
+    stats = [stat("part_r#p#p0", 60, 50), stat("part_r#p#p1", 2, 50)]
+    (item,) = advisor.stale_stats_items(tables, stats, True, NOW)
+    assert item["reason"] == "stale_statistics"
+    assert (item["age_days"], item["stats_n_rows"]) == (60, 100)
+
+
+def test_table_named_like_a_partition_keeps_its_own_row():
+    tables = [table("a", rows=1000), table("a#p#b", rows=1000), table("x#P#y", rows=1000)]
+    stats = [stat("a", 2, 1000), stat("a#p#b", 2, 1000), stat("x#P#y", 2, 1000)]
+    assert advisor.stale_stats_items(tables, stats, True, NOW) == []
+
+
+def test_table_named_like_a_partition_does_not_feed_its_prefix_table():
+    stats = [stat("a", 60, 1000), stat("a#p#b", 2, 7)]
+    by = stats_by_table(stats, {("app", "a"), ("app", "a#p#b")})
+    assert by[("app", "a")]["n_rows"] == 1000 and by[("app", "a#p#b")]["n_rows"] == 7
+
+
+def test_partitioned_table_whose_name_contains_a_marker():
+    tables = [table("t", rows=1000), table("t#p#x", rows=1000)]
+    stats = [stat("t", 2, 1000), stat("t#p#x#p#p0", 2, 500), stat("t#p#x#p#p1", 2, 500)]
+    assert advisor.stale_stats_items(tables, stats, True, NOW) == []
+    only_t = [table("t", rows=1000), table("t#p#x", rows=1000)]
+    (item,) = advisor.stale_stats_items(only_t, [stat("t#p#x#p#p0", 2, 5)], True, NOW)
+    assert item["table_name"] == "t" and item["reason"] == "missing_from_innodb_table_stats"
+
+
+def test_similar_table_names_do_not_share_statistics():
+    tables = [table("t", rows=1000), table("t2", rows=1000)]
+    stats = [stat("t2", 2, 1000)]
+    (item,) = advisor.stale_stats_items(tables, stats, True, NOW)
+    assert item["table_name"] == "t"
 
 
 # --- schema_review with a fake session ---------------------------------------------------
