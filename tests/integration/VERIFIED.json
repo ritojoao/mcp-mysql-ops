@@ -1,163 +1,255 @@
 {
   "test_binlog_events_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_low_privilege": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round10_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round11_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round12_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round14_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round15_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round18_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round19_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round22_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round25_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round26_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round27_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round28_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round31_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round33_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round5_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round6_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round7_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_round8_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_slow_log_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-11-12"
+    "date": "2026-12-11"
   },
   "test_unused_index_fk_integration": {
     "flavors": [
+      "mysql:8.0",
       "mysql:8.4",
+      "mariadb:10.6",
+      "mariadb:10.11",
+      "mariadb:11.4",
       "mariadb:11.8"
     ],
-    "date": "2026-12-10"
+    "date": "2026-12-11"
   }
 }
