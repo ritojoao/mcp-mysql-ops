@@ -242,6 +242,21 @@ def test_connect_retries_env():
         Settings.from_env({"MYSQL_CONNECT_RETRIES": "99"})
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("MYSQL_CONNECT_TIMEOUT", "0"),
+        ("MYSQL_CONNECT_TIMEOUT", "-3"),
+        ("MYSQL_PORT", "0"),
+        ("MYSQL_PORT", "70000"),
+    ],
+)
+def test_connect_timeout_and_port_are_range_checked_at_startup(name, value):
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env({name: value})
+    assert Settings.from_env({"MYSQL_CONNECT_TIMEOUT": "1", "MYSQL_PORT": "65535"}).port == 65535
+
+
 def _wrapped(code, cause):
     err = pymysql.err.OperationalError(code, "Can't connect")
     err.__cause__ = cause
