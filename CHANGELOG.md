@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Verified
+
+- The full suite with the replica block ran with no failure on `mysql:8.0` (8.0.46, 2319 passed, 5 skipped), `mysql:8.4` (8.4.13, 2319 passed, 5 skipped), `mariadb:10.6` (10.6.28, 2315 passed, 9 skipped), `mariadb:10.11` (10.11.20, 2316 passed, 8 skipped), `mariadb:11.4` (11.4.14, 2316 passed, 8 skipped) and `mariadb:11.8` (2316 passed, 8 skipped). `tests/integration/VERIFIED.json` records the four older flavors for every module (2026-12-11).
+
 ### Fixed
 
 - `schema_review` no longer reports a partitioned InnoDB table as `missing_from_innodb_table_stats`, and `table_detail` shows its persistent statistics instead of "table has no row in mysql.innodb_table_stats". InnoDB keeps one row per partition (`tbl#p#part` on MySQL 8, `tbl#P#part` on 5.7 and MariaDB, plus `#sp#` for subpartitions) and none named after the table. The partition rows are now merged: oldest `last_update`, summed `n_rows`. A table whose own name contains `#p#` or `#P#` keeps its own row.
@@ -34,6 +38,7 @@ All notable changes to this project are documented here. The format follows
 - `deadlock_analysis` no longer reports `found: true` with a `parse_error` when the server has logged no deadlock; `latest` is `{"found": false}`.
 - Tests: the read-only guard suite pins the refusal of executable comments that hold no forbidden clause. No change to the package.
 - `unused_indexes` no longer joins `performance_schema.table_io_waits_summary_by_index_usage` to `information_schema.STATISTICS`. MariaDB cannot push the join keys into `STATISTICS` and opened every table definition once per join-buffer pass: 13 s (limit 50) and 17 s (limit 1000) median for 4000 tables on 10.11.20; with `MYSQL_QUERY_TIMEOUT=10` the call failed with error 1969 (`max_statement_time exceeded`) after 10 s. The tool now reads the candidate indexes from `performance_schema`, then checks `NON_UNIQUE` in `STATISTICS` for at most 100 tables of one schema per statement, with constants in the `WHERE` clause: 0.23 s and 0.25 s on the same server, same rows in the same order.
+- A digest (`explain_digest`, `digest_detail`) or a targets-file name that ends in a newline is refused; `$` in the validating patterns accepted a trailing `\n`, so they now match the whole string.
 
 ## [0.16.1] - 2026-12-08
 

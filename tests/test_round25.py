@@ -186,7 +186,9 @@ def test_digest_detail_not_found():
     assert out["found"] is False and out["explain"]["tool"] == "explain_digest"
 
 
-@pytest.mark.parametrize("bad", ["", "xyz", "A" * 32, "a" * 31, "a" * 65, "a' OR 1=1 --"])
+@pytest.mark.parametrize(
+    "bad", ["", "xyz", "A" * 32, "a" * 31, "a" * 65, "a' OR 1=1 --", "a" * 32 + "\n"]
+)
 def test_digest_detail_invalid_digest_runs_no_sql(bad):
     s = FakeSession(MYSQL84, [])
     with pytest.raises(ValueError):
