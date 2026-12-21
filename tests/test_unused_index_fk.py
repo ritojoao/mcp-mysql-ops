@@ -104,3 +104,38 @@ def test_fk_backing_indexes_ignores_prefix_length_and_fulltext_and_other_tables(
     assert advisor.fk_backing_indexes([_stat("child", "p", 1, "pid")], fks) == {
         ("app", "child", "p")
     }
+
+
+def _many(n_tables, per_table=2):
+    usage, stats = [], []
+    for t in range(n_tables):
+        for k in range(per_table):
+            name = f"i{k}"
+            usage.append(
+                {
+                    "table_schema": "app",
+                    "table_name": f"t{t:04d}",
+                    "index_name": name,
+                    "writes_since_start": 1,
+                }
+            )
+            stats.append(_stat(f"t{t:04d}", name, 1, f"c{k}"))
+    return usage, stats
+
+
+def test_unused_indexes_reads_statistics_100_tables_at_a_time():
+    usage, stats = _many(250)
+    s = _session(usage, stats, [])
+    res = tools.unused_indexes(s, limit=1000)
+    assert len(res["indexes"]) == 500
+    reads = s.sql_seen("information_schema.STATISTICS")
+    assert len(reads) == 3  # 100 + 100 + 50 tables
+    assert [q.count("%s") for q in reads] == [101, 101, 51]  # schema + table names, no more
+
+
+def test_unused_indexes_stops_reading_statistics_once_the_row_cap_is_kept():
+    usage, stats = _many(700)  # 1400 candidates, the cap is 1000 rows
+    s = _session(usage, stats, [])
+    res = tools.unused_indexes(s, limit=1000)
+    assert len(res["indexes"]) == 1000
+    assert len(s.sql_seen("information_schema.STATISTICS")) == 5  # 500 tables hold 1000 rows

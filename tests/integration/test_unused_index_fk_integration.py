@@ -47,3 +47,25 @@ def test_unused_indexes_skips_the_foreign_key_index(root, monitor_settings, fk_t
         assert ("fk_child", "idx_note") in names
         assert ("fk_child", "fk_child_pid") not in names
         assert res["foreign_key_indexes_skipped"] >= 1
+
+
+def test_unused_indexes_lists_non_unique_indexes_across_100_table_batches(root, monitor_settings):
+    schema = "unused_many"
+    with root.cursor() as c:
+        c.execute(f"DROP DATABASE IF EXISTS {schema}")
+        c.execute(f"CREATE DATABASE {schema}")
+        for n in range(130):
+            c.execute(
+                f"""CREATE TABLE {schema}.t{n:03d} (id INT PRIMARY KEY, a INT, b INT,
+                        KEY ka (a), UNIQUE KEY ub (b)) ENGINE=InnoDB"""
+            )
+    try:
+        with open_session(monitor_settings) as s:
+            res = tools.unused_indexes(s, schema=schema, limit=1000)
+            if not res.get("available"):
+                pytest.skip(res.get("reason", "performance_schema unavailable"))
+            got = [(i["table_name"], i["index_name"]) for i in res["indexes"]]
+        assert got == [(f"t{n:03d}", "ka") for n in range(130)]  # ordered, no PRIMARY, no UNIQUE
+    finally:
+        with root.cursor() as c:
+            c.execute(f"DROP DATABASE IF EXISTS {schema}")
