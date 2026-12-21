@@ -101,7 +101,7 @@ def validate_heartbeat_table(value: str | None) -> str | None:
     if value is None or value.strip() == "":
         return None
     value = value.strip()
-    if not HEARTBEAT_TABLE_RE.match(value):
+    if not HEARTBEAT_TABLE_RE.fullmatch(value):
         raise ConfigError(
             "MYSQL_HEARTBEAT_TABLE must look like schema.table (letters, digits, _ and $ only, "
             "64 characters per part)"
@@ -315,7 +315,7 @@ def load_targets(path: str, env: Mapping[str, str]) -> dict[str, Settings]:
     shared = {k: env[k] for k in _SHARED_ENV if k in env}
     out: dict[str, Settings] = {}
     for name, entry in raw.items():
-        if not TARGET_NAME_RE.match(name):
+        if not TARGET_NAME_RE.fullmatch(name):
             raise ConfigError(
                 f"MYSQL_TARGETS_FILE: target name {name!r} must be 1-64 characters of "
                 "letters, digits, _ . -"
