@@ -241,6 +241,8 @@ are in [docs/tools.md](docs/tools.md).
   HTTP authentication, security model.
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md).
 
+Related: [elasticache-ops-mcp](https://github.com/ritojoao/elasticache-ops-mcp) does the same read-only job for Amazon ElastiCache, and [mysql_partman](https://github.com/ritojoao/mysql_partman) manages MySQL partitions in pure SQL.
+
 ## Contact
 
 Questions and bug reports: [GitHub issues](https://github.com/ritojoao/mysql-ops-mcp/issues). For anything else, contact the maintainer through the [ritojoao](https://github.com/ritojoao) GitHub profile.
