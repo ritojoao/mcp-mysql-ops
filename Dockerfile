@@ -19,4 +19,4 @@ USER 10001
 ENV MCP_TRANSPORT=http MCP_HOST=0.0.0.0 MCP_PORT=8000
 EXPOSE 8000
 # A non-loopback bind needs MCP_AUTH_TOKEN; pass it with -e or a secret, and MYSQL_* for the target.
-ENTRYPOINT ["mcp-mysql-ops"]
+ENTRYPOINT ["mysql-ops-mcp"]

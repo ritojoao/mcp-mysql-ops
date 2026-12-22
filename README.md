@@ -1,10 +1,10 @@
-# mcp-mysql-ops
+# mysql-ops-mcp
 
 <!-- mcp-name: io.github.ritojoao/mysql-ops-mcp -->
 
 **Ask your AI assistant what your MySQL or MariaDB server is doing, and let it look. It can't touch anything.**
 
-[![CI](https://github.com/ritojoao/mcp-mysql-ops/actions/workflows/ci.yml/badge.svg)](https://github.com/ritojoao/mcp-mysql-ops/actions/workflows/ci.yml)
+[![CI](https://github.com/ritojoao/mysql-ops-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/ritojoao/mysql-ops-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![MySQL 5.7 | 8.0 | 8.4](https://img.shields.io/badge/MySQL-5.7%20%7C%208.0%20%7C%208.4-00758f)
@@ -115,7 +115,7 @@ Claude Desktop (`claude_desktop_config.json`):
 }
 ```
 
-**Container (HTTP).** `docker build -t mcp-mysql-ops .`, then run it with `-e MCP_AUTH_TOKEN=... -e MYSQL_HOST=... -e MYSQL_USER=... -e MYSQL_PASSWORD_FILE=...` and a mounted secret. It listens on port 8000.
+**Container (HTTP).** `docker build -t mysql-ops-mcp .`, then run it with `-e MCP_AUTH_TOKEN=... -e MYSQL_HOST=... -e MYSQL_USER=... -e MYSQL_PASSWORD_FILE=...` and a mounted secret. It listens on port 8000.
 
 **4. Ask.** "Run a health check." "Who is blocking whom?" "Is replica db2 safe to promote?" "Is it safe to
 add an index to `orders` during business hours?" "What would break if we upgrade to 8.4?"
@@ -126,7 +126,7 @@ environment variable: [docs/configuration.md](docs/configuration.md#environment)
 
 > The PyPI package is `mysql-ops-mcp` (`uvx mysql-ops-mcp`, `pipx install mysql-ops-mcp` or
 > `pip install mysql-ops-mcp`). The `mcp-mysql-ops` package on PyPI is a different project. From source:
-> `git clone https://github.com/ritojoao/mcp-mysql-ops && cd mcp-mysql-ops && uv sync && uv run mysql-ops-mcp --doctor`
+> `git clone https://github.com/ritojoao/mysql-ops-mcp && cd mysql-ops-mcp && uv sync && uv run mysql-ops-mcp --doctor`
 
 ## Safety model
 
@@ -289,7 +289,7 @@ Footprint and safety, all checked before any container starts (exit code 3 on fa
 <details>
 <summary>Releasing</summary>
 
-The version lives in one place, `src/mcp_mysql_ops/__init__.py` (hatch reads it; `mcp-mysql-ops --version`
+The version lives in one place, `src/mcp_mysql_ops/__init__.py` (hatch reads it; `mysql-ops-mcp --version`
 prints it). `.github/workflows/release.yml` builds with `uv build`, smoke-installs the wheel, fails if the
 tag and `__version__` differ, and publishes to PyPI through trusted publishing (OIDC, the `pypi` environment);
 no token is stored in the repository. One-time setup: register this repository and workflow as a trusted

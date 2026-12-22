@@ -56,11 +56,11 @@ class SharedTokenVerifier(TokenVerifier):
             return None
         return AccessToken(
             token=token,
-            client_id="mcp-mysql-ops",
+            client_id="mysql-ops-mcp",
             scopes=[],
             expires_at=None,
             subject=None,
-            claims={"client_id": "mcp-mysql-ops", "scopes": []},
+            claims={"client_id": "mysql-ops-mcp", "scopes": []},
         )
 
 
@@ -338,7 +338,7 @@ def run_doctor(out: Any = None) -> int:
         response_budget_kb()
         findings_config.get()
     except (ConfigError, ValueError) as exc:
-        print(f"mcp-mysql-ops: configuration error: {exc}", file=sys.stderr)
+        print(f"mysql-ops-mcp: configuration error: {exc}", file=sys.stderr)
         return 1
     ok = True
     for name in settings.target_names():
@@ -349,7 +349,7 @@ def run_doctor(out: Any = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog="mcp-mysql-ops", description=__doc__)
+    parser = argparse.ArgumentParser(prog="mysql-ops-mcp", description=__doc__)
     parser.add_argument(
         "--transport",
         choices=["stdio", "http"],
@@ -387,7 +387,7 @@ def main(argv: list[str] | None = None) -> None:
         try:
             apply_tool_filter(args.enable_tools, args.disable_tools)
         except ValueError as exc:
-            print(f"mcp-mysql-ops: {exc}", file=sys.stderr)
+            print(f"mysql-ops-mcp: {exc}", file=sys.stderr)
             raise SystemExit(2) from None
         raise SystemExit(run_doctor())
 
@@ -396,13 +396,13 @@ def main(argv: list[str] | None = None) -> None:
         response_budget_kb()
         findings_config.get()
     except (ConfigError, ValueError) as exc:
-        print(f"mcp-mysql-ops: configuration error: {exc}", file=sys.stderr)
+        print(f"mysql-ops-mcp: configuration error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
 
     try:
         apply_tool_filter(args.enable_tools, args.disable_tools)
     except ValueError as exc:
-        print(f"mcp-mysql-ops: {exc}", file=sys.stderr)
+        print(f"mysql-ops-mcp: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
 
     if args.transport == "http":

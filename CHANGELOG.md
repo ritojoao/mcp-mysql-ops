@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-21
+
+### Changed
+
+- The repository is now `ritojoao/mysql-ops-mcp`, the same name as the PyPI package and the registry listing. URLs, docs, CLI messages, the HTTP auth client id, the `program_name` connection attribute and the container entrypoint use that name. The `mcp-mysql-ops` command stays as an alias and the Python module stays `mcp_mysql_ops`. No other change since 0.16.1.
+
+### Verified
+
+- `uv run pytest`: 1914 passed, 110 skipped (integration tests need a live MySQL); `ruff check` clean.
+
 ## [0.16.1] - 2026-12-08
 
 ### Changed
@@ -760,22 +770,23 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.16.1...HEAD
-[0.16.1]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.16.0...v0.16.1
-[0.16.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.15.1...v0.16.0
-[0.15.1]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.15.0...v0.15.1
-[0.15.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.14.0...v0.15.0
-[0.14.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.13.0...v0.14.0
-[0.13.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.12.0...v0.13.0
-[0.12.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.11.0...v0.12.0
-[0.11.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.10.0...v0.11.0
-[0.10.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.9.0...v0.10.0
-[0.9.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.8.0...v0.9.0
-[0.8.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.7.0...v0.8.0
-[0.7.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.6.0...v0.7.0
-[0.6.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.5.0...v0.6.0
-[0.5.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.4.0...v0.5.0
-[0.4.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/ritojoao/mcp-mysql-ops/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/ritojoao/mcp-mysql-ops/releases/tag/v0.1.0
+[Unreleased]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.16.2...HEAD
+[0.16.2]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.16.1...v0.16.2
+[0.16.1]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.16.0...v0.16.1
+[0.16.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.15.1...v0.16.0
+[0.15.1]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.15.0...v0.15.1
+[0.15.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/ritojoao/mysql-ops-mcp/releases/tag/v0.1.0
