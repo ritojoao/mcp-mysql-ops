@@ -4,13 +4,13 @@
   "title": "MySQL Ops (read-only)",
   "description": "Read-only MCP server for MySQL and MariaDB ops: health, locks, replication, backups.",
   "repository": { "url": "https://github.com/ritojoao/mysql-ops-mcp", "source": "github" },
-  "version": "0.16.1",
+  "version": "0.16.2",
   "packages": [
     {
       "registryType": "pypi",
       "runtimeHint": "uvx",
       "identifier": "mysql-ops-mcp",
-      "version": "0.16.1",
+      "version": "0.16.2",
       "transport": { "type": "stdio" },
       "environmentVariables": [
         { "name": "MYSQL_HOST", "description": "Database host", "isRequired": true },
