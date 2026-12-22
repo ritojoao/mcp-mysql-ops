@@ -17,7 +17,7 @@ async def test_correct_token_is_accepted():
     access = await verifier.verify_token(TOKEN)
     assert isinstance(access, AccessToken)
     assert access.token == TOKEN
-    assert access.client_id == "mcp-mysql-ops"
+    assert access.client_id == "mysql-ops-mcp"
     assert access.scopes == []
     assert access.expires_at is None
 

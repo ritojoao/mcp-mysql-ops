@@ -5,8 +5,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: mcp-mysql-ops version
-      description: Output of `mcp-mysql-ops --version`
+      label: mysql-ops-mcp version
+      description: Output of `mysql-ops-mcp --version`
     validations:
       required: true
   - type: input

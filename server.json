@@ -3,7 +3,7 @@
   "name": "io.github.ritojoao/mysql-ops-mcp",
   "title": "MySQL Ops (read-only)",
   "description": "Read-only MCP server for MySQL and MariaDB ops: health, locks, replication, backups.",
-  "repository": { "url": "https://github.com/ritojoao/mcp-mysql-ops", "source": "github" },
+  "repository": { "url": "https://github.com/ritojoao/mysql-ops-mcp", "source": "github" },
   "version": "0.16.1",
   "packages": [
     {

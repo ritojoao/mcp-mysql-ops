@@ -24,7 +24,7 @@ READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": T
 
 
 mcp = FastMCP(
-    "mcp-mysql-ops",
+    "mysql-ops-mcp",
 )
 
 

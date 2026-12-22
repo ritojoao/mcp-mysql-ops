@@ -112,12 +112,12 @@ text with a hint and never include a password: 1045, 1040/1203, 2002/2003 (unrea
 
 ## Pre-flight check (doctor)
 
-`mcp-mysql-ops --doctor` loads the settings (and `MYSQL_TARGETS_FILE`, checking every target), connects with the same
+`mysql-ops-mcp --doctor` loads the settings (and `MYSQL_TARGETS_FILE`, checking every target), connects with the same
 error mapping the tools use, and prints the server flavor, version and support status, the TLS mode, the number of
 missing recommended grants, whether performance_schema is on, any critical or warning access finding, and the number
 of enabled tools. It exits 0 when every target connected and 1 otherwise (2 for an invalid tool filter); a bad
 configuration prints the error and exits 1. It is read-only, runs only the `access_check` queries, never prints the
-password and does not start the server. `mcp-mysql-ops --version` prints the package version.
+password and does not start the server. `mysql-ops-mcp --version` prints the package version.
 
 ## Response size budget
 
@@ -134,7 +134,7 @@ Set `MCP_AUTH_TOKEN` (environment variable only, never a CLI argument) to requir
 The comparison is constant time (`hmac.compare_digest`).
 
 ```bash
-MCP_AUTH_TOKEN=... MYSQL_USER=mcp_monitor uv run mcp-mysql-ops --transport http --host 0.0.0.0
+MCP_AUTH_TOKEN=... MYSQL_USER=mcp_monitor uv run mysql-ops-mcp --transport http --host 0.0.0.0
 ```
 
 Binding HTTP to a non-loopback host without a token exits with an error. To serve it unauthenticated anyway
