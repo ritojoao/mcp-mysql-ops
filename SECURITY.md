@@ -8,7 +8,7 @@ Only the latest released minor version (see `CHANGELOG.md`) receives security fi
 
 Use GitHub private vulnerability reporting: open the repository's **Security** tab, choose
 **Report a vulnerability**, and describe the issue. Please do not open a public issue or pull request for it.
-Include the version (`mcp-mysql-ops --version`), the database flavor and version, the tool involved and the
+Include the version (`mysql-ops-mcp --version`), the database flavor and version, the tool involved and the
 steps to reproduce.
 
 ## Scope

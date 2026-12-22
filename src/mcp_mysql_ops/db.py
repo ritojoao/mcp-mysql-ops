@@ -595,7 +595,7 @@ def connect(settings: Settings) -> pymysql.connections.Connection:
         read_timeout=settings.query_timeout + 5 if settings.query_timeout > 0 else None,
         charset="utf8mb4",
         autocommit=True,
-        program_name="mcp-mysql-ops",
+        program_name="mysql-ops-mcp",
     )
     if settings.unix_socket:
         kwargs["unix_socket"] = settings.unix_socket

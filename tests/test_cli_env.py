@@ -29,7 +29,7 @@ def _fails(capsys: pytest.CaptureFixture[str], expected: str) -> None:
         cli.main([])
     assert info.value.code == 2
     err = capsys.readouterr().err.strip()
-    assert err.startswith("mcp-mysql-ops: ")
+    assert err.startswith("mysql-ops-mcp: ")
     assert expected in err
     assert "\n" not in err
     assert "Traceback" not in err
