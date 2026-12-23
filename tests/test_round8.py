@@ -238,6 +238,22 @@ def test_ddl_progress_mariadb_progress_columns():
     assert "STAGE" in s.sql_seen("PROCESSLIST")[0]
 
 
+def test_ddl_progress_ignores_pending_lock_without_connection_id():
+    s = FakeSession(
+        MARIADB118,
+        [
+            ("@@performance_schema", [{"x": 1}]),
+            (
+                "performance_schema.metadata_locks",
+                [_mdl(None, "PENDING"), _mdl(31, "PENDING"), _mdl(9, "GRANTED")],
+            ),
+            ("information_schema.PROCESSLIST", [_pl(9, 200, ALTER, "copy to tmp table")]),
+        ],
+    )
+    d = tools.ddl_progress(s)["ddl"][0]
+    assert d["blocked_sessions"] == 1 and d["blocked_pids"] == [31]
+
+
 def test_ddl_progress_no_ddl_running_is_quiet():
     s = FakeSession(
         MYSQL84,

@@ -254,7 +254,10 @@ def ddl_progress(s: Session) -> dict[str, Any]:
     if running:
         pending, mdl_reason = _ddl_mdl_pending(s)
         if pending is not None:
-            pending = [m for m in pending if m.get("lock_status") == "PENDING"]
+            # PROCESSLIST_ID is NULL when the lock owner has no client connection.
+            pending = [
+                m for m in pending if m.get("lock_status") == "PENDING" and m.get("pid") is not None
+            ]
         else:
             skipped.append({"check": "ddl_progress.metadata_locks", "reason": str(mdl_reason)})
     ddl: list[dict[str, Any]] = []
