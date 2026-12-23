@@ -5,6 +5,7 @@
 **Ask your AI assistant what your MySQL or MariaDB server is doing, and let it look. It can't touch anything.**
 
 [![CI](https://github.com/ritojoao/mysql-ops-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/ritojoao/mysql-ops-mcp/actions/workflows/ci.yml)
+[![mysql-ops-mcp MCP server](https://glama.ai/mcp/servers/ritojoao/mysql-ops-mcp/badges/score.svg)](https://glama.ai/mcp/servers/ritojoao/mysql-ops-mcp)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![MySQL 5.7 | 8.0 | 8.4](https://img.shields.io/badge/MySQL-5.7%20%7C%208.0%20%7C%208.4-00758f)
@@ -241,7 +242,7 @@ are in [docs/tools.md](docs/tools.md).
   HTTP authentication, security model.
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md).
 
-Related: [elasticache-ops-mcp](https://github.com/ritojoao/elasticache-ops-mcp) does the same read-only job for Amazon ElastiCache, and [mysql_partman](https://github.com/ritojoao/mysql_partman) manages MySQL partitions in pure SQL.
+Related: [elasticache-ops-mcp](https://github.com/ritojoao/elasticache-ops-mcp) does the same read-only job for Amazon ElastiCache, [mysql_partman](https://github.com/ritojoao/mysql_partman) manages MySQL partitions in pure SQL, and [replaysql](https://github.com/ritojoao/replaysql) replays captured traffic to find what a MySQL upgrade changes.
 
 ## Contact
 
