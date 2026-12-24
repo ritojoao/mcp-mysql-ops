@@ -9,6 +9,7 @@ import pymysql
 
 from .. import advisor
 from ..db import Session
+from ..rules.upgrade import UPGRADE_57_DEFAULTS
 from ._common import SYSTEM_SCHEMAS
 
 
@@ -126,11 +127,22 @@ def _upgrade_variables(
                     "reason": f"{exc.args[-1]}; comparing with documented defaults instead",
                 }
             )
+    on_57 = not s.info.at_least(8, 0, 0)
+    if rules and on_57:
+        skipped.append(
+            {
+                "check": "variables_in_config_files",
+                "reason": "5.7 does not record where a value was set; a variable written in "
+                "my.cnf with its default value is not reported",
+            }
+        )
     hits: dict[str, list[dict[str, Any]]] = {"removed": [], "deprecated": []}
     for name, (kind, default, note) in rules.items():
         if name not in values:
             continue
         value = values[name]
+        if on_57:
+            default = UPGRADE_57_DEFAULTS.get(name, default)
         if set_by_user is not None:
             changed = name in set_by_user
         elif name in advisor.UPGRADE_SOURCE_ONLY:
@@ -237,30 +249,73 @@ def _upgrade_utf8mb3(s: Session, findings: list[dict[str, Any]]) -> None:
         )
 
 
+_UPGRADE_COLUMN_CAP = 50
+_ZEROFILL_SQL = "LOCATE('zerofill', COLUMN_TYPE) > 0"
+_FLOAT_MD_SQL = "COLUMN_TYPE REGEXP '^(float|double|real)[(][0-9]+,[0-9]+[)]'"
+_DISPLAY_WIDTH_SQL = (
+    "COLUMN_TYPE REGEXP '^(tinyint|smallint|mediumint|int|bigint)[(][0-9]+[)]' "
+    "AND COLUMN_TYPE <> 'tinyint(1)'"
+)
+
+
 def _upgrade_column_types(s: Session, findings: list[dict[str, Any]]) -> None:
     marks, args = _upgrade_sql_lists(SYSTEM_SCHEMAS)
     rows = s.all(
         "SELECT TABLE_SCHEMA AS schema_name, "
-        "SUM(LOCATE('zerofill', COLUMN_TYPE) > 0) AS zerofill_n, "
-        "SUM(COLUMN_TYPE REGEXP '^(float|double|real)[(][0-9]+,[0-9]+[)]') AS float_md_n, "
-        "SUM(COLUMN_TYPE REGEXP '^(tinyint|smallint|mediumint|int|bigint)[(][0-9]+[)]' "
-        "AND COLUMN_TYPE <> 'tinyint(1)') AS display_width_n "
+        f"SUM({_ZEROFILL_SQL}) AS zerofill_n, "
+        f"SUM({_FLOAT_MD_SQL}) AS float_md_n, "
+        f"SUM({_DISPLAY_WIDTH_SQL}) AS display_width_n "
         f"FROM information_schema.COLUMNS WHERE TABLE_SCHEMA NOT IN ({marks}) "
         "GROUP BY TABLE_SCHEMA "
         "HAVING zerofill_n + float_md_n + display_width_n > 0 LIMIT 50",
         args,
     )
-    if rows:
-        findings.append(
-            advisor.upgrade_finding(
-                "upgrade_deprecated_column_types",
-                "info",
-                "Columns using ZEROFILL, FLOAT(M,D) or integer display width (deprecated)",
-                rows,
-                "They still work in 8.0 and 8.4; drop the attribute or use LPAD/ROUND in the "
-                "query at a convenient time.",
-            )
+    if not rows:
+        return
+    # One row past the cap tells a cut list from a full one.
+    cols = s.all(
+        "SELECT TABLE_SCHEMA AS schema_name, TABLE_NAME AS table_name, "
+        "COLUMN_NAME AS column_name, COLUMN_TYPE AS column_type, "
+        f"{_ZEROFILL_SQL} AS zerofill_n, {_FLOAT_MD_SQL} AS float_md_n, "
+        f"({_DISPLAY_WIDTH_SQL}) AS display_width_n "
+        f"FROM information_schema.COLUMNS WHERE TABLE_SCHEMA NOT IN ({marks}) "
+        f"AND ({_ZEROFILL_SQL} OR {_FLOAT_MD_SQL} OR ({_DISPLAY_WIDTH_SQL})) "
+        f"ORDER BY ({_ZEROFILL_SQL} OR {_FLOAT_MD_SQL}) DESC, "
+        f"TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION LIMIT {_UPGRADE_COLUMN_CAP + 1}",
+        args,
+    )
+    truncated = len(cols) > _UPGRADE_COLUMN_CAP
+    evidence = []
+    for row in rows:
+        listed = [
+            {
+                "table_name": c.get("table_name"),
+                "column_name": c.get("column_name"),
+                "column_type": c.get("column_type"),
+                "attributes": [
+                    label
+                    for label, key in (
+                        ("zerofill", "zerofill_n"),
+                        ("float_md", "float_md_n"),
+                        ("display_width", "display_width_n"),
+                    )
+                    if c.get(key)
+                ],
+            }
+            for c in cols[:_UPGRADE_COLUMN_CAP]
+            if c["schema_name"] == row["schema_name"]
+        ]
+        evidence.append({**row, "columns": listed, "columns_truncated": truncated})
+    findings.append(
+        advisor.upgrade_finding(
+            "upgrade_deprecated_column_types",
+            "info",
+            "Columns using ZEROFILL, FLOAT(M,D) or integer display width (deprecated)",
+            evidence,
+            "They still work in 8.0 and 8.4; drop the attribute or use LPAD/ROUND in the "
+            "query at a convenient time.",
         )
+    )
 
 
 def _upgrade_reserved(
