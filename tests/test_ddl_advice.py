@@ -106,18 +106,18 @@ def pair(report):
 def test_add_column_matrix():
     assert pair(advise(MY57, "add_column")) == ("INPLACE", "NONE", True)
     r = advise(MY8021, "add_column")
-    assert pair(r) == ("INSTANT", "NONE", False)
+    assert pair(r) == ("INSTANT", "DEFAULT", False)
     assert "last column" in r["summary"]
     r = advise(MY8029, "add_column")
-    assert pair(r) == ("INSTANT", "NONE", False) and "any position" in r["summary"]
-    assert pair(advise(MY84, "add_column")) == ("INSTANT", "NONE", False)
+    assert pair(r) == ("INSTANT", "DEFAULT", False) and "any position" in r["summary"]
+    assert pair(advise(MY84, "add_column")) == ("INSTANT", "DEFAULT", False)
     assert pair(advise(MARIA106, "add_column")) == ("INSTANT", "NONE", False)
     assert "any position" in advise(MARIA118, "add_column")["summary"]
 
 
 def test_not_null_default_is_instant_where_add_column_is():
     r = advise(MY84, "add_column_not_null_default")
-    assert pair(r) == ("INSTANT", "NONE", False)
+    assert pair(r) == ("INSTANT", "DEFAULT", False)
     assert "constant DEFAULT" in r["caveats"][0]
     assert pair(advise(MY57, "add_column_not_null_default")) == ("INPLACE", "NONE", True)
 
@@ -195,7 +195,7 @@ def test_advice_text_is_not_ddl_and_mentions_the_replica_check():
     r = advise(MARIA118, "add_index", base_id="mariadb-10.6.18")
     assert r["ddl_emitted"] is False
     text = " ".join(r["advice"])
-    assert "ALGORITHM=INSTANT, LOCK=NONE on a replica" in text
+    assert "ALGORITHM=INPLACE, LOCK=NONE on a replica" in text
     assert not re.search(r"\bALTER\s+TABLE\s+\S+\s+(ADD|DROP|MODIFY|CHANGE)\b", text, re.I)
     assert r["server"]["flavor"] == "mariadb"
 
