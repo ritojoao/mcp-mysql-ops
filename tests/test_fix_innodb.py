@@ -11,6 +11,7 @@ from mcp_mysql_ops.collectors.innodb import (
     innodb_status,
     lock_waits,
     parse_deadlock,
+    redact_innodb_status,
     temp_tablespace,
     transaction_health,
 )
@@ -140,6 +141,8 @@ def test_deadlock_unknown_lock_line_does_not_feed_the_previous_lock():
 def _mdl_answer(sql, args):
     rows = [{"lock_status": "GRANTED", "time_seconds": 9}] * 25
     pending = [{"lock_status": "PENDING", "time_seconds": 5}]
+    if "AND ml.LOCK_STATUS <> 'PENDING'" in sql:  # holders only
+        return rows[: args[0]]
     first = "LOCK_STATUS <> 'PENDING'" in sql
     return (pending + rows if first else rows + pending)[: args[0]]
 
@@ -157,6 +160,40 @@ def test_pending_metadata_lock_survives_the_limit_and_truncation_is_flagged():
     assert out["truncated"] is True
     assert "metadata_lock_waits" in [f["id"] for f in _lock_findings(out, [])]
     assert lock_waits(s, 100)["truncated"] is False
+
+
+def test_metadata_lock_holder_survives_a_pile_up_of_pending_requests():
+    holder = {"lock_status": "GRANTED", "pid": 14, "time_seconds": 90}
+    pending = [{"lock_status": "PENDING", "pid": 100 + n, "time_seconds": 5} for n in range(26)]
+
+    def answer(sql, args):
+        if "AND ml.LOCK_STATUS <> 'PENDING'" in sql:
+            return [holder]
+        return [*pending, holder][: args[0]]
+
+    s = FakeSession(
+        MYSQL84,
+        [("data_lock_waits", []), ("@@performance_schema", [{"v": 1}]), ("metadata_locks", answer)],
+    )
+    out = lock_waits(s, 20)
+    rows = out["metadata_lock_waits"]
+    assert len(rows) == 20 and out["truncated"] is True
+    assert [r["pid"] for r in rows if r["lock_status"] == "GRANTED"] == [14]
+
+
+def test_innodb_status_keeps_the_mariadb_waiting_header_after_a_statement():
+    status = (
+        _title("LATEST DETECTED DEADLOCK")
+        + "*** (1) TRANSACTION:\nTRANSACTION 24, ACTIVE 1 sec starting index read\n"
+        "MariaDB thread id 6, OS thread handle 2680, query id 10 1.2.3.4 root Updating\n"
+        "update t set v='leak-secret-1'\nwhere id = 'leak-secret-2'\n"
+        "*** WAITING FOR THIS LOCK TO BE GRANTED:\n"
+        "RECORD LOCKS space id 2 page no 4 n bits 72 index PRIMARY of table `shop`.`t` "
+        "trx id 24 lock_mode X waiting\n"
+    )
+    out = redact_innodb_status(status)
+    assert "*** WAITING FOR THIS LOCK TO BE GRANTED:\nRECORD LOCKS" in out
+    assert "leak" not in out
 
 
 @pytest.mark.parametrize("info", [MARIADB118, MYSQL57])

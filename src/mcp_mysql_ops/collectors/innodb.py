@@ -98,7 +98,9 @@ ORDER BY wait_seconds DESC
 LIMIT %s
 """
 
-_MDL_WAITS = f"""
+
+def _mdl_sql(where: str = "") -> str:
+    return f"""
 SELECT ml.OBJECT_SCHEMA AS object_schema, ml.OBJECT_NAME AS object_name,
        ml.LOCK_TYPE AS lock_type, ml.LOCK_DURATION AS lock_duration,
        ml.LOCK_STATUS AS lock_status, t.PROCESSLIST_ID AS pid,
@@ -108,10 +110,14 @@ JOIN performance_schema.threads t ON t.THREAD_ID = ml.OWNER_THREAD_ID
 WHERE ml.OBJECT_TYPE = 'TABLE'
   AND EXISTS (SELECT 1 FROM performance_schema.metadata_locks p
               WHERE p.OBJECT_TYPE = 'TABLE' AND p.LOCK_STATUS = 'PENDING'
-                AND p.OBJECT_SCHEMA = ml.OBJECT_SCHEMA AND p.OBJECT_NAME = ml.OBJECT_NAME)
+                AND p.OBJECT_SCHEMA = ml.OBJECT_SCHEMA AND p.OBJECT_NAME = ml.OBJECT_NAME){where}
 ORDER BY (ml.LOCK_STATUS <> 'PENDING'), ml.OBJECT_SCHEMA, ml.OBJECT_NAME, t.PROCESSLIST_TIME DESC
 LIMIT %s
 """
+
+
+_MDL_WAITS = _mdl_sql()
+_MDL_HOLDERS = _mdl_sql(" AND ml.LOCK_STATUS <> 'PENDING'")
 
 
 def _blocking_tree(s: Session, row_waits: Any) -> dict[str, Any]:
@@ -157,6 +163,18 @@ def _split_lock_tables(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+def _mdl_rows(s: Session, limit: int) -> list[dict[str, Any]]:
+    """Metadata lock rows, PENDING first. When they fill the limit, holders keep up to half of
+    it (more if few requests are pending), so neither side hides the other."""
+    rows = s.all(_MDL_WAITS, [limit])
+    if len(rows) < limit:
+        return rows
+    pending = [r for r in rows if r.get("lock_status") == "PENDING"]
+    holders = s.all(_MDL_HOLDERS, [limit])
+    kept = holders[: max(limit - len(pending), limit // 2)]
+    return pending[: limit - len(kept)] + kept
+
+
 def lock_waits(s: Session, limit: int = 50) -> dict[str, Any]:
     limit = clamp(limit, 1, 1000)
     source = s.info.lock_waits_source
@@ -174,7 +192,7 @@ def lock_waits(s: Session, limit: int = 50) -> dict[str, Any]:
         mdl = _unavailable("performance_schema is OFF")
     else:
         try:
-            mdl = _rd_rows(s, s.all(_MDL_WAITS, [limit]), "query")
+            mdl = _rd_rows(s, _mdl_rows(s, limit), "query")
         except pymysql.err.MySQLError as exc:
             mdl = _unavailable(f"metadata_locks not readable: {exc.args[-1]}")
         else:
@@ -299,8 +317,8 @@ _STATUS_HEAP = re.compile(r"(Record lock, heap no \d+)\b.*")
 # Lines that end the statement text following a thread line. A plain dash line does not: the
 # statement may imitate section headers.
 _STATEMENT_END = re.compile(
-    r"---TRANSACTION |------- TRX HAS BEEN |\*\*\* (?:\(\d|WE ROLL|CONFLICTING)|Trx read view "
-    r"|TABLE LOCK |RECORD LOCKS |Foreign key constraint "
+    r"---TRANSACTION |------- TRX HAS BEEN |Trx read view |TABLE LOCK |RECORD LOCKS "
+    r"|Foreign key constraint |\*\*\* (?:\(\d|WE ROLL|CONFLICTING|WAITING FOR THIS LOCK)"
 )
 
 
