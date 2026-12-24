@@ -141,10 +141,11 @@ def run_calls(monkeypatch):
     return calls
 
 
-def test_http_non_loopback_without_token_exits(run_calls):
+def test_http_non_loopback_without_token_exits(run_calls, capsys):
     with pytest.raises(SystemExit) as exc:
         server.main(["--transport", "http", "--host", "0.0.0.0"])
-    assert "MCP_AUTH_TOKEN" in str(exc.value)
+    assert exc.value.code == 2
+    assert "MCP_AUTH_TOKEN" in capsys.readouterr().err
     assert run_calls == []
 
 

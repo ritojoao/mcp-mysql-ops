@@ -26,6 +26,7 @@ _SYNTAX_ERRORS = {1064}
 # Client-side errors that mean "could not reach / lost the server": 2002 cannot connect (socket),
 # 2003 cannot connect (TCP), 2006 server has gone away, 2013 lost connection during the query.
 RETRYABLE_CONNECT_ERRORS = frozenset({2002, 2003, 2006, 2013})
+CONNECTION_LOST_ERRORS = frozenset({2006, 2013})
 CONNECT_BACKOFF_SECONDS = (0.5, 1.0)  # fixed waits between attempts; the last one repeats
 DEFAULT_CONNECT_RETRIES = 2
 
@@ -61,6 +62,10 @@ def _schema_scan_limit(e: Mapping[str, str]) -> int:
 
 class ConfigError(ValueError):
     """Invalid connection settings; the message names the variable, never a secret."""
+
+
+class TLSFileError(ConfigError, OSError):
+    """A configured CA, certificate or key file cannot be read."""
 
 
 class UnknownTarget(ConfigError):
@@ -228,9 +233,10 @@ class Settings:
             ssl_verify_identity=_env_bool(e, "MYSQL_SSL_VERIFY_IDENTITY"),
             ssl_mode=mode_raw or None,
             connect_timeout=_env_int_range(e, "MYSQL_CONNECT_TIMEOUT", 10, 1, 31536000),
-            query_timeout=_env_int(e, "MYSQL_QUERY_TIMEOUT", 30),
+            # upper bound: max_execution_time is a 32-bit count of milliseconds
+            query_timeout=_env_int_range(e, "MYSQL_QUERY_TIMEOUT", 30, 0, 4294967),
             redact_sql=_env_bool(e, "MYSQL_REDACT_SQL") is not False,
-            lock_wait_timeout=_env_int(e, "MYSQL_LOCK_WAIT_TIMEOUT", 5),
+            lock_wait_timeout=_env_int_range(e, "MYSQL_LOCK_WAIT_TIMEOUT", 5, 0, 31536000),
             heartbeat_table=heartbeat_table,
             heartbeat_warn_seconds=heartbeat_warn,
             connect_retries=_connect_retries(e),
@@ -526,10 +532,21 @@ class Session:
         self.heartbeat_warn_seconds: float = DEFAULT_HEARTBEAT_WARN_SECONDS
         self.schema_scan_limit: int = DEFAULT_SCHEMA_SCAN_LIMIT
         self.scan_cache: dict[str, Any] = {}  # per-session memo of catalog counts
+        self.lost: pymysql.err.MySQLError | None = None  # first connection loss seen
+
+    @contextmanager
+    def _watch(self) -> Iterator[None]:
+        """Remember a lost connection, so a collector that catches the error cannot hide it."""
+        try:
+            yield
+        except pymysql.err.MySQLError as exc:
+            if self.lost is None and is_connection_lost(exc, self.conn):
+                self.lost = exc
+            raise
 
     def all(self, sql: str, args: Sequence[Any] | None = None) -> list[dict[str, Any]]:
         check_read_only(sql)
-        with self.conn.cursor(pymysql.cursors.DictCursor) as cur:
+        with self._watch(), self.conn.cursor(pymysql.cursors.DictCursor) as cur:
             cur.execute(sql, args)
             return [_clean_row(r) for r in cur.fetchall()]
 
@@ -539,7 +556,7 @@ class Session:
 
     def scalar(self, sql: str, args: Sequence[Any] | None = None) -> Any:
         check_read_only(sql)
-        with self.conn.cursor() as cur:
+        with self._watch(), self.conn.cursor() as cur:
             cur.execute(sql, args)
             row = cur.fetchone()
             return to_jsonable(row[0]) if row else None
@@ -564,7 +581,7 @@ class Session:
         if not _SET_SESSION.match(sql):
             raise ReadOnlyViolation(f"only SET SESSION is allowed here: {sql[:40]!r}")
         try:
-            with self.conn.cursor() as cur:
+            with self._watch(), self.conn.cursor() as cur:
                 cur.execute(sql)
             return True
         except pymysql.err.MySQLError:
@@ -603,7 +620,28 @@ def connect(settings: Settings) -> pymysql.connections.Connection:
         kwargs["host"] = settings.host
         kwargs["port"] = settings.port
     kwargs.update(settings.ssl_kwargs())
-    return pymysql.connect(**kwargs)
+    try:
+        return pymysql.connect(**kwargs)
+    except OSError:  # PyMySQL loads the TLS files before connecting and lets this through
+        _check_tls_files(kwargs.get("ssl") or {})
+        raise
+
+
+def _check_tls_files(options: Mapping[str, Any]) -> None:
+    """Raise TLSFileError naming the setting of a CA, certificate or key that cannot be read."""
+    names = (("ca", "MYSQL_SSL_CA"), ("cert", "MYSQL_SSL_CERT"), ("key", "MYSQL_SSL_KEY"))
+    for key, name in names:
+        path = options.get(key)
+        if not path:
+            continue
+        try:
+            with open(path, "rb"):
+                pass
+        except OSError as exc:
+            raise TLSFileError(
+                f"{name} (ssl_{key} in MYSQL_TARGETS_FILE) could not be read "
+                f"({type(exc).__name__}: {exc.strerror}); point it at a readable PEM file"
+            ) from None
 
 
 _TLS_TRANSIENT = (ssl.SSLEOFError, ssl.SSLZeroReturnError)
@@ -631,11 +669,20 @@ def _is_tls_config_error(exc: BaseException, unix_socket: bool) -> bool:
 
 def is_retryable_connect_error(exc: BaseException, unix_socket: bool = False) -> bool:
     """True for transient connect failures (never auth, TLS or too many connections)."""
-    if _is_tls_config_error(exc, unix_socket):
+    if isinstance(exc, ConfigError) or _is_tls_config_error(exc, unix_socket):
         return False
     if isinstance(exc, pymysql.err.MySQLError):
         return bool(exc.args) and exc.args[0] in RETRYABLE_CONNECT_ERRORS
     return isinstance(exc, (OSError, ConnectionError))
+
+
+def is_connection_lost(exc: BaseException, conn: Any) -> bool:
+    """True when ``exc`` means the connection is gone and later statements cannot run."""
+    if isinstance(exc, pymysql.err.InterfaceError):
+        return True
+    if exc.args and exc.args[0] in CONNECTION_LOST_ERRORS:
+        return True
+    return not getattr(conn, "open", True)
 
 
 def _establish(
@@ -685,6 +732,13 @@ def open_session(
         session.try_set(info.statement_timeout_sql(settings.query_timeout))
         if settings.lock_wait_timeout > 0:
             session.try_set(f"SET SESSION lock_wait_timeout = {int(settings.lock_wait_timeout)}")
-        yield session
+        try:
+            yield session
+        except Exception as exc:
+            if session.lost is not None and exc is not session.lost:
+                raise session.lost from exc
+            raise
+        if session.lost is not None:
+            raise session.lost
     finally:
         conn.close()
