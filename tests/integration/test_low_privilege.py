@@ -85,6 +85,10 @@ async def test_every_tool_degrades_instead_of_raising(low_users, user):
             for t in listed:
                 props = t.input_schema.get("properties") or {}
                 res = await client.call_tool(t.name, _args(props), raise_on_error=False)
+                if t.name == "config_drift":  # one target only: nothing to compare
+                    assert res.is_error
+                    assert "needs at least two different targets" in res.content[0].text
+                    continue
                 if res.is_error:
                     text = " ".join(getattr(c, "text", str(c)) for c in res.content)
                     failures.append(f"{t.name}: {text[:160]}")

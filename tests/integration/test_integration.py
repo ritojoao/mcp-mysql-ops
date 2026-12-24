@@ -271,6 +271,10 @@ async def test_all_tools_through_mcp(monitor_settings):
                 if "operation" in props:
                     args = {**args, "operation": "add_index"}
                 res = await client.call_tool(t.name, args, raise_on_error=False)
+                if t.name == "config_drift":  # one target only: nothing to compare
+                    assert res.is_error
+                    assert "needs at least two different targets" in res.content[0].text
+                    continue
                 assert not res.is_error, (t.name, res.content)
                 assert res.structured_content is not None or res.content
     finally:
