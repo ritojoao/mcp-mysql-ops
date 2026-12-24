@@ -1,6 +1,6 @@
 # MCP client configuration
 
-Copy-paste stdio snippets for common MCP clients. Every value in angle brackets or under `/path/to` is a
+Copy-paste stdio and HTTP snippets for common MCP clients. Every value in angle brackets or under `/path/to` is a
 placeholder: replace it with your own. Keep the password in a file (`MYSQL_PASSWORD_FILE`), never in the client
 config. All variables are listed in [configuration.md](configuration.md#environment).
 
@@ -82,10 +82,39 @@ Drop the `MYSQL_TARGETS_FILE` line for a single instance. Add `--scope project` 
 }
 ```
 
+## HTTP
+
+Start the server with the HTTP transport and a token (see [HTTP authentication](configuration.md#http-authentication)
+and the container command in the [quickstart](../README.md#quickstart)). The endpoint path is `/mcp`. The
+`MYSQL_*` variables belong to the server, not to the client.
+
+Claude Code:
+
+```bash
+claude mcp add --transport http mysql-ops http://127.0.0.1:8000/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+Cursor (`~/.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "mysql-ops": {
+      "url": "http://127.0.0.1:8000/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
+    }
+  }
+}
+```
+
+The client config then holds the token. Do not commit it.
+
 ## Notes
 
 - `uvx` needs [uv](https://docs.astral.sh/uv/); `pipx run mysql-ops-mcp` works too.
 - Python 3.10 or newer is required.
 - On Windows use full paths with forward slashes or doubled backslashes in JSON.
-- For HTTP transport and the token a non-loopback bind needs, see
-  [HTTP authentication](configuration.md#http-authentication).
+- A non-loopback HTTP bind needs a token: see [HTTP authentication](configuration.md#http-authentication).
