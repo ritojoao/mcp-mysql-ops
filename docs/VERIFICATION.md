@@ -53,10 +53,10 @@ Older series need `PULL_OK=1`, for example `PULL_OK=1 DB_IMAGE=mariadb:10.6 WITH
 
 ## Disk requirement
 
-`scripts/test-docker.sh` refuses to start (exit 3) when `/c` has less than `MIN_FREE_GB` free:
-3 GB when both images are already cached, 5 GB otherwise. Check with `df -h /c` first. The script
-removes its own containers, network and anonymous volumes on exit and prunes untagged images; it
-never prunes named volumes.
+`scripts/test-docker.sh` refuses to start (exit 3) when `FREE_PATH` has less than `MIN_FREE_GB` free:
+3 GB when both images are already cached, 5 GB otherwise. `FREE_PATH` defaults to the first of `/c`,
+`/mnt/c` and `/` that exists. Check with `df -h <path>` first. The script removes its own containers,
+network and anonymous volumes on exit; it never prunes images or volumes.
 
 `python -I scripts/verification_status.py` exits 1 (with a `NOT VERIFIED:` line on stderr) while any
 module is pending, so a release or CI step can use it as a gate. It currently exits 0.

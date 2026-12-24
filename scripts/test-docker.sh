@@ -13,13 +13,12 @@
 #
 # Preflight (before any container starts, exit 3 on failure):
 #   MIN_FREE_GB (default 3 when both mysql:8.4 and mariadb:11.8 are cached locally, else 5)
-#                            free space required on FREE_PATH (default /c)
+#                            free space required on FREE_PATH (default: first of /c, /mnt/c, /)
 #   image must already be cached; PULL_OK=1 allows a pull. Only mysql:8.4 and mariadb:11.8
 #   are supported without PULL_OK=1.
 # On exit (trap EXIT, also on failure) this run's own containers, network and anonymous volumes are
-# removed, then untagged images (`docker image prune -f`, PRUNE_DANGLING=0 to skip) and, when the
-# fstrim binary exists, `fstrim -v /` (FSTRIM=0 to skip); with no fstrim it prints one line and goes on.
-# Volumes are never pruned.
+# removed and, when the fstrim binary exists, `fstrim -v /` runs (FSTRIM=0 to skip); with no fstrim
+# it prints one line and goes on. Images and other volumes are never pruned.
 set -euo pipefail
 
 DOCKER=${DOCKER:-docker}
@@ -43,11 +42,16 @@ if [ -z "${MIN_FREE_GB:-}" ]; then
     MIN_FREE_GB=5
   fi
 fi
-FREE_PATH=${FREE_PATH:-/c}
-[ -d "$FREE_PATH" ] || FREE_PATH=/mnt/c
+if [ -z "${FREE_PATH:-}" ]; then
+  for FREE_PATH in /c /mnt/c /; do
+    [ -d "$FREE_PATH" ] && break
+  done
+fi
 if [ "$MIN_FREE_GB" != 0 ] && command -v df >/dev/null 2>&1; then
   FREE_KB=$(df -Pk "$FREE_PATH" 2>/dev/null | awk 'NR==2{print $4}' || true)
-  if [ -n "${FREE_KB:-}" ] && [ "$FREE_KB" -lt $((MIN_FREE_GB * 1024 * 1024)) ]; then
+  if [ -z "${FREE_KB:-}" ]; then
+    echo "cannot read free space on $FREE_PATH; skipping disk preflight" >&2
+  elif [ "$FREE_KB" -lt $((MIN_FREE_GB * 1024 * 1024)) ]; then
     echo "only $((FREE_KB / 1024 / 1024)) GB free on $FREE_PATH; need MIN_FREE_GB=$MIN_FREE_GB" >&2
     exit 3
   fi
@@ -80,12 +84,6 @@ cleanup() {
   # shellcheck disable=SC2086
   [ -z "$vols" ] || d volume rm $vols >/dev/null 2>&1 || true
 }
-# Untagged (dangling) images left by this run; never `-a`, never volumes, never other containers.
-prune_dangling_images() {
-  [ "${PRUNE_DANGLING:-1}" = 1 ] || return 0
-  d image prune -f >/dev/null 2>&1 || true
-}
-
 # Give freed blocks back to the host disk (the WSL vhdx only grows). fstrim often is not
 # installed in the distro, so look for it first and say once that the step is skipped.
 trim_filesystem() {
@@ -106,7 +104,6 @@ trim_filesystem() {
 
 on_exit() {
   cleanup
-  prune_dangling_images
   trim_filesystem
 }
 trap on_exit EXIT
