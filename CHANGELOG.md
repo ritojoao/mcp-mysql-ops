@@ -9,7 +9,7 @@ All notable changes to this project are documented here. The format follows
 ### Security
 
 - `innodb_status` no longer returns statement text or record data while `MYSQL_REDACT_SQL` is on. It also joined the `sensitive` tool group.
-- Replication errors, `error_log` messages and the raw `Last_Error` columns lose row values and statement text while redaction is on. Error codes, object names, file names and GTID sets stay.
+- Replication errors, `error_log` messages and the raw `Last_Error` columns lose row values and statement text while redaction is on. Error codes, GTID sets, and the names of objects and log files in the usual message forms stay.
 - Binary log events that carry a statement, including MariaDB compressed query events, are redacted.
 - `explain_digest` redacts literals in sort, grouping and partitioning expressions of the plan.
 

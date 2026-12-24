@@ -73,6 +73,9 @@ IN_MEMORY = {
     "variables",
 }
 
+# These fetch one row above the cap to tell whether more exist.
+FETCH_ONE_MORE = {"connection_summary"}
+
 ARGS: dict[str, Any] = {
     "pid": 1,
     "code": "backup_no_pitr",
@@ -196,10 +199,8 @@ async def test_limit_above_the_cap_never_reaches_the_database(huge, monkeypatch)
         await _call(name, **{param: HUGE_LIMIT})
         ints = _ints(huge)
         assert HUGE_LIMIT not in ints, f"{name}: {param} is passed through unbounded"
-        # the clamp lands on the documented cap, or one above it to detect that more rows exist
-        assert {cap, cap + 1} & set(ints), (
-            f"{name}: {param} not clamped to the cap {cap}: {sorted(set(ints))}"
-        )
+        bound = cap + 1 if name in FETCH_ONE_MORE else cap
+        assert bound in ints, f"{name}: {param} not clamped to the cap {cap}: {sorted(set(ints))}"
 
 
 @pytest.mark.slow

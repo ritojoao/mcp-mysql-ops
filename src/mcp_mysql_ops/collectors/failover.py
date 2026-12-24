@@ -199,6 +199,8 @@ def _gap(
                         if have.get((e["domain_id"], e["server_id"]), 0) < e["last_seq"]
                     ]
                 out["errant"] = len(entries)
+                # the position of the source names one server per domain: it cannot clear these
+                out["unverified"] = len(gtid_report.get("unverified") or [])
         else:
             out["method"] = "binlog_position"
             if src is not None and src.get("binlog_file") and chans:
@@ -312,6 +314,16 @@ def assess_replica(
                 f"{gap['errant']} errant transaction(s) (executed here, absent on the source); "
                 "promoting this server would spread them",
                 "failover_replica_errant_gtid",
+            )
+        )
+    elif gap.get("unverified") and mariadb:
+        checks.append(
+            _check(
+                "errant",
+                "skipped",
+                f"{gap['unverified']} domain(s) hold transactions written on this server that a "
+                "later replicated event hides (local writes, or its history as a former "
+                "primary); compare gtid_binlog_state here and on the source",
             )
         )
     elif gap.get("unverified"):

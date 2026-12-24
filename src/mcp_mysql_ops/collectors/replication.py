@@ -68,7 +68,7 @@ def normalize_replica_row(row: dict[str, Any]) -> dict[str, Any]:
 _MSG_STATEMENT = re.compile(r"\b(Query|Statement|SQL):\s*(?=\S)", re.I)
 _MSG_QUERY_ID = re.compile(r"(\bquery id \d+[^\n]*\n).+", re.S)  # InnoDB transaction dumps
 _MSG_RECORD = re.compile(r"\b(asc) .*?;;|\b(hex) [0-9a-f]+", re.S)  # InnoDB record dumps
-_MSG_TAIL_CODE = re.compile(r",?\s*(?:Internal MariaDB )?[Ee]rror_code: (?:MY-)?\d+\s*$")
+_MSG_TAIL_CODE = re.compile(r",? ?(?:Internal MariaDB )?[Ee]rror_code: (?:MY-)?\d+$")
 _MSG_MASKED = "\x00"  # a value already masked; printed as ?
 # messages that wrap another server message in quotes: the inner text is scrubbed on its own
 _MSG_WRAPPER = re.compile(
@@ -89,18 +89,48 @@ _MSG_VALUES = (
 # a quoted identifier: an object, account or transaction name, kept in the message
 _MSG_NAME_BEFORE = re.compile(
     r"(?:\b(?:table|database|db|schema|column|key|name|index|constraint|user|host|master|source"
-    r"|transaction|channel|plugin|engine|event|type|record in|read from)\b:?\s*|@)$",
+    r"|transaction|channel|plugin|engine|event|type|record in|log|file)\b:?\s{0,3}|@)$",
     re.I,
 )
+_MSG_LOG_BEFORE = re.compile(r"\bread from\s{0,3}$", re.I)
+_MSG_LOG_NAME = re.compile(r"'[\w$.@:%#/\-]{0,200}\.\d{6,10}'(?![\w'])")  # binlog.000001
+_MSG_LOOKBEHIND = 80  # longest text the *_BEFORE patterns need; keeps the scan linear
 # GTID sets in the "purged required binary logs" message: uuid[:tag]:interval lists, no row data
 _MSG_GTID_BEFORE = re.compile(
-    r"\b(?:GTID set sent by the \w+ is|missing transactions are)\s*$", re.I
+    r"\b(?:GTID set sent by the \w+ is|missing transactions are)\s{0,3}$", re.I
 )
 _MSG_GTID_SET = re.compile(
-    r"'(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?::[\w-]+)+[,\s]*)*'", re.I
+    r"'(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    r"(?:(?::[a-z_][a-z0-9_]{0,31})?(?::\d+(?:-\d+)?)+)+[,\s]*)*'",
+    re.I,
 )
 _MSG_NAME = re.compile(r"'[\w$.@:%#/\-]{0,200}'(?![\w'])")
 _MSG_QUOTE = re.compile(r"(?<![^\W\d_])'|'(?![^\W\d_])")  # not the apostrophe of "doesn't"
+
+
+def _kept_quote(text: str, start: int) -> int | None:
+    """End of the quoted identifier, log name or GTID set that opens at ``start``, else None."""
+    before = text[max(0, start - _MSG_LOOKBEHIND) : start]
+    for value, context in (
+        (_MSG_NAME, _MSG_NAME_BEFORE),
+        (_MSG_LOG_NAME, _MSG_LOG_BEFORE),
+        (_MSG_GTID_SET, _MSG_GTID_BEFORE),
+    ):
+        found = value.match(text, start)
+        if found and context.search(before):
+            return found.end()
+    return None
+
+
+def _outside_value(text: str, end: int) -> bool:
+    """True when no quoted value is open at ``end``: a row value can imitate a wrapper."""
+    pos = 0
+    while (m := _MSG_QUOTE.search(text, pos, end)) is not None:
+        kept = _kept_quote(text, m.start())
+        if kept is None or kept > end:
+            return False
+        pos = kept
+    return '"' not in text[:end]
 
 
 def _mask_quoted(text: str) -> str:
@@ -111,13 +141,9 @@ def _mask_quoted(text: str) -> str:
         if text.startswith(f"'{_MSG_MASKED}'", start):
             pos = start + 3
             continue
-        name = _MSG_NAME.match(text, start)
-        if name and _MSG_NAME_BEFORE.search(text[:start]):
-            pos = name.end()
-            continue
-        gtids = _MSG_GTID_SET.match(text, start)
-        if gtids and _MSG_GTID_BEFORE.search(text[:start]):
-            pos = gtids.end()
+        kept = _kept_quote(text, start)
+        if kept is not None:
+            pos = kept
             continue
         quotes = [q.start() for q in _MSG_QUOTE.finditer(text, start + 1)]
         # a last quote after a space opens a value that never closes: mask to the end
@@ -129,7 +155,7 @@ def _mask_quoted(text: str) -> str:
 
 def _scrub_body(text: str) -> str:
     wrapped = _MSG_WRAPPER.search(text)
-    if wrapped:
+    if wrapped and _outside_value(text, wrapped.start()):
         return (
             _scrub_body(text[: wrapped.start()])
             + wrapped["head"]
@@ -151,7 +177,7 @@ def scrub_message(text: str) -> str:
     tail = ""
     cut = _MSG_STATEMENT.search(text)
     if cut:
-        code = _MSG_TAIL_CODE.search(text, cut.end())
+        code = _MSG_TAIL_CODE.search(text.rstrip(), cut.end())
         tail = f"{cut.group(1)}: [redacted]{code.group(0) if code else ''}"
         text = text[: cut.start()]
     text = text.replace(_MSG_MASKED, "")

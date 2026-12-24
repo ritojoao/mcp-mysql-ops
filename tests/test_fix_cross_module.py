@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
 from mcp_mysql_ops import advisor, changes, server, tools
+from mcp_mysql_ops.collectors import failover
 from mcp_mysql_ops.collectors.accounts import DB_PRIVILEGE_LIMIT, _database_privileges
 from mcp_mysql_ops.collectors.innodb import _XA_PREPARED_ENGINE, redact_innodb_status
 from mcp_mysql_ops.collectors.plugins import plugin_review
@@ -180,3 +182,50 @@ def test_variables_with_a_pattern_is_clamped_and_says_so():
     s = FakeSession(MYSQL84, [(r"SHOW GLOBAL VARIABLES LIKE", rows)])
     out = tools.variables(s, pattern="v%", limit=10**6)
     assert len(out["variables"]) == 2000 and out["truncated"] is True and out["total"] == 2100
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Could not execute Write_rows event on table d.t; Duplicate entry 'Payment Error "
+        "'SECRET card 4111' for key 'uq_msg', Error_code: 1062",
+        "Truncated incorrect DOUBLE value: 'reported: 'SECRET'",
+        "Error 'Duplicate entry 'Payment Error 'SECRET' for key 'k'' on query",
+        "Incorrect string value: 'x reported: 'SECRET', Internal MariaDB error code' for column "
+        "'c' at row 1",
+        "Bad value \"x Error 'SECRET' on query\" here",
+        "the missing transactions are '11111111-1111-1111-1111-111111111111:SECRET'",
+        "could not read from 'SECRET'",
+    ],
+)
+def test_a_row_value_cannot_imitate_a_wrapper_or_a_name(message):
+    assert "SECRET" not in scrub_message(message)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Failed to open the relay log './relay-bin.000002' (relay_log_pos 4).",
+        "File './mysql-bin.000003' not found (OS errno 2 - No such file or directory)",
+        "the last event was read from './bin.000003' at 4",
+        "the missing transactions are '11111111-1111-1111-1111-111111111111:tag_a:1-5:7'",
+    ],
+)
+def test_log_names_and_gtid_sets_stay(message):
+    assert scrub_message(message) == message
+
+
+@pytest.mark.parametrize("unit", ["Query: x" + " " * 60000 + "y", "table 'a' " * 6000])
+def test_a_long_message_is_scrubbed_in_linear_time(unit):
+    started = time.monotonic()
+    scrub_message(unit)
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("src", [None, {"gtid_position": "0-1-99", "gtid_binlog_pos": "0-1-99"}])
+def test_mariadb_hidden_local_writes_are_not_reported_as_clean(src):
+    entry = {"domain_id": 0, "server_id": 7, "last_seq": 50}
+    report = {"applicable": True, "errant": [], "unverified": [entry]}
+    variables = {"gtid_slave_pos": "0-1-99", "gtid_current_pos": "0-1-99"}
+    gap = failover._gap(True, True, variables, [], src, report)
+    assert gap["errant"] == 0 and gap["unverified"] == 1
