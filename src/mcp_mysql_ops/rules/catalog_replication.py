@@ -194,10 +194,12 @@ RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "warning",
         "replication",
         "Errant GTIDs on this replica",
-        "Writes reached the replica directly, so its executed set holds GTIDs the source lacks.",
+        "The replica holds GTIDs that the source may lack: local writes, or (info severity, "
+        "unverified) history from a former source.",
         "Run replication_status and read the errant GTID set.",
-        "If it must stay a replica, inject empty transactions with these GTIDs on the source; "
-        "otherwise rebuild it.",
+        "Verify with GTID_SUBTRACT on the source first. If they are missing there and it must "
+        "stay a replica, inject empty transactions with these GTIDs on the source; otherwise "
+        "rebuild it.",
     ),
     "binlog_disk_usage": (
         "warning",
