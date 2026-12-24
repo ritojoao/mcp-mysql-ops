@@ -13,6 +13,8 @@ _AUDIT_NAMES = ("audit_log", "server_audit", "audit_log_filter")
 _MYSQL_PWD_NAMES = ("validate_password",)
 _MARIADB_PWD_NAMES = ("simple_password_check", "cracklib_password_check")
 _PLUGIN_MAX_LISTED = 12
+# Named like a keyring but stores no keys; the proxy is built in and ACTIVE on MySQL 8.0.24+.
+_NOT_KEY_PROVIDERS = frozenset({"daemon_keyring_proxy_plugin", "keyring_udf"})
 
 
 def _plugin_names(c: _Ctx) -> set[str]:
@@ -103,15 +105,25 @@ def _plugin_deprecated(c: _Ctx) -> Any:
         hits.append("mysql_native_password (deprecated in 8.4, removed in 9.0)")
     if not hits:
         return None
+    advice: list[str] = []
+    if any(h.startswith(("mysql_native_password", "mysql_old_password")) for h in hits):
+        advice.append(
+            "Move accounts to caching_sha2_password (MySQL) or ed25519/unix_socket (MariaDB), "
+            "and stop loading the plugin once nothing depends on it."
+        )
+    if any(h.startswith("QUERY_CACHE_INFO") for h in hits):
+        advice.append(
+            "Once no monitoring reads information_schema.QUERY_CACHE_INFO, remove the "
+            "query_cache_info load line from the server config or UNINSTALL the plugin."
+        )
     return make_finding(
         "plugin_deprecated",
         "info",
         "configuration",
         "Deprecated plugin still active",
         "; ".join(hits) + ".",
-        "Check: SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.PLUGINS. Move accounts "
-        "to caching_sha2_password (MySQL) or ed25519/unix_socket (MariaDB), and stop loading the "
-        "plugin once nothing depends on it.",
+        "Check: SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.PLUGINS. "
+        + " ".join(advice),
     )
 
 
@@ -183,7 +195,7 @@ def _keyring_loaded(c: _Ctx) -> bool | None:
     """True/False when the plugin inventory is readable, None when it is not."""
     if c.managed or not _plugins_ready(c):
         return None  # managed services hide the keyring; storage encryption is theirs
-    names = _plugin_names(c)
+    names = _plugin_names(c) - _NOT_KEY_PROVIDERS
     wanted = _MARIADB_KEY_PLUGINS if c.info.is_mariadb else ("keyring",)
     if _have_any(names, wanted):
         return True

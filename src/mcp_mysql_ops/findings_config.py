@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import os
 import sys
 from collections.abc import Mapping
@@ -64,6 +65,14 @@ _THRESHOLD_CONSTANTS = (
 THRESHOLDS: dict[str, tuple[str, str]] = {
     name.lower(): (f"{__package__}.rules.{mod}", name) for mod, name in _THRESHOLD_CONSTANTS
 }
+# Keys whose constant a second rule module also defines: one key sets both.
+_ALSO_SETS = {"thread_cache_min_connections": (f"{__package__}.rules.config",)}
+# (warning, critical) keys: a warning above its critical level would hide critical findings.
+_WARN_CRITICAL_KEYS = (
+    ("conn_headroom_warn_pct", "conn_headroom_crit_pct"),
+    ("relay_space_warn_pct", "relay_space_critical_pct"),
+    ("xa_prepared_warn_seconds", "xa_prepared_critical_seconds"),
+)
 _defaults: dict[str, Any] = {}
 
 
@@ -100,6 +109,8 @@ def _check_threshold(key: str, value: Any) -> float:
         raise _fail(f"unknown threshold {key!r}. Valid keys: {', '.join(sorted(THRESHOLDS))}")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _fail(f"threshold {key!r} must be a number")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise _fail(f"threshold {key!r} must be a finite number")
     if value < 0 or (key.endswith("_pct") and value > 100):
         raise _fail(
             f"threshold {key!r} must be between 0 and 100"
@@ -148,7 +159,27 @@ def parse(raw: Any) -> FindingsConfig:
     thresholds = raw.get("thresholds", {})
     if not isinstance(thresholds, dict):
         raise _fail("'thresholds' must be a table of rule key to number")
-    return FindingsConfig(tuple(rules), {k: _check_threshold(k, v) for k, v in thresholds.items()})
+    checked = {k: _check_threshold(k, v) for k, v in thresholds.items()}
+    _check_pairs(checked)
+    return FindingsConfig(tuple(rules), checked)
+
+
+def _check_pairs(thresholds: Mapping[str, float]) -> None:
+    """Compare the effective values (override or default) of each warning/critical pair."""
+
+    def effective(key: str) -> Any:
+        if key in thresholds:
+            return thresholds[key]
+        module, attr = THRESHOLDS[key]
+        current = getattr(importlib.import_module(module), attr)
+        return _defaults.get(f"{module}.{attr}", current)
+
+    for warn, critical in _WARN_CRITICAL_KEYS:
+        low, high = effective(warn), effective(critical)
+        if low > high:
+            raise _fail(
+                f"threshold {warn!r} ({low:g}) must not be greater than {critical!r} ({high:g})"
+            )
 
 
 def load(path: str) -> FindingsConfig:
@@ -157,15 +188,17 @@ def load(path: str) -> FindingsConfig:
 
 def apply_thresholds(thresholds: Mapping[str, float]) -> None:
     """Set the rule constants named by ``thresholds``; every other one returns to its default."""
-    for key, (module, attr) in THRESHOLDS.items():
-        mod = importlib.import_module(module)
-        _defaults.setdefault(key, getattr(mod, attr))
-        setattr(mod, attr, thresholds.get(key, _defaults[key]))
-        # rules/<mod>.py re-exports names moved into rules/<mod>_<area>.py; the rule code reads the
-        # constant from the module that defines it, so set it on those siblings as well.
-        for name, sib in tuple(sys.modules.items()):
-            if name.startswith(module + "_") and sib is not None and hasattr(sib, attr):
-                setattr(sib, attr, thresholds.get(key, _defaults[key]))
+    for key, (primary, attr) in THRESHOLDS.items():
+        for module in (primary, *_ALSO_SETS.get(key, ())):
+            mod = importlib.import_module(module)
+            default = _defaults.setdefault(f"{module}.{attr}", getattr(mod, attr))
+            value = thresholds.get(key, default)
+            setattr(mod, attr, value)
+            # rules/<mod>.py re-exports names moved into rules/<mod>_<area>.py; the rule code reads
+            # the constant from the module that defines it, so set it on those siblings as well.
+            for name, sib in tuple(sys.modules.items()):
+                if name.startswith(module + "_") and sib is not None and hasattr(sib, attr):
+                    setattr(sib, attr, value)
 
 
 _config: FindingsConfig | None = None

@@ -161,11 +161,11 @@ def test_perf_schema_off_is_info_on_mariadb_warning_on_mysql():
     assert sev(MYSQL84) == "warning"
 
 
-def test_mariadb_skips_mysql_only_rules():
+def test_secure_transport_rule_follows_the_variable():
     v = {k: val for k, val in GOOD.items() if k != "require_secure_transport"}
-    v["require_secure_transport"] = "OFF"  # MariaDB has none; even if present it is ignored
-    assert "insecure_transport_allowed" not in ids(v, MARIA)
-    assert "insecure_transport_allowed" not in checked(v, MARIA)
+    assert "insecure_transport_allowed" not in checked(v, MARIA)  # before 10.5.2: no variable
+    v["require_secure_transport"] = "OFF"
+    assert "insecure_transport_allowed" in ids(v, MARIA)
     assert "insecure_transport_allowed" in checked(v, MYSQL84)
 
 
