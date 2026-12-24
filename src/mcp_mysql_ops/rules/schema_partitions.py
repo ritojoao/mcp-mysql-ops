@@ -52,12 +52,21 @@ def fragmentation_items(
     file, or None when every InnoDB table is assumed to (innodb_file_per_table=ON fallback).
     DATA_FREE of a shared tablespace is the whole space's free pages, so those are skipped.
     """
+    tables = list(tables)
+    owners: set[str] | None = None
+    if file_per_table is not None:
+        # a partitioned table owns only per-partition files: ``schema/table#p#part``
+        known = {(str(r["TABLE_SCHEMA"]), str(r["TABLE_NAME"])) for r in tables}
+        owners = set()
+        for space in file_per_table:
+            database, _, rest = space.partition("/")
+            owners.add(f"{database}/{stats_owner(database, rest, known)}")
     out = []
     for r in tables:
         if str(r.get("ENGINE") or "").lower() != "innodb":
             continue
         name = f"{r['TABLE_SCHEMA']}/{r['TABLE_NAME']}"
-        if file_per_table is not None and name not in file_per_table:
+        if owners is not None and name not in owners:
             continue
         data = int(_to_float(r.get("DATA_LENGTH")) or 0)
         index = int(_to_float(r.get("INDEX_LENGTH")) or 0)

@@ -295,6 +295,57 @@ def _norm_default(value: Any) -> Any:
     return str(value)
 
 
+_INT_WIDTH_RE = re.compile(r"^(tinyint|smallint|mediumint|int|bigint|year)\(\d+\)")
+_MARIADB_ESCAPE_RE = re.compile(r"''|\\(.)", re.S)
+_MARIADB_ESCAPES = {"0": "\0", "n": "\n", "r": "\r", "Z": "\x1a"}
+_NOW_RE = re.compile(r"^(?:current_timestamp|now|localtimestamp|localtime)(?:\((\d*)\))?$", re.I)
+
+
+def _shows_int_width(snapshot: dict[str, Any]) -> bool | None:
+    """Whether COLUMN_TYPE carries integer display widths (gone in MySQL 8.0.19); None unknown."""
+    flavor = snapshot.get("flavor")
+    if flavor is None:
+        return None
+    return flavor == "mariadb" or tuple(snapshot.get("version") or ()) < (8, 0, 19)
+
+
+def _norm_type(value: Any, strip_width: bool) -> str:
+    text = str(value).lower()
+    # MySQL 8.0.19+ still prints the width of tinyint(1) and of ZEROFILL columns
+    if not strip_width or text == "tinyint(1)" or "zerofill" in text:
+        return text
+    return _INT_WIDTH_RE.sub(r"\1", text)
+
+
+def _column_default(column: dict[str, Any], flavor: Any, cross_flavor: bool) -> Any:
+    """The default in one spelling. MariaDB quotes string literals and writes bare NULL for no
+    default; MySQL does neither, so there the string 'NULL' is a real default."""
+    value = column.get("default")
+    if flavor is None:
+        return _norm_default(value)
+    if value is None:
+        return None
+    text = str(value)
+    if flavor == "mariadb":
+        if text.upper() == "NULL":
+            return None
+        if len(text) >= 2 and text[0] == text[-1] == "'":
+            return _MARIADB_ESCAPE_RE.sub(
+                lambda m: "'" if m[1] is None else _MARIADB_ESCAPES.get(m[1], m[1]), text[1:-1]
+            )
+    now = _NOW_RE.match(text)
+    if cross_flavor and now and str(column.get("type")).lower().startswith(("datetime", "time")):
+        return (
+            f"CURRENT_TIMESTAMP({now[1]})" if now[1] not in (None, "", "0") else "CURRENT_TIMESTAMP"
+        )
+    return text
+
+
+def _norm_collation(value: Any) -> str | None:
+    """utf8_* and utf8mb3_* are two names of the same collation."""
+    return re.sub(r"^utf8_", "utf8mb3_", str(value)) if value else None
+
+
 def _show_default(value: Any, redact: bool) -> Any:
     return REDACTED_DEFAULT if redact and value is not None else value
 
@@ -311,7 +362,10 @@ def diff_schema_snapshots(
     A snapshot has ``tables`` (list of ``{"table": "schema.name"}``), ``columns`` (``table``,
     ``column``, ``type``, ``nullable``, ``default``, ``charset``, ``collation``) and ``indexes``
     (``table``, ``index``, ``unique``, ``columns`` as a list of ``col`` or ``col(sub_part)``,
-    ``type``). Only tables present on both sides are compared column by column. Literal column
+    ``type``, ``hidden``; a descending column ends in `` DESC``). ``flavor`` and ``version`` of
+    each side, when present, keep spelling differences between servers (integer display widths,
+    MariaDB quoted defaults) from counting. Only tables present on both sides are compared column
+    by column. Literal column
     defaults are shown as ``<redacted>`` when ``redact_defaults`` is set; they are still compared.
     """
     ta = {t["table"] for t in a.get("tables", [])}
@@ -320,6 +374,11 @@ def diff_schema_snapshots(
 
     def by(rows: list[dict[str, Any]], key: str) -> dict[tuple[str, str], dict[str, Any]]:
         return {(r["table"], r[key]): r for r in rows if r["table"] in common}
+
+    fa, fb = a.get("flavor"), b.get("flavor")
+    cross_flavor = None not in (fa, fb) and fa != fb
+    wa, wb = _shows_int_width(a), _shows_int_width(b)
+    strip_width = None not in (wa, wb) and (wa != wb or cross_flavor)
 
     ca, cb = by(a.get("columns", []), "column"), by(b.get("columns", []), "column")
     columns: list[dict[str, Any]] = []
@@ -337,17 +396,18 @@ def diff_schema_snapshots(
             )
             continue
         diffs: dict[str, list[Any]] = {}
-        if str(left["type"]).lower() != str(right["type"]).lower():
+        if _norm_type(left["type"], strip_width) != _norm_type(right["type"], strip_width):
             diffs["type"] = [left["type"], right["type"]]
         if str(left["nullable"]).upper() != str(right["nullable"]).upper():
             diffs["nullable"] = [left["nullable"], right["nullable"]]
-        da, db = _norm_default(left.get("default")), _norm_default(right.get("default"))
+        da = _column_default(left, fa, cross_flavor)
+        db = _column_default(right, fb, cross_flavor)
         if da != db:
             diffs["default"] = [
                 _show_default(da, redact_defaults),
                 _show_default(db, redact_defaults),
             ]
-        if (left.get("collation") or None) != (right.get("collation") or None):
+        if _norm_collation(left.get("collation")) != _norm_collation(right.get("collation")):
             diffs["collation"] = [left.get("collation"), right.get("collation")]
         if diffs:
             columns.append(
@@ -370,18 +430,32 @@ def diff_schema_snapshots(
                     "unique": only["unique"],
                 }
             )
-        elif (left["columns"], bool(left["unique"]), left.get("type")) != (
+        elif (
+            left["columns"],
+            bool(left["unique"]),
+            left.get("type"),
+            bool(left.get("hidden")),
+        ) != (
             right["columns"],
             bool(right["unique"]),
             right.get("type"),
+            bool(right.get("hidden")),
         ):
             indexes.append(
                 {
                     "table": table,
                     "index": name,
                     "kind": "different",
-                    "a": {"columns": left["columns"], "unique": left["unique"]},
-                    "b": {"columns": right["columns"], "unique": right["unique"]},
+                    "a": {
+                        "columns": left["columns"],
+                        "unique": left["unique"],
+                        "visible": not left.get("hidden"),
+                    },
+                    "b": {
+                        "columns": right["columns"],
+                        "unique": right["unique"],
+                        "visible": not right.get("hidden"),
+                    },
                 }
             )
 
