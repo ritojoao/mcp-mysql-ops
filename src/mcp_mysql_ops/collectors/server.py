@@ -340,9 +340,15 @@ KEY_VARIABLES = (
 )
 
 
-def variables(s: Session, pattern: str | None = None, limit: int = 200) -> dict[str, Any]:
+def variables(s: Session, pattern: str | None = None, limit: int = 2000) -> dict[str, Any]:
     if pattern:
         rows = s.all("SHOW GLOBAL VARIABLES LIKE %s", [pattern])
-        rows = rows[: clamp(limit, 1, 2000)]
-        return {"pattern": pattern, "variables": {r["Variable_name"]: r["Value"] for r in rows}}
+        total, limit = len(rows), clamp(limit, 1, 2000)
+        out: dict[str, Any] = {
+            "pattern": pattern,
+            "variables": {r["Variable_name"]: r["Value"] for r in rows[:limit]},
+        }
+        if total > limit:
+            out.update(truncated=True, total=total)
+        return out
     return {"pattern": None, "variables": s.variables(KEY_VARIABLES)}
