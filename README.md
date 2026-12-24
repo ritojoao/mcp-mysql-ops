@@ -152,12 +152,26 @@ CREATE USER 'mcp_monitor'@'%' IDENTIFIED BY '<strong password>';
 GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON performance_schema.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON mysql.user TO 'mcp_monitor'@'%';
+-- required to see application tables (repeat per schema, or use *.*)
+GRANT SELECT ON <app_schema>.* TO 'mcp_monitor'@'%';
 -- MariaDB 10.5+ only
 GRANT SLAVE MONITOR ON *.* TO 'mcp_monitor'@'%';
 -- optional
 GRANT SELECT ON sys.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON mysql.slow_log TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.db TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.innodb_index_stats TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.innodb_table_stats TO 'mcp_monitor'@'%';
+-- optional, MySQL 8.0+ only
+GRANT SELECT ON mysql.role_edges TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.default_roles TO 'mcp_monitor'@'%';
+-- optional, MariaDB 10.4+ only
+GRANT SELECT ON mysql.global_priv TO 'mcp_monitor'@'%';
 ```
+
+Without `SELECT` on your application schemas, `table_sizes`, `index_sizes`, `unused_indexes`,
+`schema_review` and `table_detail` see no user tables, and no error says so; `access_check` reports
+it as a missing grant.
 
 Missing privileges never break a call: the affected section comes back as
 `{"available": false, "reason": ...}` or under `skipped_checks`. More in

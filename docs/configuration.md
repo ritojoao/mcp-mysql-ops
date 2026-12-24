@@ -179,11 +179,21 @@ Report vulnerabilities as described in [SECURITY.md](../SECURITY.md).
 GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON performance_schema.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON mysql.user TO 'mcp_monitor'@'%';
+-- required to see application tables (repeat per schema, or use *.*)
+GRANT SELECT ON <app_schema>.* TO 'mcp_monitor'@'%';
 -- MariaDB 10.5+ only
 GRANT SLAVE MONITOR ON *.* TO 'mcp_monitor'@'%';
 -- optional
 GRANT SELECT ON sys.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON mysql.slow_log TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.db TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.innodb_index_stats TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.innodb_table_stats TO 'mcp_monitor'@'%';
+-- optional, MySQL 8.0+ only
+GRANT SELECT ON mysql.role_edges TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.default_roles TO 'mcp_monitor'@'%';
+-- optional, MariaDB 10.4+ only
+GRANT SELECT ON mysql.global_priv TO 'mcp_monitor'@'%';
 ```
 
 ## Monitoring account
@@ -196,6 +206,9 @@ GRANT SLAVE MONITOR ON *.* TO 'mcp_monitor'@'%';
 ```
 
 `SELECT ON *.*` is needed for `performance_schema`, `mysql.user` and `information_schema` sizes; narrow it to
-`performance_schema.*`, `mysql.user`, `mysql.innodb_index_stats` and `sys.*` if you prefer and accept that
-some sections will show as unavailable. Listing connected replicas (`SHOW REPLICAS`) needs
+`performance_schema.*`, `mysql.user`, your application schemas, and the optional `mysql` and `sys` tables
+under [Security model](#security-model) if you prefer. Most sections you leave out show as unavailable or
+under `skipped_checks`. Application tables are the exception: without `SELECT` on their schemas,
+`table_sizes`, `index_sizes`, `unused_indexes`, `schema_review` and `table_detail` see no user tables, and
+only `access_check` reports the missing grant. Listing connected replicas (`SHOW REPLICAS`) needs
 `REPLICATION SLAVE`; without it that section is reported unavailable, which is fine for most setups.

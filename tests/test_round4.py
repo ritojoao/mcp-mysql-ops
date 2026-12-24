@@ -356,6 +356,7 @@ def test_select_on_schema_levels_satisfy_performance_schema_and_mysql_user():
         "GRANT PROCESS, REPLICATION CLIENT ON *.* TO `m`@`%`",
         "GRANT SELECT ON `performance_schema`.* TO `m`@`%`",
         "GRANT SELECT ON `mysql`.`user` TO `m`@`%`",
+        "GRANT SELECT ON `app`.* TO `m`@`%`",
     )
     assert advisor.assess_grants(g, MYSQL84)["missing"] == []
 
