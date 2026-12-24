@@ -34,6 +34,24 @@ def _user_columns(s: Session) -> set[str]:
     return found
 
 
+def _mariadb_locked_superusers(s: Session, marks: str, extra: str, errors: dict[str, str]) -> int:
+    """Locked accounts among the remote superusers of MariaDB 10.4+; 0 when not readable."""
+    if not s.info.is_mariadb or not s.info.at_least(10, 4, 0):
+        return 0
+    try:
+        row = s.one(
+            "SELECT COUNT(*) AS n FROM mysql.global_priv g JOIN mysql.user u "
+            "ON g.User = u.User AND g.Host = u.Host "
+            f"WHERE u.Super_priv = 'Y' AND u.Host NOT IN ({marks}){extra} "
+            "AND LOWER(JSON_VALUE(g.Priv, '$.account_locked')) IN ('1', 'true')",
+            list(_LOCAL_HOSTS),
+        )
+    except pymysql.err.MySQLError as exc:
+        errors["remote_superusers"] = f"locked accounts are counted too: {_error(exc)}"
+        return 0
+    return int(_num((row or {}).get("n")))
+
+
 def plugin_review(s: Session) -> dict[str, Any]:
     """Loaded plugins, MySQL 8.0+ components and the remote superuser count.
 
@@ -77,8 +95,9 @@ def plugin_review(s: Session) -> dict[str, Any]:
     remote_superusers: int | None = None
     try:
         marks = ",".join(["%s"] * len(_LOCAL_HOSTS))
-        # Locked accounts and roles cannot log in. account_locked exists on MySQL 5.7.6+ and
-        # MariaDB 10.4+, is_role on MariaDB 10.0+ only; filter on the columns the server has.
+        # Locked accounts and roles cannot log in. mysql.user has account_locked on MySQL 5.7.6+
+        # and is_role on MariaDB; filter on the columns the server has. MariaDB 10.4+ keeps the
+        # lock flag in mysql.global_priv.
         cols = _user_columns(s)
         extra = "".join(f" AND {c} <> 'Y'" for c in ("account_locked", "is_role") if c in cols)
         row = s.one(
@@ -88,6 +107,8 @@ def plugin_review(s: Session) -> dict[str, Any]:
         )
         if row is not None:
             remote_superusers = int(_num(row.get("n")))
+        if remote_superusers and "account_locked" not in cols:
+            remote_superusers -= _mariadb_locked_superusers(s, marks, extra, errors)
     except pymysql.err.MySQLError as exc:
         errors["remote_superusers"] = _error(exc)
 

@@ -180,7 +180,7 @@ def users(s: Session) -> dict[str, Any]:
                 ("require_secure_transport", lazy.get("tls")),
                 ("default_password_lifetime", lazy.get("life")),
             )
-            if k in lazy
+            if v is not None
         }
     )
     out["role_edges"] = roles["edges"]
@@ -238,6 +238,11 @@ def _database_privileges(
             out.setdefault((r["User"], r["Host"]), []).append(
                 {"schema": r["Db"], "privileges": held}
             )
+    if len(rows) >= DB_PRIVILEGE_LIMIT:
+        return out, (
+            f"only the first {DB_PRIVILEGE_LIMIT} mysql.db rows were read (by User, Host, Db); "
+            "later accounts may hold schema privileges that are not listed"
+        )
     return out, None
 
 

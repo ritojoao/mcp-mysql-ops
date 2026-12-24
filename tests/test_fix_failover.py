@@ -156,7 +156,8 @@ def test_fleet_overview_leaves_since_last_baselines_alone(monkeypatch):
     changes.record_and_diff("default", [sentinel])
 
     def fake_health(s, **kw):
-        changes.record_and_diff(kw.get("store_key"), [])
+        if kw.get("record", True):
+            changes.record_and_diff(kw.get("store_key"), [])
         return {"overall": "ok", "counts_by_severity": {}, "findings": []}
 
     monkeypatch.setattr(tools, "health_check", fake_health)

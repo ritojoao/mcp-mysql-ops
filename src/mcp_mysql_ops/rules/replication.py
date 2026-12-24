@@ -984,6 +984,9 @@ def _retention_seconds(variables: dict[str, Any]) -> float | None:
     days = _to_float(variables.get("expire_logs_days"))
     if seconds is None and days is None:
         return None
+    switch = variables.get("binlog_expire_logs_auto_purge")
+    if switch is not None and not _is_on(switch):
+        return 0.0
     return seconds if seconds else (days or 0.0) * 86400
 
 
@@ -1052,7 +1055,9 @@ def binlog_findings(rep: dict[str, Any], platform: dict[str, Any] | None = None)
             )
         )
     replicas = (rep.get("connected_replicas") or {}).get("replicas")
-    retention = _retention_seconds(variables)
+    # RDS and Aurora purge by 'binlog retention hours', which the expiry variables do not reflect
+    blind = platform is not None and platform.get("name") in ("rds", "aurora")
+    retention = None if blind else _retention_seconds(variables)
     channels = ((rep.get("replica") or {}).get("channels")) or []
     lags = [v for c in channels if isinstance(c, dict) and (v := _to_float(c.get("lag_seconds")))]
     if replicas and retention and lags and retention < 2 * max(lags):

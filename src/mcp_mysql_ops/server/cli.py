@@ -79,6 +79,7 @@ TOOL_GROUPS = {
         "client_activity",
         "account_workload",
         "slow_log",
+        "innodb_status",
     ),
 }
 
@@ -105,7 +106,7 @@ TOOL_BLURBS: dict[str, str] = {
     "upgrade_check": "readiness for the next MySQL version",
     "status_sample": "per-second rates over a short interval",
     "processlist": "running threads",
-    "connection_summary": "connections by user, host and state",
+    "connection_summary": "connections by user, host, db and command",
     "client_activity": "connections per account, connect errors vs max_connect_errors",
     "account_workload": "statement load, errors and full scans per account",
     "perf_schema_readiness": "disabled consumers and instruments, digest overflow, lost counters",

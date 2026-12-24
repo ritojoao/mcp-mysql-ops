@@ -302,8 +302,8 @@ _STATUS_SAFE = tuple(
         r"|NO ACTION))*"
         rf"(?: in parent table, in index {_INDEX} tuple:)?",  # MariaDB joins these
         rf"Trying to (?:add|insert)(?: to| in)? child table, in index {_INDEX} tuple:",
-        rf"Trying to (?:delete or update|update or delete) (?:in )?parent table, in index "
-        rf"{_INDEX} tuple:",
+        rf"Trying to (?:delete or update|update or delete|delete|update) (?:in )?parent table, "
+        rf"in index {_INDEX} tuple:",
         rf"But in parent table {_TABLE}, in index {_INDEX},",
         rf"But in child table {_TABLE}, in index {_INDEX}, (?:there is a record:|the record is "
         r"not available)",
@@ -950,7 +950,7 @@ TX_INSTRUMENTATION_HINT = (
     "'events_transactions_current'); (run by the operator, never by this server)"
 )
 _XA_PREPARED_ENGINE = re.compile(
-    r"---TRANSACTION\s+\S+,\s+(?:ACTIVE\s+)?\(?PREPARED\)?(?:\s+(\d+)\s+sec)?", re.I
+    r"^---TRANSACTION\s+\S+,\s+(?:ACTIVE\s+)?\(?PREPARED\)?(?:\s+(\d+)\s+sec)?", re.I | re.M
 )
 
 

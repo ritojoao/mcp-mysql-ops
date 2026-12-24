@@ -600,22 +600,21 @@ def _find_digest_sample(s: Session, digest: str) -> tuple[str | None, str, str] 
     return None
 
 
-_PLAN_EXPRESSION_KEYS = frozenset({"sort_key", "expression"})  # MariaDB prints expressions here
+# MariaDB prints expressions in sort_key and expression, MySQL lists of them in the others
+_PLAN_EXPRESSION_KEYS = frozenset({"sort_key", "expression", "filesort_key", "partitioning_key"})
 
 
-def _redact_plan(node: Any) -> Any:
+def _redact_plan(node: Any, expression: bool = False) -> Any:
     """EXPLAIN JSON copy whose condition and expression strings (they embed constants) are
-    redacted."""
+    redacted, alone or inside a list."""
     if isinstance(node, dict):
         return {
-            k: redact_sql(v)
-            if isinstance(v, str) and ("condition" in k or k in _PLAN_EXPRESSION_KEYS)
-            else _redact_plan(v)
+            k: _redact_plan(v, "condition" in k or k in _PLAN_EXPRESSION_KEYS)
             for k, v in node.items()
         }
     if isinstance(node, list):
-        return [_redact_plan(v) for v in node]
-    return node
+        return [_redact_plan(v, expression) for v in node]
+    return redact_sql(node) if expression and isinstance(node, str) else node
 
 
 def explain_digest(s: Session, digest: str) -> dict[str, Any]:

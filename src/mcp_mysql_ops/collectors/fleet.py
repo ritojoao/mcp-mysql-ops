@@ -21,8 +21,6 @@ from ._common import clamp
 
 MAX_WORKERS = 4
 DEFAULT_MAX_FINDINGS_PER_TARGET = 5
-# since_last baseline key for fleet runs: not a target name, so no target's baseline is replaced
-_FLEET_STORE_KEY = "fleet_overview (discarded)"
 BUDGET_REASON = "fleet time budget exhausted before this target finished"
 _OVERALL_RANK = {"unreachable": 0, "critical": 1, "warning": 2, "ok": 3}
 
@@ -150,7 +148,7 @@ def fleet_overview(
             clock=clock,
             min_severity=min_severity,
             sections=sections,
-            store_key=_FLEET_STORE_KEY,
+            record=False,  # a fleet run must not replace or evict a since_last baseline
         )
         server = report.get("server") or {}
         return {

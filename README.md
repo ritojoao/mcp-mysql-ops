@@ -170,7 +170,7 @@ GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON performance_schema.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON mysql.user TO 'mcp_monitor'@'%';
 -- required to see application tables (repeat per schema, or use *.*)
-GRANT SELECT ON <app_schema>.* TO 'mcp_monitor'@'%';
+GRANT SELECT ON `your_schema`.* TO 'mcp_monitor'@'%';
 -- MariaDB 10.5+ only
 GRANT SLAVE MONITOR ON *.* TO 'mcp_monitor'@'%';
 -- optional

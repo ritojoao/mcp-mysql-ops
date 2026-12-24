@@ -113,9 +113,10 @@ def processlist(
 
 
 @_tool
-def connection_summary(target: str | None = None) -> dict[str, Any]:
-    """Session counts grouped by user, client host, db and command, with max_connections use."""
-    return run(tools.connection_summary, target=target)
+def connection_summary(limit: int = 50, target: str | None = None) -> dict[str, Any]:
+    """Session counts grouped by user, client host, db and command, with max_connections use.
+    limit: groups returned, largest first; truncated says whether more exist."""
+    return run(tools.connection_summary, target=target, limit=limit)
 
 
 @_tool

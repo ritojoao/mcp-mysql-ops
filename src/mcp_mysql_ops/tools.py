@@ -321,6 +321,7 @@ def backup_readiness(
 
 _CONFIG_STATUS = (
     "Ssl_server_not_after",
+    "Slaves_connected",
     "Uptime",
     "Com_insert",
     "Com_update",
@@ -455,6 +456,7 @@ def health_check(
     sections: list[str] | None = None,
     since_last: bool = False,
     store_key: str | None = None,
+    record: bool = True,
     format: str = "json",
 ) -> dict[str, Any]:
     """One ranked report across status, configuration, replication, transactions, locks, accounts.
@@ -471,7 +473,8 @@ def health_check(
     that ran. Unknown names raise ValueError listing the valid ones.
 
     Every call remembers its finding set (code plus subject) in process memory under
-    ``store_key`` (the target name; a few targets at most, nothing on disk). ``since_last=True``
+    ``store_key`` (the target name; a few targets at most, nothing on disk), unless ``record``
+    is false. ``since_last=True``
     adds a ``changes`` block against the previous call: ``new``, ``resolved``, ``worsened``
     (severity went up) and ``previous_run_at``; a first run returns it empty with a ``note``.
 
@@ -597,15 +600,17 @@ def health_check(
     inputs["skipped_checks"] = skipped
     report = advisor.evaluate_health(inputs)
     report = apply_suppressions(report, findings_config.suppress_rules())
-    run_changes = changes.record_and_diff(
-        store_key,
-        report["findings"],
-        [str(c.get("check")) for c in report.get("skipped_checks") or [] if isinstance(c, dict)],
-    )
+    run_changes: dict[str, Any] = {}
+    if record:
+        run_changes = changes.record_and_diff(
+            store_key,
+            report["findings"],
+            [str(c.get("check")) for c in report.get("skipped_checks") or []],
+        )
     mix = (inputs.get("query_review") or {}).get("workload_mix")
     if isinstance(mix, dict):
         report["workload_mix"] = mix
-    if since_last:
+    if since_last and record:
         report["changes"] = run_changes
     if min_severity != "info":
         floor = advisor.SEVERITIES.index(min_severity)

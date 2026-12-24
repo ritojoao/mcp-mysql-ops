@@ -142,6 +142,8 @@ CONFIG_VARIABLES = (
     "innodb_flush_log_at_trx_commit",
     "binlog_expire_logs_seconds",
     "expire_logs_days",
+    "binlog_expire_logs_auto_purge",
+    "slave_connections_needed_for_purge",
     "slow_query_log",
     "long_query_time",
     "performance_schema",
@@ -262,6 +264,20 @@ def _binlog_retention(c: _Ctx) -> Any:
         return _SKIP
     if not c.on("log_bin"):
         return None
+    if c.has("binlog_expire_logs_auto_purge") and not c.on("binlog_expire_logs_auto_purge"):
+        return make_finding(
+            "binlog_never_purged",
+            "warning",
+            "storage",
+            "Binary logs are never purged automatically",
+            "binlog_expire_logs_auto_purge is OFF, so the expiry settings are ignored and binlog "
+            "files grow until the disk is full.",
+            managed_binlog_hint(
+                c.platform,
+                "Set binlog_expire_logs_auto_purge = ON, or make sure an external job purges the "
+                "binary logs.",
+            ),
+        )
     seconds = c.num("binlog_expire_logs_seconds") or 0.0
     days = c.num("expire_logs_days") or 0.0
     effective = seconds if seconds > 0 else days * 86400
@@ -292,6 +308,20 @@ def _binlog_retention(c: _Ctx) -> Any:
             "Binary logs are never purged automatically",
             detail,
             managed_binlog_hint(c.platform, advice),
+        )
+    needed = c.num("slave_connections_needed_for_purge") if c.info.is_mariadb else None
+    connected = _to_float(c.status.get("Slaves_connected"))
+    if needed and connected is not None and connected < needed:
+        return make_finding(
+            "binlog_never_purged",
+            "warning",
+            "storage",
+            "Binary logs are never purged automatically",
+            f"Automatic purge waits for slave_connections_needed_for_purge = {needed:.0f} "
+            f"connected replica(s) and {connected:.0f} are connected, so binlog files grow until "
+            "the disk is full.",
+            "Set slave_connections_needed_for_purge = 0 if this server has no replicas; otherwise "
+            "reconnect them.",
         )
     if effective < 86400:
         return make_finding(
@@ -748,6 +778,18 @@ MANAGED_INAPPLICABLE_RULES = frozenset(
     }
 )
 MANAGED_SKIP_REASON = "managed platform"
+_RDS_RETENTION_REASON = (
+    "binary log retention is set by 'binlog retention hours', which this tool cannot see; an "
+    "administrator can read it with CALL mysql.rds_show_configuration"
+)
+# Rules that read a setting the platform replaces with its own: (platform, rule id) -> reason.
+PLATFORM_INAPPLICABLE_RULES = {
+    ("aurora", "binlog_disabled"): (
+        "point-in-time recovery comes from cluster storage, not the binary log"
+    ),
+    ("aurora", "binlog_retention"): _RDS_RETENTION_REASON,
+    ("rds", "binlog_retention"): _RDS_RETENTION_REASON,
+}
 
 
 def run_config_rules(
@@ -786,6 +828,16 @@ def run_config_rules(
                     {
                         "check": f"config_review.{rule_id}",
                         "reason": f"{MANAGED_SKIP_REASON} ({ctx.managed})",
+                    }
+                )
+            continue
+        blind = PLATFORM_INAPPLICABLE_RULES.get((ctx.managed or "", rule_id))
+        if blind:
+            if skipped is not None:
+                skipped.append(
+                    {
+                        "check": f"config_review.{rule_id}",
+                        "reason": f"{MANAGED_SKIP_REASON} ({ctx.managed}): {blind}",
                     }
                 )
             continue

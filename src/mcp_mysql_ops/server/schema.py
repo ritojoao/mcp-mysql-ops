@@ -80,10 +80,13 @@ def table_detail(schema: str, table: str, target: str | None = None) -> dict[str
 
 
 @_tool
-def variables(pattern: str | None = None, target: str | None = None) -> dict[str, Any]:
+def variables(
+    pattern: str | None = None, limit: int = 200, target: str | None = None
+) -> dict[str, Any]:
     """Global variables. No pattern: curated list of tuning/safety settings.
-    pattern: LIKE filter, e.g. 'innodb_%'."""
-    return run(tools.variables, target=target, pattern=pattern)
+    pattern: LIKE filter, e.g. 'innodb_%'. limit: matches returned; when more match, truncated is
+    true and total has the count."""
+    return run(tools.variables, target=target, pattern=pattern, limit=limit)
 
 
 @_tool

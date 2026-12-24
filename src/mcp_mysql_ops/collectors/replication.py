@@ -72,8 +72,9 @@ _MSG_TAIL_CODE = re.compile(r",?\s*(?:Internal MariaDB )?[Ee]rror_code: (?:MY-)?
 _MSG_MASKED = "\x00"  # a value already masked; printed as ?
 # messages that wrap another server message in quotes: the inner text is scrubbed on its own
 _MSG_WRAPPER = re.compile(
-    r"(?P<head>\bError '|\bfrom binary log: '|\breported: ')(?P<inner>.*)"
-    r"(?P<tail>'(?= on query\b|, Error_code\b|\s*$).*)",
+    r"(?P<head>\bError '|(?P<binlog>\bfrom binary log: ')|\breported: ')(?P<inner>.*)"
+    r"(?P<tail>'(?= on query\b|, Error_code\b|, Internal MariaDB error code\b|\s*$"
+    r"|(?(binlog)[,;] the first event\b|(?!))).*)",
     re.S,
 )
 # a value with a known end: mask greedily, so apostrophes inside the value stay masked
@@ -88,8 +89,15 @@ _MSG_VALUES = (
 # a quoted identifier: an object, account or transaction name, kept in the message
 _MSG_NAME_BEFORE = re.compile(
     r"(?:\b(?:table|database|db|schema|column|key|name|index|constraint|user|host|master|source"
-    r"|transaction|channel|plugin|engine|event|type|record in)\b:?\s*|@)$",
+    r"|transaction|channel|plugin|engine|event|type|record in|read from)\b:?\s*|@)$",
     re.I,
+)
+# GTID sets in the "purged required binary logs" message: uuid[:tag]:interval lists, no row data
+_MSG_GTID_BEFORE = re.compile(
+    r"\b(?:GTID set sent by the \w+ is|missing transactions are)\s*$", re.I
+)
+_MSG_GTID_SET = re.compile(
+    r"'(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?::[\w-]+)+[,\s]*)*'", re.I
 )
 _MSG_NAME = re.compile(r"'[\w$.@:%#/\-]{0,200}'(?![\w'])")
 _MSG_QUOTE = re.compile(r"(?<![^\W\d_])'|'(?![^\W\d_])")  # not the apostrophe of "doesn't"
@@ -106,6 +114,10 @@ def _mask_quoted(text: str) -> str:
         name = _MSG_NAME.match(text, start)
         if name and _MSG_NAME_BEFORE.search(text[:start]):
             pos = name.end()
+            continue
+        gtids = _MSG_GTID_SET.match(text, start)
+        if gtids and _MSG_GTID_BEFORE.search(text[:start]):
+            pos = gtids.end()
             continue
         quotes = [q.start() for q in _MSG_QUOTE.finditer(text, start + 1)]
         # a last quote after a space opens a value that never closes: mask to the end
@@ -483,6 +495,7 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
             "innodb_buffer_pool_size",
             "binlog_expire_logs_seconds",
             "expire_logs_days",
+            "binlog_expire_logs_auto_purge",
             "server_id",
             "read_only",
             "super_read_only",

@@ -25,7 +25,6 @@ UNBOUNDED_OK = {
     "perf_schema_readiness": "fixed instrument groups and consumers",
     "server_info": "fixed fields",
     "server_status": "fixed counters",
-    "connection_summary": "aggregates by user and host, capped in SQL",
     "session_detail": "one pid, fixed sections",
     "status_sample": "fixed counter list",
     "ddl_progress": "only in-flight DDL, a handful of rows",
@@ -42,7 +41,6 @@ UNBOUNDED_OK = {
     "table_detail": "one table; partition list capped by PARTITION_DETAIL_LIMIT",
     "explain_digest": "one digest",
     "digest_detail": "one digest; at most 50 schema rows and 500 histogram buckets",
-    "variables": "name filter required, response budget applies",
     "users": "capped in SQL and by the response budget",
 }
 

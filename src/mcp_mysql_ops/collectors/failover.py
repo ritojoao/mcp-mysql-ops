@@ -174,7 +174,10 @@ def _gap(
                 out["missing"] = gtid_set_difference(src["gtid_executed"], executed)
                 out["errant"] = gtid_set_difference(executed, src["gtid_executed"])
             elif gtid_report.get("applicable"):
-                out["errant"] = gtid_report.get("errant_count", 0)
+                entries = gtid_report.get("errant", [])
+                own = [e for e in entries if e.get("reason") != "unknown_source_uuid"]
+                out["errant"] = sum(e.get("count", 0) for e in own)
+                out["unverified"] = sum(e.get("count", 0) for e in entries) - out["errant"]
         elif gtid:
             out["method"] = "gtid_position"
             if src is not None and src.get("gtid_position"):
@@ -309,6 +312,16 @@ def assess_replica(
                 f"{gap['errant']} errant transaction(s) (executed here, absent on the source); "
                 "promoting this server would spread them",
                 "failover_replica_errant_gtid",
+            )
+        )
+    elif gap.get("unverified"):
+        checks.append(
+            _check(
+                "errant",
+                "skipped",
+                f"{gap['unverified']} transaction(s) come from a server uuid that is not the "
+                "current source (often a former source); run failover_readiness on the source to "
+                "tell whether they are errant",
             )
         )
     elif gap["method"] == "binlog_position":

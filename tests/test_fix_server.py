@@ -258,7 +258,7 @@ def test_trim_returns_when_the_data_cannot_fit():
     ("tool", "hint"),
     [
         ("users", "raise MCP_MAX_RESPONSE_KB"),
-        ("variables", "narrow with pattern, or raise MCP_MAX_RESPONSE_KB"),
+        ("variables", "narrow with limit/pattern, or raise MCP_MAX_RESPONSE_KB"),
     ],
 )
 def test_truncation_hint_names_only_accepted_parameters(monkeypatch, tool, hint):

@@ -529,6 +529,7 @@ def evaluate_health(inputs: dict[str, Any]) -> dict[str, Any]:
                 # config_review already reports a disabled binary log
                 if not (f["id"] == "backup_no_pitr" and "binlog_disabled" in have)
             ]
+            skipped += inputs["backup"].get("skipped_checks") or []
     if inputs.get("replication") is not None:
         findings += _replication_findings(
             inputs["replication"],
