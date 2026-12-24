@@ -58,6 +58,13 @@ UPGRADE_VARIABLES: dict[tuple[str, str], tuple[tuple[str, str, str, str], ...]] 
     ),
     ("8.4", "9.0"): (),
 }
+# The defaults above are the 8.0 ones; a 5.7 server that was never tuned reports these instead.
+UPGRADE_57_DEFAULTS = {
+    "default_authentication_plugin": "mysql_native_password",
+    "master_info_repository": "FILE",
+    "relay_log_info_repository": "FILE",
+    "transaction_write_set_extraction": "OFF",
+}
 # innodb_log_file_size has no useful default to compare; only variables_info decides it.
 UPGRADE_SOURCE_ONLY = frozenset({"innodb_log_file_size", "innodb_log_files_in_group"})
 
@@ -65,6 +72,7 @@ UPGRADE_REMOVED_SQL_MODES: dict[tuple[str, str], tuple[str, ...]] = {
     ("5.7", "8.0"): (
         "NO_AUTO_CREATE_USER",
         "DB2",
+        "MAXDB",
         "MSSQL",
         "MYSQL323",
         "MYSQL40",
@@ -79,12 +87,12 @@ UPGRADE_REMOVED_SQL_MODES: dict[tuple[str, str], tuple[str, ...]] = {
 # Words that became reserved in the step; an unquoted identifier with this name stops parsing.
 UPGRADE_RESERVED_WORDS: dict[tuple[str, str], tuple[str, ...]] = {
     ("5.7", "8.0"): (
-        "ARRAY", "CUBE", "CUME_DIST", "DENSE_RANK", "EMPTY", "EXCEPT", "FIRST_VALUE",
-        "FUNCTION", "GROUPING", "GROUPS", "JSON_TABLE", "LAG", "LAST_VALUE", "LATERAL",
-        "LEAD", "MEMBER", "NTH_VALUE", "NTILE", "OF", "OVER", "PERCENT_RANK", "RANK",
+        "CUBE", "CUME_DIST", "DENSE_RANK", "EMPTY", "EXCEPT", "FIRST_VALUE",
+        "FUNCTION", "GROUPING", "GROUPS", "JSON_TABLE", "LAG", "INTERSECT", "LAST_VALUE",
+        "LATERAL", "LEAD", "NTH_VALUE", "NTILE", "OF", "OVER", "PERCENT_RANK", "RANK",
         "RECURSIVE", "ROW", "ROWS", "ROW_NUMBER", "SYSTEM", "WINDOW", "OPTIMIZER_COSTS",
     ),
-    ("8.0", "8.4"): ("MANUAL", "PARALLEL", "QUALIFY", "TABLESAMPLE"),
+    ("8.0", "8.4"): ("QUALIFY", "TABLESAMPLE"),
     ("8.4", "9.0"): (),
 }  # fmt: skip
 
