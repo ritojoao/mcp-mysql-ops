@@ -21,6 +21,8 @@ from ._common import clamp
 
 MAX_WORKERS = 4
 DEFAULT_MAX_FINDINGS_PER_TARGET = 5
+# since_last baseline key for fleet runs: not a target name, so no target's baseline is replaced
+_FLEET_STORE_KEY = "fleet_overview (discarded)"
 BUDGET_REASON = "fleet time budget exhausted before this target finished"
 _OVERALL_RANK = {"unreachable": 0, "critical": 1, "warning": 2, "ok": 3}
 
@@ -143,7 +145,12 @@ def fleet_overview(
 
     def work(name: str, st: Settings, s: Session) -> dict[str, Any]:
         report = tools.health_check(
-            s, budget_seconds=budget, clock=clock, min_severity=min_severity, sections=sections
+            s,
+            budget_seconds=budget,
+            clock=clock,
+            min_severity=min_severity,
+            sections=sections,
+            store_key=_FLEET_STORE_KEY,
         )
         server = report.get("server") or {}
         return {
@@ -222,8 +229,13 @@ def config_drift(
     names = list(dict.fromkeys(targets)) if targets is not None else settings.target_names()
     for n in names:
         settings.for_target(n)  # unknown names raise, listing the valid ones
-    if targets is not None and len(names) < 2:
-        raise ValueError("config_drift needs at least two different targets")
+    if len(names) < 2:
+        hint = (
+            f"; only {', '.join(names)} is configured, declare more instances in MYSQL_TARGETS_FILE"
+            if targets is None
+            else ""
+        )
+        raise ValueError(f"config_drift needs at least two different targets{hint}")
     budget = _budget(budget_seconds)
 
     def work(name: str, st: Settings, s: Session) -> dict[str, Any]:
