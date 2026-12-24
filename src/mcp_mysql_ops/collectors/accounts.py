@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -9,6 +10,7 @@ import pymysql
 
 from .. import advisor
 from ..db import Session
+from ..rules.accounts import PROVIDER_ACCOUNTS
 from ._common import _num, _record, _unavailable
 from .roles import (
     MAX_USING_ROLES,
@@ -22,17 +24,25 @@ from .roles import (
 )
 
 _SECRET_COLUMNS = {"password", "authentication_string", "user_attributes", "priv"}
+_SYSTEM_ACCOUNTS = frozenset({"mysql.sys", "mysql.session", "mysql.infoschema", "mariadb.sys"})
+_WRITE_PRIVS = frozenset(
+    f"{name}_priv"
+    for name in (
+        "Insert", "Update", "Delete", "Create", "Drop", "Alter", "Index", "Create_view",
+        "Create_routine", "Alter_routine", "Event", "Trigger", "Delete_history",
+    )
+)  # fmt: skip
+DB_PRIVILEGE_LIMIT = 5000  # mysql.db rows read
 
 
 def users(s: Session) -> dict[str, Any]:
-    cols = [
-        r["c"]
-        for r in s.all(
-            """SELECT COLUMN_NAME AS c FROM information_schema.COLUMNS
-               WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'user'
-               ORDER BY ORDINAL_POSITION"""
-        )
-    ]
+    columns = s.all(
+        """SELECT TABLE_NAME AS t, COLUMN_NAME AS c FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME IN ('user', 'db')
+           ORDER BY TABLE_NAME, ORDINAL_POSITION"""
+    )
+    cols = [r["c"] for r in columns if r.get("t") != "db"]
+    db_cols = [r["c"] for r in columns if r.get("t") == "db"]
     if not cols:
         return _unavailable("cannot read mysql.user columns (needs SELECT on mysql.user)")
     shown = [
@@ -71,6 +81,8 @@ def users(s: Session) -> dict[str, Any]:
         (r.get("User"), r.get("Host")): _priv_state(r, [c for c in cols if c.endswith("_priv")])
         for r in rows
     }
+    lock_error = _mariadb_lock_state(s, cols, rows)
+    db_privs, db_error = _database_privileges(s, db_cols)
     roles = _role_expansion(s)
     lazy: dict[str, Any] = {}
 
@@ -88,6 +100,7 @@ def users(s: Session) -> dict[str, Any]:
     for r in rows:
         acct = (r.get("User"), r.get("Host"))
         priv_state = own_privs[acct]
+        global_write = any(r.get(c) == "Y" for c in _WRITE_PRIVS)
         for c in privs:
             r.pop(c, None)
         flags = []
@@ -140,10 +153,25 @@ def users(s: Session) -> dict[str, Any]:
             flags.append("grant_option")
         if r.get("File_priv") == "Y":
             flags.append("file_privilege")
+        name = str(r.get("User")).lower()
+        noisy = name in PROVIDER_ACCOUNTS or name in _SYSTEM_ACCOUNTS
+        if not noisy and global_write:
+            flags.append("global_write_privileges")
+        if db_privs is not None:
+            grants = [] if noisy else db_privs.get(acct, [])
+            r["schema_privileges"] = grants
+            if _writes_mysql_schema(grants):
+                flags.append("write_on_mysql_schema")
         r["empty_password"] = bool(int(_num(r.get("empty_password"))))
         r["flags"] = flags
         accounts.append(r)
-    risky = [a for a in accounts if set(a["flags"]) & {"anonymous_user", "empty_password"}]
+    risky = [
+        a
+        for a in accounts
+        if set(a["flags"]) & {"anonymous_user", "empty_password"}
+        and a.get("account_locked") != "Y"  # locked accounts and roles cannot log in
+        and a.get("is_role") != "Y"
+    ]
     out = {"count": len(accounts), "risky_count": len(risky), "accounts": accounts}
     out.update(
         {
@@ -158,7 +186,74 @@ def users(s: Session) -> dict[str, Any]:
     out["role_edges"] = roles["edges"]
     if roles.get("error"):
         out["roles_error"] = roles["error"]
+    if lock_error:
+        out["account_lock_error"] = lock_error
+    if db_error:
+        out["schema_privileges_error"] = db_error
     return out
+
+
+def _mariadb_lock_state(s: Session, cols: Sequence[str], rows: list[dict[str, Any]]) -> str | None:
+    """Set ``account_locked`` on MariaDB, whose mysql.user view has no such column.
+
+    Only the lock flag is extracted from ``global_priv.Priv``, which also holds the hashes.
+    Returns why the state is unknown, or None.
+    """
+    if not s.info.is_mariadb or not s.info.at_least(10, 4, 0) or "account_locked" in cols:
+        return None
+    try:
+        locks = s.all(
+            "SELECT User, Host, JSON_VALUE(Priv, '$.account_locked') AS locked "
+            "FROM mysql.global_priv"
+        )
+    except pymysql.err.MySQLError as exc:
+        for r in rows:  # the built-in definer account is always created locked
+            if (r.get("User"), r.get("Host")) == ("mariadb.sys", "localhost"):
+                r["account_locked"] = "Y"
+        return f"mysql.global_priv not readable: {exc.args[-1]}"
+    locked = {(r["User"], r["Host"]) for r in locks if str(r["locked"]).lower() in ("1", "true")}
+    for r in rows:
+        r["account_locked"] = "Y" if (r.get("User"), r.get("Host")) in locked else "N"
+    return None
+
+
+def _database_privileges(
+    s: Session, cols: Sequence[str]
+) -> tuple[dict[tuple[Any, Any], list[dict[str, Any]]] | None, str | None]:
+    """Database-level grants from mysql.db, per account; (None, reason) when not readable."""
+    privs = [c for c in cols if c.endswith("_priv")]
+    if not privs:  # information_schema hides the columns of a table the account cannot read
+        return None, "mysql.db not readable (needs SELECT on mysql.db)"
+    select = ", ".join(f"`{c}`" for c in ["Db", "User", "Host", *privs])
+    try:
+        rows = s.all(
+            f"SELECT {select} FROM mysql.db ORDER BY User, Host, Db LIMIT {DB_PRIVILEGE_LIMIT}"
+        )
+    except pymysql.err.MySQLError as exc:
+        return None, f"mysql.db not readable: {exc.args[-1]}"
+    out: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
+    for r in rows:
+        held = [c.removesuffix("_priv") for c in privs if r.get(c) == "Y"]
+        if held:
+            out.setdefault((r["User"], r["Host"]), []).append(
+                {"schema": r["Db"], "privileges": held}
+            )
+    return out, None
+
+
+def _db_pattern_matches(pattern: str, name: str) -> bool:
+    """Match a mysql.db ``Db`` value (``%`` and ``_`` wildcards, ``\\`` escapes)."""
+    parts = re.findall(r"\\.|.", pattern, re.S)
+    wild = {"%": ".*", "_": "."}
+    regex = "".join(wild.get(p) or re.escape(p[-1]) for p in parts)
+    return re.fullmatch(regex, name, re.I | re.S) is not None
+
+
+def _writes_mysql_schema(grants: list[dict[str, Any]]) -> bool:
+    matching = [g for g in grants if _db_pattern_matches(str(g["schema"]), "mysql")]
+    # the server applies the most specific entry: an exact `mysql` row overrides wildcard ones
+    matching = [g for g in matching if str(g["schema"]).lower() == "mysql"] or matching
+    return any(f"{p}_priv" in _WRITE_PRIVS for g in matching for p in g["privileges"])
 
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -196,8 +291,6 @@ def _role_expansion(s: Session) -> dict[str, Any]:
 
 
 def _secure_transport(s: Session) -> bool | None:
-    if s.info.is_mariadb:
-        return None
     try:
         v = s.variables(["require_secure_transport"]).get("require_secure_transport")
     except pymysql.err.MySQLError:

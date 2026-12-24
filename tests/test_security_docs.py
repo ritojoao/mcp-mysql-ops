@@ -42,7 +42,16 @@ def test_readme_grants_match_access_check_expectations():
     expected = {m["grant"] for m in assess_grants([], MARIADB118)["missing"]}
     required, optional = _parse()
     assert required == expected
-    assert optional == {"SELECT ON sys.*", "SELECT ON mysql.slow_log"}
+    mysql_tables = (
+        "slow_log",
+        "db",
+        "innodb_index_stats",
+        "innodb_table_stats",
+        "role_edges",
+        "default_roles",
+        "global_priv",
+    )
+    assert optional == {"SELECT ON sys.*", *(f"SELECT ON mysql.{t}" for t in mysql_tables)}
 
 
 def test_security_policy_has_no_personal_contact():

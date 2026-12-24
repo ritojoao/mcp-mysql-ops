@@ -47,9 +47,10 @@ RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "security",
         "Accounts use mysql_native_password",
         "The weaker SHA-1 based plugin is deprecated in MySQL 8.4 and removed in 9.0 "
-        "(warning level when the server is 8.0 or newer).",
+        "(warning level on MySQL 8.4 or newer). MariaDB has no such deprecation.",
         "Run users and filter by auth plugin; upgrade_check lists the same accounts.",
-        "Move accounts to caching_sha2_password after checking client library support.",
+        "Move accounts to caching_sha2_password (MariaDB: ed25519) after checking client "
+        "library support.",
     ),
     "account_password_never_expires": (
         "info",

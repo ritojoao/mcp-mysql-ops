@@ -34,6 +34,20 @@ def _account_findings(
     if reason:
         skipped.append(_skipped("users", reason))
         return []
+    if users.get("roles_error"):
+        skipped.append(
+            _skipped(
+                "users.roles",
+                f"{users['roles_error']}; superuser privileges through roles are not assessed",
+            )
+        )
+    if users.get("account_lock_error"):
+        skipped.append(
+            _skipped(
+                "users.account_lock",
+                f"{users['account_lock_error']}; locked accounts may be reported as usable",
+            )
+        )
     out: list[Finding] = []
     native: list[str] = []
     remote_no_tls: list[str] = []
@@ -122,16 +136,30 @@ def _grouped_account_findings(
     out: list[Finding] = []
     if native:
         newer = info is not None and not info.is_mariadb and info.at_least(8, 4, 0)
+        if info is not None and info.is_mariadb:
+            why = "The plugin's SHA-1 based hash is weaker than ed25519."
+            fix = (
+                "Move accounts to ed25519 (INSTALL SONAME 'auth_ed25519', then ALTER USER ... "
+                "IDENTIFIED VIA ed25519 USING PASSWORD('...')) after checking that every client "
+                "library supports it."
+            )
+        else:
+            why = (
+                "The plugin is deprecated since MySQL 8.0.34, disabled by default in 8.4 and "
+                "removed in 9.0; the hash is also weaker than SHA-256."
+            )
+            fix = (
+                "Move accounts to caching_sha2_password (ALTER USER ... IDENTIFIED WITH "
+                "caching_sha2_password) after checking that every client library supports it."
+            )
         out.append(
             make_finding(
                 "account_native_password",
                 "warning" if newer else "info",
                 "security",
                 f"{len(native)} account(s) use mysql_native_password",
-                f"{_sample(native)}. The plugin is deprecated since MySQL 8.0.34, disabled by "
-                "default in 8.4 and removed in 9.0; the hash is also weaker than SHA-256.",
-                "Move accounts to caching_sha2_password (ALTER USER ... IDENTIFIED WITH "
-                "caching_sha2_password) after checking that every client library supports it.",
+                f"{_sample(native)}. {why}",
+                fix,
             )
         )
     if remote_no_tls:
@@ -355,6 +383,28 @@ _PERF_SCHEMA_TOOLS = (
 )
 _ALL = frozenset({"ALL PRIVILEGES", "ALL"})
 
+# information_schema lists only the tables the account holds some privilege on, without error
+_APP_SCHEMA_TOOLS = (
+    "table_sizes",
+    "index_sizes",
+    "unused_indexes",
+    "schema_review",
+    "table_detail",
+)
+_SYSTEM_SCHEMAS = frozenset({"mysql", "information_schema", "performance_schema", "sys"})
+_TABLE_PRIVS = frozenset(
+    {"SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "REFERENCES"}
+    | {"TRIGGER", "CREATE VIEW", "SHOW VIEW"}
+)
+
+
+def _sees_app_tables(g: dict[str, Any]) -> bool:
+    if g["scope"] == "global":
+        return _covers(g, _TABLE_PRIVS)
+    if g["scope"] not in ("schema", "table"):
+        return False
+    return (g["schema"] or "").lower() not in _SYSTEM_SCHEMAS and set(g["norm"]) != {"USAGE"}
+
 
 def _covers(g: dict[str, Any], names: frozenset[str]) -> bool:
     return bool(set(g["norm"]) & (names | _ALL))
@@ -401,6 +451,8 @@ def assess_grants(grants: list[dict[str, Any]], info: ServerInfo) -> dict[str, A
         )
     if not _has_select(grants, "mysql", "user"):
         missing.append({"grant": "SELECT ON mysql.user", "degrades": ["users", "health_check"]})
+    if not any(_sees_app_tables(g) for g in grants):
+        missing.append({"grant": "SELECT ON <app_schema>.*", "degrades": list(_APP_SCHEMA_TOOLS)})
     return {"excess": excess, "missing": missing}
 
 
