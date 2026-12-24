@@ -348,12 +348,17 @@ def _lock_findings(locks: dict[str, Any], skipped: list[dict[str, str]]) -> list
         skipped.append(_skipped("lock_waits.row_locks", reason))
     elif row_waits:
         longest = max(int(_to_float(w.get("wait_seconds")) or 0) for w in row_waits)
+        # one row per (requesting lock, blocking lock) pair: count waiters, not rows
+        waiters = {
+            w.get("waiting_trx_id") if w.get("waiting_pid") is None else w["waiting_pid"]
+            for w in row_waits
+        }
         out.append(
             make_finding(
                 "row_lock_waits",
                 "critical" if longest >= 60 else "warning",
                 "locks",
-                f"{len(row_waits)} session(s) waiting for row locks",
+                f"{len(waiters)} session(s) waiting for row locks",
                 f"Longest wait {longest}s; blocking thread {row_waits[0].get('blocking_pid')}.",
                 "Inspect lock_waits and end or fix the blocking transaction.",
             )
