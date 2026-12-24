@@ -107,7 +107,7 @@ def _session(info, rows, variables, extra=(), redact=True):
 @pytest.mark.parametrize("include_raw", [False, True])
 @pytest.mark.parametrize("redact", [True, False])
 def test_replication_status_scrubs_error_messages(include_raw, redact):
-    row = _replica(Last_SQL_Error=STMT, Last_IO_Error=ROW)
+    row = _replica(Last_SQL_Error=STMT, Last_IO_Error=ROW, Last_Error=STMT)
     out = tools.replication_status(_session(MYSQL84, [row], {}, redact=redact), include_raw)
     text = str((out["replica"], out["appliers"]))
     assert ("hunter2" in text) is not redact

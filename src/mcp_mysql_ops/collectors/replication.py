@@ -432,7 +432,8 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
         used, rows = s.first_supported(s.info.replica_status_sql())
         channels = [normalize_replica_row(r) for r in rows]
         for c in channels:
-            scrub_rows(s, (c["summary"], c["raw"]), "Last_IO_Error", "Last_SQL_Error")
+            keys = ("Last_Error", "Last_IO_Error", "Last_SQL_Error")
+            scrub_rows(s, (c["summary"], c["raw"]), *keys)
         all_channels = channels
         result["replica"] = {
             "statement": used,
