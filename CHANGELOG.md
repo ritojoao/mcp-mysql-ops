@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-24
+
+### Verified
+
+- The full suite with the replica block ran with no failure on `mysql:5.7` (5.7.44, 2676 passed, 12 skipped), `mysql:8.0` (8.0.46, 2683 passed, 5 skipped), `mysql:8.4` (8.4.13, 2683 passed, 5 skipped), `mariadb:10.6` (10.6.28, 2679 passed, 9 skipped), `mariadb:10.11` (10.11.20, 2680 passed, 8 skipped), `mariadb:11.4` (11.4.14, 2680 passed, 8 skipped) and `mariadb:11.8` (11.8.10, 2680 passed, 8 skipped).
+
 ### Security
 
 - `innodb_status` no longer returns statement text or record data while `MYSQL_REDACT_SQL` is on. It also joined the `sensitive` tool group.
@@ -902,7 +908,8 @@ accepts free-form SQL and nothing here runs `KILL`, DDL or `SET GLOBAL`.
   `long_transactions`, `lock_waits`, `top_queries`, `replication_status`, `innodb_status`,
   `table_sizes`, `index_sizes`, `unused_indexes`, `variables` and `users`.
 
-[Unreleased]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.16.3...HEAD
+[Unreleased]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.16.3...v0.17.0
 [0.16.3]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.16.2...v0.16.3
 [0.16.2]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.16.1...v0.16.2
 [0.16.1]: https://github.com/ritojoao/mysql-ops-mcp/compare/v0.16.0...v0.16.1
