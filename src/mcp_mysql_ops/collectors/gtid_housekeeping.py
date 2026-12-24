@@ -52,6 +52,8 @@ def gtid_executed_table(s: Session, variables: dict[str, Any]) -> dict[str, Any]
         "log_replica_updates": variables.get(
             "log_replica_updates", variables.get("log_slave_updates")
         ),
+        # 8.0.23+: the GTID persister thread compresses the table whatever the period says
+        "persister_compresses": s.info.at_least(8, 0, 23),
     }
     if not rows:
         out["reason"] = (

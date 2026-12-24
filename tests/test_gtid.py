@@ -32,8 +32,9 @@ def test_parse_gtid_set_handles_newlines_case_and_merging():
 
 def test_parse_gtid_set_tagged_gtids_of_84():
     got = tools.parse_gtid_set(f"{SRC}:1-3:blue:1-5:7,{OWN}:red:2")
-    assert got[SRC] == [(1, 5), (7, 7)]  # tag dropped, intervals merged under the uuid
-    assert got[OWN] == [(2, 2)]
+    assert got[SRC] == [(1, 3)]
+    assert got[f"{SRC}:blue"] == [(1, 5), (7, 7)]  # a tag is its own sequence
+    assert got[f"{OWN}:red"] == [(2, 2)]
 
 
 def test_parse_gtid_set_empty():
