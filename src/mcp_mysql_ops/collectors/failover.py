@@ -16,11 +16,12 @@ from typing import Any
 
 import pymysql
 
-from ..compat import normalize_replication_key
+from ..compat import detect_platform, normalize_replication_key
 from ..db import Session, Settings, open_session
 from ..rules._core import make_finding
 from ._common import _num, _processlist_table
 from .clients import detect_proxies
+from .fleet import ErrorMapper
 from .replication import (
     gtid_count,
     parse_gtid_set,
@@ -113,6 +114,7 @@ def source_state(res: dict[str, Any]) -> dict[str, Any]:
     pos = status.get("Position")
     return {
         "flavor": res.get("flavor"),
+        "server_id": variables.get("server_id"),
         "gtid_executed": variables.get("gtid_executed"),
         "gtid_position": variables.get("gtid_current_pos") or variables.get("gtid_binlog_pos"),
         "gtid_binlog_pos": variables.get("gtid_binlog_pos"),
@@ -127,6 +129,11 @@ def _position_gap(
 ) -> None:
     worst: tuple[int, int] = (0, 0)  # (files behind, bytes behind in the same file)
     known = False
+    sid = str(src.get("server_id") or "")
+    ids = [str((c.get("raw") or {}).get("Source_Server_Id") or "0") for c in chans]
+    if len(chans) > 1 and sid and any(i != "0" for i in ids):
+        # multi-source: the other channels follow other servers' binary logs
+        chans = [c for c, i in zip(chans, ids, strict=True) if i == sid]
     for ch in chans:
         raw = ch.get("raw") or {}
         exec_file, exec_pos = raw.get("Relay_Source_Log_File"), raw.get("Exec_Source_Log_Pos")
@@ -595,7 +602,21 @@ def _reported(res: dict[str, Any]) -> list[dict[str, Any]]:
                 "port": str(port) if port not in (None, "") else None,
             }
         )
-    return out[: MAX_REPLICAS * 2]
+    return out
+
+
+def _aurora_read_only(s: Session, here: dict[str, Any]) -> bool | None:
+    """None unless this is Aurora; otherwise whether the instance is a reader."""
+    # Aurora is MySQL and always has a server_uuid
+    if s.info.flavor != "mysql" or not (here.get("variables") or {}).get("server_uuid"):
+        return None
+    try:
+        variables = s.variables(("aurora_version", "innodb_read_only"))
+    except pymysql.err.MySQLError:
+        return None
+    if detect_platform(variables)["name"] != "aurora":
+        return None
+    return _on(variables.get("innodb_read_only"))
 
 
 def _proxy_block(s: Session, out: dict[str, Any]) -> None:
@@ -633,6 +654,7 @@ def failover_readiness(
     settings: Settings | None = None,
     source_name: str | None = None,
     opener: Opener = open_session,
+    mapper: ErrorMapper | None = None,
 ) -> dict[str, Any]:
     """Ranked promotion candidates with blockers and warnings. Read-only."""
     from .fleet import _run_all
@@ -695,6 +717,16 @@ def failover_readiness(
                 "failover_privilege_missing: the account cannot see the replicas; grant "
                 "REPLICATION SLAVE and REPLICATION CLIENT to the monitor."
             )
+        reader = _aurora_read_only(s, here)
+        if reader is not None:
+            out["role"] = "aurora_reader" if reader else "aurora_writer"
+            out["reason"] = (
+                f"Aurora cluster {'reader' if reader else 'writer'}: cluster replicas share the "
+                "storage volume and are not visible through SHOW REPLICA STATUS or SHOW REPLICAS"
+            )
+            out["note"] = (
+                "Check the cluster members and failover targets in the RDS console or API."
+            )
         return out
 
     out["role"] = "source"
@@ -706,8 +738,10 @@ def failover_readiness(
     def work(name: str, st: Settings, rs: Session) -> dict[str, Any]:
         return {"result": replication_status(rs, include_raw=True)}
 
-    def mapper(exc: BaseException, st: Settings | None) -> str:
-        return type(exc).__name__
+    if mapper is None:
+        from ..server.core import map_error  # actionable hint without secrets
+
+        mapper = map_error
 
     entries = (
         [e for _n, e in _run_all(checked, settings, work, opener, mapper, None, time.monotonic)]
@@ -741,7 +775,18 @@ def failover_readiness(
     cands.sort(key=_rank_key)
     for i, c in enumerate(cands, 1):
         c["rank"] = i
-    not_inspected = [r for r in reported if r["server_id"] and r["server_id"] not in seen_ids]
+    unmatched = [r for r in reported if r["server_id"] and r["server_id"] not in seen_ids]
+    over_cap = [
+        {
+            "server_id": str((res.get("variables") or {}).get("server_id") or "") or None,
+            "host": settings.for_target(name).host if settings is not None else None,
+            "port": str(settings.for_target(name).port) if settings is not None else None,
+            "name": name,
+            "reason": f"over the {MAX_REPLICAS}-replica cap",
+        }
+        for name, res in matched[MAX_REPLICAS:]
+    ]
+    not_checked = names[MAX_REPLICAS * 2 :]
     out.update(
         candidates=cands,
         recommended=next((c["name"] for c in cands if c["eligible"]), None),
@@ -750,16 +795,30 @@ def failover_readiness(
             "binlog_dump_hosts": len(dump_hosts),
             "targets_checked": len(checked),
             "inspected": len(cands),
+            "matched": len(matched),
+            "targets_not_checked": not_checked,
         },
-        not_inspected=not_inspected[:MAX_REPLICAS],
+        not_inspected=over_cap + unmatched[:MAX_REPLICAS],
         unreachable_targets=unreachable[:MAX_REPLICAS],
         source={k: v for k, v in src.items() if k in ("binlog_file", "binlog_position")},
     )
-    if not_inspected or (not cands and dump_hosts):
-        out["note"] = (
-            "Replicas the source reports that match no configured target (or whose target could "
-            "not be reached) are not assessed; add them to MYSQL_TARGETS_FILE."
+    notes = []
+    if over_cap or not_checked:
+        notes.append(
+            f"The ranking is partial: at most {MAX_REPLICAS * 2} targets are checked and "
+            f"{MAX_REPLICAS} replicas assessed per call (see not_inspected and "
+            "discovery.targets_not_checked)."
         )
+    if unmatched or (not cands and dump_hosts):
+        if not_checked:
+            notes.append("Replicas that match no checked target are not assessed.")
+        else:
+            notes.append(
+                "Replicas the source reports that match no configured target (or whose target "
+                "could not be reached) are not assessed; add them to MYSQL_TARGETS_FILE."
+            )
+    if notes:
+        out["note"] = " ".join(notes)
     out["findings"] = _findings(cands)
     if probes:
         out["unavailable_probes"] = probes

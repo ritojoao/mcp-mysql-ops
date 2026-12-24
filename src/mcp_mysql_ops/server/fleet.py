@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Literal
 
 from fastmcp.exceptions import ToolError
 
+from .. import audit, findings_config
 from ..budget import response_budget_kb, trim_to_budget
 from ..collectors import fleet
 from ..report import render_fleet_markdown
+from ..rules._core import apply_suppressions
 from . import core
 from .core import (
     _tool,
@@ -16,27 +21,44 @@ from .core import (
 )
 
 
+@contextmanager
+def _audited(tool: str, targets: list[str] | None = None) -> Iterator[None]:
+    """One audit line for a tool that does not go through ``core.run``."""
+    started = time.monotonic()
+    target = ",".join(targets) if targets else "*"
+    outcome = "error"
+    try:
+        yield
+        outcome = "ok"
+    except ValueError as exc:
+        outcome = "rejected"
+        raise ToolError(str(exc)) from exc
+    finally:
+        audit.record(tool, target, started, outcome)
+
+
 @_tool
 def list_targets() -> dict[str, Any]:
     """Configured database targets: name, host or socket, port, user and TLS mode. "default" is
     the instance configured through MYSQL_HOST and friends; others come from MYSQL_TARGETS_FILE.
     Pass a name as the target argument of any other tool. No passwords or file contents."""
-    settings = core.get_settings()
-    items = []
-    for name in settings.target_names():
-        st = settings.for_target(name)
-        items.append(
-            {
-                "name": name,
-                "host": None if st.unix_socket else st.host,
-                "socket": st.unix_socket,
-                "port": None if st.unix_socket else st.port,
-                "user": st.user,
-                "database": st.database,
-                "tls": st.tls_mode(),
-            }
-        )
-    return {"count": len(items), "targets": items}
+    with _audited("list_targets"):
+        settings = core.get_settings()
+        items = []
+        for name in settings.target_names():
+            st = settings.for_target(name)
+            items.append(
+                {
+                    "name": name,
+                    "host": None if st.unix_socket else st.host,
+                    "socket": st.unix_socket,
+                    "port": None if st.unix_socket else st.port,
+                    "user": st.user,
+                    "database": st.database,
+                    "tls": st.tls_mode(),
+                }
+            )
+        return {"count": len(items), "targets": items}
 
 
 @_tool
@@ -56,8 +78,8 @@ def fleet_overview(
     markdown: one table row per target, worst first (target, status, critical, warning, top
     finding, error), plus the unreachable targets; escaped and capped at 40% of
     MCP_MAX_RESPONSE_KB. The default json adds nothing."""
-    settings = core.get_settings()
-    try:
+    with _audited("fleet_overview"):
+        settings = core.get_settings()
         out = fleet.fleet_overview(
             settings,
             sections,
@@ -71,8 +93,6 @@ def fleet_overview(
                 out, max_bytes=int(kb * 1024 * 0.4) if kb > 0 else None
             )
         return trim_to_budget(out, response_budget_kb())
-    except ValueError as exc:
-        raise ToolError(str(exc)) from exc
 
 
 @_tool
@@ -85,12 +105,11 @@ def config_drift(targets: list[str] | None = None, pattern: str | None = None) -
     replication or durability variables (binlog_format, gtid_mode, sync_binlog, sql_mode,
     character set and collation, isolation level, a replica max_allowed_packet below the source),
     info for the others. An unreachable target is listed in skipped_checks."""
-    settings = core.get_settings()
-    try:
+    with _audited("config_drift", targets):
+        settings = core.get_settings()
         out = fleet.config_drift(settings, targets, pattern, mapper=map_error)
+        out = apply_suppressions(out, findings_config.suppress_rules())
         return trim_to_budget(out, response_budget_kb())
-    except ValueError as exc:
-        raise ToolError(str(exc)) from exc
 
 
 @_tool
@@ -102,9 +121,7 @@ def schema_diff(target_a: str, target_b: str, schema: str | None = None) -> dict
     differ or exist on one side only. Reads information_schema with capped queries; literal
     column defaults are redacted when MYSQL_REDACT_SQL is on. A target that cannot be read gives
     partial output with an entry in errors; a scan above MYSQL_SCHEMA_SCAN_LIMIT sets truncated."""
-    settings = core.get_settings()
-    try:
+    with _audited("schema_diff", [target_a, target_b]):
+        settings = core.get_settings()
         out = fleet.schema_diff(settings, target_a, target_b, schema, mapper=map_error)
         return trim_to_budget(out, response_budget_kb())
-    except ValueError as exc:
-        raise ToolError(str(exc)) from exc
