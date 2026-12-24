@@ -249,6 +249,7 @@ def _upgrade_utf8mb3(s: Session, findings: list[dict[str, Any]]) -> None:
         )
 
 
+_UPGRADE_SCHEMA_CAP = 50
 _UPGRADE_COLUMN_CAP = 50
 _ZEROFILL_SQL = "LOCATE('zerofill', COLUMN_TYPE) > 0"
 _FLOAT_MD_SQL = "COLUMN_TYPE REGEXP '^(float|double|real)[(][0-9]+,[0-9]+[)]'"
@@ -264,15 +265,16 @@ def _upgrade_column_types(s: Session, findings: list[dict[str, Any]]) -> None:
         "SELECT TABLE_SCHEMA AS schema_name, "
         f"SUM({_ZEROFILL_SQL}) AS zerofill_n, "
         f"SUM({_FLOAT_MD_SQL}) AS float_md_n, "
-        f"SUM({_DISPLAY_WIDTH_SQL}) AS display_width_n "
+        f"SUM({_DISPLAY_WIDTH_SQL}) AS display_width_n, "
+        f"SUM({_ZEROFILL_SQL} OR {_FLOAT_MD_SQL} OR ({_DISPLAY_WIDTH_SQL})) AS matched_n "
         f"FROM information_schema.COLUMNS WHERE TABLE_SCHEMA NOT IN ({marks}) "
         "GROUP BY TABLE_SCHEMA "
-        "HAVING zerofill_n + float_md_n + display_width_n > 0 LIMIT 50",
+        "HAVING zerofill_n + float_md_n + display_width_n > 0 "
+        f"LIMIT {_UPGRADE_SCHEMA_CAP + 1}",
         args,
     )
     if not rows:
         return
-    # One row past the cap tells a cut list from a full one.
     cols = s.all(
         "SELECT TABLE_SCHEMA AS schema_name, TABLE_NAME AS table_name, "
         "COLUMN_NAME AS column_name, COLUMN_TYPE AS column_type, "
@@ -281,12 +283,12 @@ def _upgrade_column_types(s: Session, findings: list[dict[str, Any]]) -> None:
         f"FROM information_schema.COLUMNS WHERE TABLE_SCHEMA NOT IN ({marks}) "
         f"AND ({_ZEROFILL_SQL} OR {_FLOAT_MD_SQL} OR ({_DISPLAY_WIDTH_SQL})) "
         f"ORDER BY ({_ZEROFILL_SQL} OR {_FLOAT_MD_SQL}) DESC, "
-        f"TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION LIMIT {_UPGRADE_COLUMN_CAP + 1}",
+        f"TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION LIMIT {_UPGRADE_COLUMN_CAP}",
         args,
     )
-    truncated = len(cols) > _UPGRADE_COLUMN_CAP
     evidence = []
-    for row in rows:
+    for row in rows[:_UPGRADE_SCHEMA_CAP]:
+        matched = int(row.pop("matched_n", 0) or 0)
         listed = [
             {
                 "table_name": c.get("table_name"),
@@ -302,15 +304,20 @@ def _upgrade_column_types(s: Session, findings: list[dict[str, Any]]) -> None:
                     if c.get(key)
                 ],
             }
-            for c in cols[:_UPGRADE_COLUMN_CAP]
+            for c in cols
             if c["schema_name"] == row["schema_name"]
         ]
-        evidence.append({**row, "columns": listed, "columns_truncated": truncated})
+        # The column cap is shared, so only a schema with unlisted matches is marked.
+        cut = len(listed) < matched
+        evidence.append({**row, "columns": listed, "columns_truncated": cut})
+    title = "Columns using ZEROFILL, FLOAT(M,D) or integer display width (deprecated)"
+    if len(rows) > _UPGRADE_SCHEMA_CAP:
+        title += f"; only {_UPGRADE_SCHEMA_CAP} schemas are listed"
     findings.append(
         advisor.upgrade_finding(
             "upgrade_deprecated_column_types",
             "info",
-            "Columns using ZEROFILL, FLOAT(M,D) or integer display width (deprecated)",
+            title,
             evidence,
             "They still work in 8.0 and 8.4; drop the attribute or use LPAD/ROUND in the "
             "query at a convenient time.",
@@ -321,7 +328,11 @@ def _upgrade_column_types(s: Session, findings: list[dict[str, Any]]) -> None:
 def _upgrade_reserved(
     s: Session, path: Sequence[tuple[str, str]], findings: list[dict[str, Any]]
 ) -> None:
-    words = sorted({w for step in path for w in advisor.UPGRADE_RESERVED_WORDS.get(step, ())})
+    reserved = {w for step in path for w in advisor.UPGRADE_RESERVED_WORDS.get(step, ())}
+    # INTERSECT became reserved in 8.0.31, inside the 8.0 series.
+    if ("8.0", "8.4") in path and not s.info.at_least(8, 0, 31):
+        reserved.add("INTERSECT")
+    words = sorted(reserved)
     if not words:
         return
     marks, args = _upgrade_sql_lists(words)
