@@ -14,7 +14,7 @@ from typing import Any
 import pymysql
 from fastmcp.server.auth import AccessToken, TokenVerifier
 
-from .. import __version__, findings_config, tools
+from .. import __version__, audit, findings_config, tools
 from ..budget import response_budget_kb
 from ..db import ConfigError, Settings
 from . import core
@@ -341,6 +341,10 @@ def run_doctor(out: Any = None) -> int:
         print(f"mysql-ops-mcp: configuration error: {exc}", file=sys.stderr)
         return 1
     ok = True
+    problem = audit.check_destination()
+    if problem:
+        print(f"audit: FAIL: {problem}", file=out)
+        ok = False
     for name in settings.target_names():
         ok = _doctor_target(name, settings.for_target(name), out) and ok
     print(f"tools enabled: {len(tool_names())}", file=out)
@@ -440,16 +444,23 @@ def main(argv: list[str] | None = None) -> None:
         print(f"mysql-ops-mcp: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
 
+    problem = audit.check_destination()
+    if problem:
+        log.warning("%s", problem)
+
     if args.transport == "http":
         token = os.environ.get("MCP_AUTH_TOKEN", "")
         if token:
             mcp.auth = build_auth(token)
         elif not is_loopback(args.host):
             if not args.allow_unauthenticated:
-                raise SystemExit(
-                    f"refusing to serve HTTP on {args.host} without authentication: set "
-                    "MCP_AUTH_TOKEN (environment variable) or pass --allow-unauthenticated"
+                print(
+                    f"mysql-ops-mcp: refusing to serve HTTP on {args.host} without "
+                    "authentication: set MCP_AUTH_TOKEN (environment variable) or pass "
+                    "--allow-unauthenticated",
+                    file=sys.stderr,
                 )
+                raise SystemExit(2)
             log.warning(
                 "HTTP transport has no authentication; %s is reachable from the network",
                 args.host,

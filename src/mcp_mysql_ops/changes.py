@@ -19,6 +19,9 @@ MAX_LISTED = 50  # per list in the changes block
 
 _SEVERITIES = ("critical", "warning", "info")
 _DIGITS = re.compile(r"\d+(?:\.\d+)?")
+_TOKEN = re.compile(r"[^\s=:;,()\[\]]+")
+_UNIT = re.compile(r"(?<=\d)(?:ms|us|[smhdx]|[KMGTP](?:i?B)?|B)(?![A-Za-z_])")
+_LETTER = re.compile(r"[A-Za-z_]")
 
 _lock = threading.Lock()
 _store: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -28,10 +31,18 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _mask_value(match: re.Match[str]) -> str:
+    """Mask the numbers of a value (95%, 30s, 1.5GiB), not the digits of a name (shard-1)."""
+    token = match.group(0)
+    if _LETTER.search(_UNIT.sub("", token)):
+        return token
+    return _DIGITS.sub("#", token)
+
+
 def subject_of(finding: Mapping[str, Any]) -> str:
     """The thing a finding is about: its title with numbers masked, so a counter that moved
     (93% to 95%) is the same finding while another table or variable is a different one."""
-    return _DIGITS.sub("#", str(finding.get("title") or ""))
+    return _TOKEN.sub(_mask_value, str(finding.get("title") or ""))
 
 
 def _key(finding: Mapping[str, Any]) -> tuple[str, str]:

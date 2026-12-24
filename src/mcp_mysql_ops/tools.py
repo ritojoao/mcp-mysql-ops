@@ -254,7 +254,7 @@ from .collectors.upgrade import (
     upgrade_check as upgrade_check,
 )
 from .compat import PLATFORM_VARIABLES, detect_platform
-from .db import Session
+from .db import Session, is_connection_lost
 from .report import render_health_markdown
 from .rules._core import apply_suppressions
 
@@ -515,6 +515,8 @@ def health_check(
         try:
             return fn()
         except pymysql.err.MySQLError as exc:
+            if is_connection_lost(exc, getattr(s, "conn", None)):
+                raise  # every later check would fail too: not a report about this server
             msg = str(exc.args[-1]) if exc.args else str(exc)
             if as_input and exc.args and exc.args[0] in _ACCESS_DENIED:
                 return _unavailable(msg)  # evaluate_health files it under skipped_checks
@@ -551,11 +553,14 @@ def health_check(
     inputs["backup"] = gather(
         "backup", lambda: backup_readiness(s, variables or None, inputs["replication"])
     )
-    inputs["innodb"] = gather(
-        "innodb",
-        lambda: innodb_metrics(s, status, variables) if status and variables else None,
-        as_input=False,
-    )
+
+    def innodb() -> Any:
+        if status and variables:
+            return innodb_metrics(s, status, variables)
+        skipped.append({"check": "innodb", "reason": "needs the status and variables sections"})
+        return None
+
+    inputs["innodb"] = gather("innodb", innodb, as_input=False)
     inputs["long_transactions"] = gather("long_transactions", lambda: long_transactions(s, 300, 20))
     inputs["lock_waits"] = gather("lock_waits", lambda: lock_waits(s, 20))
     inputs["ddl"] = gather("ddl_progress", lambda: ddl_progress(s))
@@ -585,6 +590,9 @@ def health_check(
     inputs["slow_log"] = gather("slow_log", lambda: slow_log(s, 20, 60, 0.0))
     inputs["capacity"] = gather("capacity", lambda: capacity_overview(s))
     inputs["engine_review"] = gather("engine_review", lambda: engine_review(s))
+    lost = getattr(s, "lost", None)
+    if lost is not None:  # a collector caught it: record no finding set for a partial run
+        raise lost
     inputs["heartbeat_warn_seconds"] = getattr(s, "heartbeat_warn_seconds", 30.0)
     inputs["skipped_checks"] = skipped
     report = advisor.evaluate_health(inputs)
