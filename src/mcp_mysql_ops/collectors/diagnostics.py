@@ -20,6 +20,7 @@ from ._common import (
     fmt_bytes,
 )
 from .queries import _io_section
+from .replication import scrub_rows
 
 ERROR_LOG_PRIORITIES = ("System", "Error", "Warning", "Note")  # most to least severe
 _ERROR_LOG_MISSING = (*_ACCESS_DENIED, 1146, 1109, 1054)
@@ -65,6 +66,7 @@ def error_log(
         if exc.args and exc.args[0] in _ERROR_LOG_MISSING:
             return _unavailable(str(exc.args[-1]))
         raise
+    scrub_rows(s, rows, "message")
     by_prio: dict[str, int] = {}
     by_code: dict[str, int] = {}
     for r in rows:

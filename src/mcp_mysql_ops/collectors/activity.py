@@ -66,25 +66,38 @@ _CLIENT_HOST = (
 )
 
 
-def connection_summary(s: Session) -> dict[str, Any]:
+def connection_summary(s: Session, limit: int | None = None) -> dict[str, Any]:
+    """Sessions grouped by user, host, db and command. ``limit`` (1..1000) caps the groups and
+    adds ``truncated``; None returns every group."""
+    args: list[Any] | None = None
+    bound = ""
+    host = _CLIENT_HOST
+    if limit is not None:
+        limit = clamp(limit, 1, 1000)
+        bound, args = "LIMIT %s", [limit + 1]  # one extra row tells whether groups were cut
+        host = host.replace("%", "%%")  # pymysql %-formats the statement once args are bound
     by = s.all(
-        f"""SELECT USER AS user, {_CLIENT_HOST} AS client_host, DB AS db,
+        f"""SELECT USER AS user, {host} AS client_host, DB AS db,
                   COMMAND AS command, COUNT(*) AS sessions, MAX(TIME) AS max_time_seconds
            FROM {_processlist_table(s)}
-           GROUP BY USER, {_CLIENT_HOST}, DB, COMMAND
-           ORDER BY sessions DESC"""
+           GROUP BY USER, {host}, DB, COMMAND
+           ORDER BY sessions DESC {bound}""",
+        args,
     )
     status = s.status(["Threads_connected", "Threads_running", "Max_used_connections"])
     max_conn = _num(s.variables(["max_connections"]).get("max_connections"))
     connected = _num(status.get("Threads_connected"))
-    return {
+    result: dict[str, Any] = {
         "threads_connected": int(connected),
         "threads_running": int(_num(status.get("Threads_running"))),
         "max_used_connections": int(_num(status.get("Max_used_connections"))),
         "max_connections": int(max_conn),
         "utilization_pct": round(connected / max_conn * 100, 1) if max_conn else None,
-        "by_user_host_db_command": by,
+        "by_user_host_db_command": by[:limit],
     }
+    if limit is not None:
+        result["truncated"] = len(by) > limit
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -93,15 +106,17 @@ def connection_summary(s: Session) -> dict[str, Any]:
 DDL_LONG_SECONDS = 3600
 DDL_BLOCKED_CRITICAL = 5
 _DDL_START = re.compile(
-    r"(?:ALTER\s+(?:ONLINE\s+|IGNORE\s+)*TABLE|CREATE\s+(?:UNIQUE\s+|FULLTEXT\s+|SPATIAL\s+)?INDEX"
+    r"(?:ALTER\s+(?:ONLINE\s+|IGNORE\s+)*TABLE"
+    r"|CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:ONLINE|OFFLINE)\s+)?"
+    r"(?:UNIQUE\s+|FULLTEXT\s+|SPATIAL\s+)?INDEX"
     r"|DROP\s+INDEX|OPTIMIZE\s+(?:NO_WRITE_TO_BINLOG\s+|LOCAL\s+)?TABLE)\b",
     re.I,
 )
 _DDL_LEADING = re.compile(r"(?:\s+|/\*(?!!|M!).*?\*/|--[ \t][^\n]*|#[^\n]*)*", re.S)
 _IDENT = r"(?:`[^`]+`|[\w$]+)"
 _DDL_TABLE = re.compile(
-    rf"(?:ALTER\s+(?:ONLINE\s+|IGNORE\s+)*TABLE|OPTIMIZE\s+(?:NO_WRITE_TO_BINLOG\s+|LOCAL\s+)?TABLE"
-    rf"|\bON)\s+({_IDENT}(?:\s*\.\s*{_IDENT})?)",
+    rf"(?:ALTER\s+(?:ONLINE\s+|IGNORE\s+)*TABLE(?:\s+IF\s+EXISTS\b)?"
+    rf"|OPTIMIZE\s+(?:NO_WRITE_TO_BINLOG\s+|LOCAL\s+)?TABLE|\bON)\s+({_IDENT}(?:\s*\.\s*{_IDENT})?)",
     re.I,
 )
 _MDL_STATE = "waiting for table metadata lock"
@@ -154,7 +169,16 @@ def _ddl_mdl_pending(s: Session) -> tuple[list[dict[str, Any]] | None, str | Non
     try:
         if not _perf_schema_on(s):
             return None, "performance_schema is OFF"
-        return s.all(_MDL_WAITS, [1000]), None
+        rows = s.all(_MDL_WAITS, [1000])
+        # MariaDB and 5.7 ship the instrument off, which leaves metadata_locks empty
+        if not rows and (s.info.is_mariadb or not s.info.at_least(8, 0, 0)):
+            enabled = s.scalar(
+                "SELECT ENABLED FROM performance_schema.setup_instruments "
+                "WHERE NAME = 'wait/lock/metadata/sql/mdl'"
+            )
+            if enabled != "YES":
+                return None, "instrument wait/lock/metadata/sql/mdl is disabled"
+        return rows, None
     except pymysql.err.MySQLError as exc:
         return None, f"metadata_locks not readable: {exc.args[-1] if exc.args else exc}"
 

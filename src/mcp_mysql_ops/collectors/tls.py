@@ -46,4 +46,5 @@ def legacy_protocols(tls_version: Any) -> list[str]:
 
 
 def loopback_only(bind_address: Any) -> bool:
-    return str(bind_address or "").strip().lower() in LOOPBACK_BIND
+    parts = [p.strip().lower() for p in str(bind_address or "").split(",") if p.strip()]
+    return bool(parts) and all(p in LOOPBACK_BIND for p in parts)

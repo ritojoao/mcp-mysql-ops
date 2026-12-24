@@ -29,6 +29,8 @@ HUGE_LIMIT = 10**9
 
 # Documented caps (docs/tools.md, "Output limits"): tool -> (parameter, default, cap).
 CAPS: dict[str, tuple[str, int, int]] = {
+    "connection_summary": ("limit", 50, 1000),
+    "variables": ("limit", 200, 2000),
     "processlist": ("limit", 50, 1000),
     "client_activity": ("limit", 20, 200),
     "account_workload": ("limit", 20, 200),
@@ -68,7 +70,11 @@ IN_MEMORY = {
     "schema_review",
     "account_workload",
     "unused_indexes",
+    "variables",
 }
+
+# These fetch one row above the cap to tell whether more exist.
+FETCH_ONE_MORE = {"connection_summary"}
 
 ARGS: dict[str, Any] = {
     "pid": 1,
@@ -193,8 +199,8 @@ async def test_limit_above_the_cap_never_reaches_the_database(huge, monkeypatch)
         await _call(name, **{param: HUGE_LIMIT})
         ints = _ints(huge)
         assert HUGE_LIMIT not in ints, f"{name}: {param} is passed through unbounded"
-        # the clamp lands exactly on the documented cap
-        assert cap in ints, f"{name}: {param} not clamped to the cap {cap}: {sorted(set(ints))}"
+        bound = cap + 1 if name in FETCH_ONE_MORE else cap
+        assert bound in ints, f"{name}: {param} not clamped to the cap {cap}: {sorted(set(ints))}"
 
 
 @pytest.mark.slow

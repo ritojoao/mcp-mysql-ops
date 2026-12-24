@@ -202,7 +202,8 @@ def client_activity(s: Session, limit: int = 20) -> dict[str, Any]:
                       FIRST_ERROR_SEEN AS first_error_seen, LAST_ERROR_SEEN AS last_error_seen
                FROM performance_schema.host_cache
                WHERE SUM_CONNECT_ERRORS > 0 OR COUNT_HOST_BLOCKED_ERRORS > 0
-               ORDER BY SUM_CONNECT_ERRORS DESC
+                  OR COUNT_AUTHENTICATION_ERRORS > 0
+               ORDER BY SUM_CONNECT_ERRORS DESC, COUNT_AUTHENTICATION_ERRORS DESC
                LIMIT %s""",
             [limit],
         )
@@ -254,22 +255,32 @@ def client_activity(s: Session, limit: int = 20) -> dict[str, Any]:
         skip("status_by_account", f"not available on {s.info.flavor} {s.info.version_str}")
     else:
         names = ",".join(f"'{n}'" for n in ACCOUNT_STATUS_NAMES)
+        # read the listed accounts only; without that list, fall back to the first ones by name
+        listed = [(a["user"], a["host"]) for a in accounts]
+        only = " OR ".join(["(USER = %s AND HOST = %s)"] * len(listed))
         try:
-            rows = s.all(
-                f"""SELECT USER AS user, HOST AS host, VARIABLE_NAME AS name,
-                           VARIABLE_VALUE AS value
-                    FROM performance_schema.status_by_account
-                    WHERE USER IS NOT NULL AND VARIABLE_NAME IN ({names})
-                    ORDER BY USER, HOST LIMIT %s""",
-                [limit * len(ACCOUNT_STATUS_NAMES)],
-            )
+            rows = []
+            if listed or any(x["check"] == "accounts" for x in skipped):
+                rows = s.all(
+                    f"""SELECT USER AS user, HOST AS host, VARIABLE_NAME AS name,
+                               VARIABLE_VALUE AS value
+                        FROM performance_schema.status_by_account
+                        WHERE USER IS NOT NULL AND VARIABLE_NAME IN ({names})
+                          {f"AND ({only})" if listed else ""}
+                        ORDER BY USER, HOST LIMIT %s""",
+                    [v for pair in listed for v in pair]
+                    + [(len(listed) or limit) * len(ACCOUNT_STATUS_NAMES)],
+                )
             by_account: dict[tuple[Any, Any], dict[str, Any]] = {}
             for r in rows:
                 acct = by_account.setdefault(
                     (r["user"], r["host"]), {"user": r["user"], "host": r["host"]}
                 )
                 acct[str(r["name"]).lower()] = _int_or_none(r["value"])
-            result["status_by_account"] = list(by_account.values())
+            order = {pair: i for i, pair in enumerate(listed)}
+            result["status_by_account"] = sorted(
+                by_account.values(), key=lambda a: order.get((a["user"], a["host"]), 0)
+            )
         except pymysql.err.MySQLError as exc:
             skip("status_by_account", _msg(exc))
     result["skipped_checks"] = skipped

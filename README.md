@@ -29,6 +29,9 @@ Claude:  [health_check] 2 critical, 3 warning.
                       from the application) is for you to decide: this server cannot do it.
 ```
 
+To see real output, run the [lock pile-up demo](examples/lock-pileup/README.md) on a throwaway Docker container,
+or read [the output of one run](examples/lock-pileup/sample-output.md).
+
 ## Why this exists
 
 Giving an LLM a SQL prompt on a production database is a risk most teams rightly refuse. Giving it nothing
@@ -116,7 +119,21 @@ Claude Desktop (`claude_desktop_config.json`):
 }
 ```
 
-**Container (HTTP).** `docker build -t mysql-ops-mcp .`, then run it with `-e MCP_AUTH_TOKEN=... -e MYSQL_HOST=... -e MYSQL_USER=... -e MYSQL_PASSWORD_FILE=...` and a mounted secret. It listens on port 8000.
+**Container (HTTP).** Build the image, then publish port 8000 on the loopback interface of the host:
+
+```bash
+docker build -t mysql-ops-mcp .
+export MCP_AUTH_TOKEN=$(openssl rand -hex 32)
+docker run --rm -p 127.0.0.1:8000:8000 \
+  -e MCP_AUTH_TOKEN -e MYSQL_HOST=<db-host> -e MYSQL_USER=mcp_monitor \
+  -e MYSQL_PASSWORD_FILE=/run/secrets/mysql_pw \
+  -v /path/to/mysql_pw:/run/secrets/mysql_pw:ro mysql-ops-mcp
+```
+
+The client URL is `http://127.0.0.1:8000/mcp`, with the token as a bearer header
+([client snippets](docs/clients.md#http)). The server runs as uid 10001, so that user must be able to read the
+password file. Inside the container, `127.0.0.1` is the container itself. For a database on the Docker host, set
+`MYSQL_HOST=host.docker.internal`; on Linux also add `--add-host=host.docker.internal:host-gateway`.
 
 **4. Ask.** "Run a health check." "Who is blocking whom?" "Is replica db2 safe to promote?" "Is it safe to
 add an index to `orders` during business hours?" "What would break if we upgrade to 8.4?"
@@ -152,12 +169,26 @@ CREATE USER 'mcp_monitor'@'%' IDENTIFIED BY '<strong password>';
 GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON performance_schema.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON mysql.user TO 'mcp_monitor'@'%';
+-- required to see application tables (repeat per schema, or use *.*)
+GRANT SELECT ON `your_schema`.* TO 'mcp_monitor'@'%';
 -- MariaDB 10.5+ only
 GRANT SLAVE MONITOR ON *.* TO 'mcp_monitor'@'%';
 -- optional
 GRANT SELECT ON sys.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON mysql.slow_log TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.db TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.innodb_index_stats TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.innodb_table_stats TO 'mcp_monitor'@'%';
+-- optional, MySQL 8.0+ only
+GRANT SELECT ON mysql.role_edges TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.default_roles TO 'mcp_monitor'@'%';
+-- optional, MariaDB 10.4+ only
+GRANT SELECT ON mysql.global_priv TO 'mcp_monitor'@'%';
 ```
+
+Without `SELECT` on your application schemas, `table_sizes`, `index_sizes`, `unused_indexes`,
+`schema_review` and `table_detail` see no user tables, and no error says so; `access_check` reports
+it as a missing grant.
 
 Missing privileges never break a call: the affected section comes back as
 `{"available": false, "reason": ...}` or under `skipped_checks`. More in
@@ -271,13 +302,14 @@ included. Set `DOCKER` to change the docker command (for example `DOCKER="wsl -d
 
 Footprint and safety, all checked before any container starts (exit code 3 on failure):
 
-- Disk preflight: free space on `FREE_PATH` (default `/c`) must be at least `MIN_FREE_GB` (default 3 when
-  both mysql:8.4 and mariadb:11.8 are cached, else 5; `0` disables).
+- Disk preflight: free space on `FREE_PATH` (default: the first of `/c`, `/mnt/c` and `/` that exists) must be at least `MIN_FREE_GB` (default 3 when
+  both mysql:8.4 and mariadb:11.8 are cached, else 5; `0` disables). If `df` cannot read `FREE_PATH`, the script
+  says so and skips this check.
 - Image preflight: the image must already be cached (`docker image inspect`); the script never pulls unless
   `PULL_OK=1`.
 - Every container runs with `--log-driver none`, `--tmpfs /var/lib/mysql` and `--tmpfs /tmp`.
 - On exit only the anonymous volumes recorded from `docker inspect` of the run's own containers are removed.
-  There is never a global prune.
+  There is never a global prune, of volumes or of images.
 
 </details>
 

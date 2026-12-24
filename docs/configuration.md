@@ -19,7 +19,7 @@ For installation and client configuration see the [README](../README.md); for th
 | `MYSQL_SSL_VERIFY_IDENTITY` | `true` with a CA | Check the server hostname against its certificate |
 | `MYSQL_SSL_MODE` | derived | `DISABLED`, `PREFERRED`, `REQUIRED` (encrypts, no verification, works without a CA), `VERIFY_CA` or `VERIFY_IDENTITY` (both need `MYSQL_SSL_CA`) |
 | `MYSQL_CONNECT_TIMEOUT` | `10` | Seconds |
-| `MYSQL_QUERY_TIMEOUT` | `30` | Per-statement limit in seconds |
+| `MYSQL_QUERY_TIMEOUT` | `30` | Per-statement limit in seconds. `0` disables it; a negative or out-of-range value stops startup |
 | `MYSQL_HEALTH_BUDGET_SECONDS` | `20` | Time budget of one `health_check` call in seconds; remaining sections are skipped (`budget_exhausted`). `0` disables the budget |
 | `MYSQL_LOCK_WAIT_TIMEOUT` | `5` | Session `lock_wait_timeout` in seconds, so information_schema/SHOW reads give up fast instead of queueing behind DDL metadata locks (`0` leaves the server default; ignored on servers without it) |
 | `MYSQL_HEARTBEAT_TABLE` | unset | pt-heartbeat table as `schema.table` (`^[A-Za-z0-9_$]{1,64}\.[A-Za-z0-9_$]{1,64}$`, otherwise startup fails with a config error). It is backtick-quoted and is the only identifier this server ever puts into SQL. Enables `heartbeat` in `replication_status` and `health_check` |
@@ -29,7 +29,7 @@ For installation and client configuration see the [README](../README.md); for th
 | `MCP_AUTH_TOKEN` | none | Bearer token for the HTTP transport |
 | `MCP_LOG_LEVEL` | `WARNING` | Python log level |
 | `MCP_AUDIT_LOG` | unset | `stderr` or a file path: append one JSON line per tool call (time, tool, target, duration, outcome; never arguments or results) |
-| `MYSQL_REDACT_SQL` | `true` | Replace literals in returned SQL text with `?` and drop comments |
+| `MYSQL_REDACT_SQL` | `true` | Replace literals in returned SQL text with `?` and drop comments. Also removes row values and statement text from `innodb_status`, replication errors and the error log |
 | `MYSQL_SCHEMA_SCAN_LIMIT` | `20000` | Row cap for information_schema scans (1000 to 1000000). Scaled per scan: tables x1, columns and partitions x2.5, statistics x5. A capped result is flagged with the real count (queried only when a cap is hit); target files inherit it from the shared environment |
 | `MCP_ENABLED_TOOLS` | none | Comma list: expose only these tools (flag `--enable-tools`) |
 | `MCP_DISABLED_TOOLS` | none | Comma list: hide these tools (flag `--disable-tools`) |
@@ -38,7 +38,7 @@ For installation and client configuration see the [README](../README.md); for th
 | `MYSQL_CONNECT_RETRIES` | `2` | Extra attempts when opening a connection fails with client error 2002, 2003, 2006 or 2013 or a socket error, waiting 0.5 s then 1 s. Connect and version handshake only; never 1045 or 1040, never after a tool's first query. `0` disables |
 | `MCP_MAX_RESPONSE_KB` | `256` | Largest tool response in KiB of JSON; above it the longest lists are halved until it fits (see Response size budget). `0` disables |
 
-Tool lists accept tool names and the group `sensitive` (`users`, `session_detail`, `processlist`, `error_log`, `explain_digest`, `account_workload`, `client_activity`, `slow_log`). An unknown name exits with code 2 and prints the valid names; setting both lists is an error. Prompts are kept when a tool they mention is removed: each prompt then ends with a line naming the disabled tools, so the client knows why a step is unavailable.
+Tool lists accept tool names and the group `sensitive` (`users`, `session_detail`, `processlist`, `error_log`, `explain_digest`, `account_workload`, `client_activity`, `slow_log`, `innodb_status`). An unknown name exits with code 2 and prints the valid names; setting both lists is an error. Prompts are kept when a tool they mention is removed: each prompt then ends with a line naming the disabled tools, so the client knows why a step is unavailable.
 
 A bad number or inconsistent TLS/password settings stop the server at startup with a one-line message on
 stderr and exit code 2. Secrets are never logged or echoed.
@@ -69,7 +69,8 @@ conn_headroom_warn_pct = 85
   list, including `health_check`, `config_review`, `schema_review` and `query_review`; without
   the file results are unchanged and carry no `suppressed` key.
 - `thresholds`: rule key (the constant name in lower case) to a number. Percent keys (`*_pct`) take
-  0 to 100; counters and seconds take a whole number. Keys: `conn_headroom_warn_pct`,
+  0 to 100; counters and seconds take a whole number. `nan` and `inf` are rejected, and so is a warning
+  value above its critical value. Keys: `conn_headroom_warn_pct`,
   `conn_headroom_crit_pct`, `conn_max_used_info_pct`, `conn_max_used_peak_pct`,
   `thread_cache_miss_warn_pct`, `thread_cache_min_connections`, `conn_errors_crit_count`,
   `conn_errors_crit_pct`, `binlog_cache_spill_pct`, `binlog_cache_spill_warn_pct`,
@@ -116,7 +117,7 @@ text with a hint and never include a password: 1045, 1040/1203, 2002/2003 (unrea
 error mapping the tools use, and prints the server flavor, version and support status, the TLS mode, the number of
 missing recommended grants, whether performance_schema is on, any critical or warning access finding, and the number
 of enabled tools. It exits 0 when every target connected and 1 otherwise (2 for an invalid tool filter); a bad
-configuration prints the error and exits 1. It is read-only, runs only the `access_check` queries, never prints the
+configuration prints the error and exits 1. It also fails when `MCP_AUDIT_LOG` cannot be written. It is read-only, runs only the `access_check` queries, never prints the
 password and does not start the server. `mysql-ops-mcp --version` prints the package version.
 
 ## Response size budget
@@ -137,7 +138,7 @@ The comparison is constant time (`hmac.compare_digest`).
 MCP_AUTH_TOKEN=... MYSQL_USER=mcp_monitor uv run mysql-ops-mcp --transport http --host 0.0.0.0
 ```
 
-Binding HTTP to a non-loopback host without a token exits with an error. To serve it unauthenticated anyway
+Binding HTTP to a non-loopback host without a token exits with code 2. To serve it unauthenticated anyway
 (for example behind a proxy that authenticates), pass `--allow-unauthenticated`; a warning is logged.
 Loopback hosts (`127.0.0.1`, `localhost`, `::1`) do not require a token. stdio is unaffected.
 
@@ -158,9 +159,10 @@ Every claim names the code or test that enforces it.
 - **Raw statement text.** `processlist`, `session_detail`, `lock_waits`, `long_transactions`,
   `deadlock_analysis`, `top_queries`, `query_review`, `explain_digest` and `slow_log` can return
   SQL text. With `MYSQL_REDACT_SQL` on (the default) `redact_sql` in `collectors/_common.py` replaces string and numeric
-  literals, hex and bit values and IN-lists with `?` and drops comments (`tests/test_redaction.py`,
+  literals, hex and bit values and IN-lists with `?` and drops comments. `innodb_status`, replication errors and
+  `error_log` messages keep codes and object names and lose row values and statement text (`tests/test_redaction.py`,
   `tests/test_slow_log.py`). The `sensitive` group (`TOOL_GROUPS` in `server/`) covers `processlist`, `session_detail`,
-  `explain_digest`, `slow_log` and the account and log readers; `MCP_DISABLED_TOOLS=sensitive` removes them.
+  `explain_digest`, `slow_log`, `innodb_status` and the account and log readers; `MCP_DISABLED_TOOLS=sensitive` removes them.
 - **Minimal grants.** The block below is what `access_check` expects; `tests/test_security_docs.py` fails if it
   drifts from `RECOMMENDED_GRANTS` and `assess_grants` in `rules/accounts.py`. `access_check` reports any privilege
   beyond monitoring as `access_excess_privileges`.
@@ -179,11 +181,21 @@ Report vulnerabilities as described in [SECURITY.md](../SECURITY.md).
 GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON performance_schema.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON mysql.user TO 'mcp_monitor'@'%';
+-- required to see application tables (repeat per schema, or use *.*)
+GRANT SELECT ON `your_schema`.* TO 'mcp_monitor'@'%';
 -- MariaDB 10.5+ only
 GRANT SLAVE MONITOR ON *.* TO 'mcp_monitor'@'%';
 -- optional
 GRANT SELECT ON sys.* TO 'mcp_monitor'@'%';
 GRANT SELECT ON mysql.slow_log TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.db TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.innodb_index_stats TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.innodb_table_stats TO 'mcp_monitor'@'%';
+-- optional, MySQL 8.0+ only
+GRANT SELECT ON mysql.role_edges TO 'mcp_monitor'@'%';
+GRANT SELECT ON mysql.default_roles TO 'mcp_monitor'@'%';
+-- optional, MariaDB 10.4+ only
+GRANT SELECT ON mysql.global_priv TO 'mcp_monitor'@'%';
 ```
 
 ## Monitoring account
@@ -196,6 +208,9 @@ GRANT SLAVE MONITOR ON *.* TO 'mcp_monitor'@'%';
 ```
 
 `SELECT ON *.*` is needed for `performance_schema`, `mysql.user` and `information_schema` sizes; narrow it to
-`performance_schema.*`, `mysql.user`, `mysql.innodb_index_stats` and `sys.*` if you prefer and accept that
-some sections will show as unavailable. Listing connected replicas (`SHOW REPLICAS`) needs
+`performance_schema.*`, `mysql.user`, your application schemas, and the optional `mysql` and `sys` tables
+under [Security model](#security-model) if you prefer. Most sections you leave out show as unavailable or
+under `skipped_checks`. Application tables are the exception: without `SELECT` on their schemas,
+`table_sizes`, `index_sizes`, `unused_indexes`, `schema_review` and `table_detail` see no user tables, and
+only `access_check` reports the missing grant. Listing connected replicas (`SHOW REPLICAS`) needs
 `REPLICATION SLAVE`; without it that section is reported unavailable, which is fine for most setups.

@@ -29,7 +29,8 @@ def health_check(
     counts_by_severity and overall keep covering all of them. sections limits the run to the
     named timings keys (status, variables, replication, backup, innodb, long_transactions,
     lock_waits, ddl_progress, deadlock, cluster, users, access, user_data_size, error_log,
-    query_review, schema_columns, clients, slow_log, capacity, engine_review); the rest are
+    query_review, schema_columns, schema_objects, account_workload, perf_schema_readiness,
+    clients, slow_log, capacity, engine_review); the rest are
     skipped as 'not requested'. slow_log, capacity and engine_review are optional: they run only
     when named (slow_log reads mysql.slow_log, engine_review scans information_schema.TABLES).
     since_last=true adds a changes block against the previous health_check of the same target in
@@ -112,9 +113,10 @@ def processlist(
 
 
 @_tool
-def connection_summary(target: str | None = None) -> dict[str, Any]:
-    """Session counts grouped by user, client host, db and command, with max_connections use."""
-    return run(tools.connection_summary, target=target)
+def connection_summary(limit: int = 50, target: str | None = None) -> dict[str, Any]:
+    """Session counts grouped by user, client host, db and command, with max_connections use.
+    limit: groups returned, largest first; truncated says whether more exist."""
+    return run(tools.connection_summary, target=target, limit=limit)
 
 
 @_tool

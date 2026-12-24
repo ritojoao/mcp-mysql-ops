@@ -225,7 +225,8 @@ RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "mysql.gtid_executed is large and not being compressed",
         "The table has more rows than expected (InnoDB estimate) while "
         "gtid_executed_compression_period is 0 and the server writes it per transaction "
-        "(binary log or log_replica_updates off), so it grows without bound.",
+        "(binary log or log_replica_updates off), so it grows without bound. Only before MySQL "
+        "8.0.23: later versions compress the table in a background thread.",
         "replication_status, gtid_housekeeping block: rows_estimate, size_bytes and "
         "compression_period.",
         "Set gtid_executed_compression_period to a positive value in the server config, or "

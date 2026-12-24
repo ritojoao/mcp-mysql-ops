@@ -322,25 +322,65 @@ HEARTBEAT_CRITICAL_FACTOR = 10
 HEARTBEAT_DISAGREE_SECONDS = 60
 
 
+def _delay(channel: dict[str, Any]) -> float:
+    """The intentional apply delay of a replica channel (SQL_Delay), in seconds."""
+    return _to_float(channel.get("SQL_Delay")) or 0.0
+
+
 def heartbeat_findings(rep: dict[str, Any], warn_seconds: float = 30.0) -> list[Finding]:
     """Heartbeat-table lag per source server_id, plus a check against Seconds_Behind_Source."""
     hb = rep.get("heartbeat")
     if not isinstance(hb, dict):
         return []
     out: list[Finding] = []
-    lags: list[float] = []
+    replica = rep.get("replica")
+    channels = (replica.get("channels") if isinstance(replica, dict) else None) or []
+    # the channel fed by each source server_id, and the intentional delay of each
+    by_source = {
+        str(ch["Source_Server_Id"]): ch
+        for ch in channels
+        if ch.get("Source_Server_Id") not in (None, "")
+    }
+    min_delay = min((_delay(ch) for ch in channels), default=0.0)
+    rows: dict[str, float] = {}
     for row in hb.get("rows") or []:
         lag = _to_float(row.get("lag_seconds"))
-        if lag is None:
+        if lag is not None:
+            rows[str(row.get("server_id"))] = lag
+
+    def behind_delay(sid: str) -> float:
+        return rows[sid] - (_delay(by_source[sid]) if sid in by_source else min_delay)
+
+    freshest = min(rows, key=behind_delay, default=None)
+    for row in hb.get("rows") or []:
+        lag = _to_float(row.get("lag_seconds"))
+        sid = str(row.get("server_id"))
+        if lag is None or behind_delay(sid) <= warn_seconds:
             continue
-        lags.append(lag)
-        if lag <= warn_seconds:
+        if (
+            by_source
+            and sid not in by_source
+            and freshest is not None
+            and behind_delay(freshest) <= warn_seconds
+        ):
+            out.append(
+                make_finding(
+                    "heartbeat_lag",
+                    "info",
+                    "replication",
+                    f"Heartbeat row from server_id {row.get('server_id')} may be left over",
+                    f"{hb.get('table')}: the row is {lag:.1f}s old, it is not from a direct "
+                    "source of this replica, and another row is fresh.",
+                    "If that server is a former source, delete its row on the current source. "
+                    "In a chained topology, check pt-heartbeat and replication upstream.",
+                )
+            )
             continue
         critical_at = warn_seconds * HEARTBEAT_CRITICAL_FACTOR
         out.append(
             make_finding(
                 "heartbeat_lag",
-                "critical" if lag > critical_at else "warning",
+                "critical" if behind_delay(sid) > critical_at else "warning",
                 "replication",
                 f"Heartbeat lag from server_id {row.get('server_id')}",
                 f"{hb.get('table')}: newest heartbeat is {lag:.1f}s old "
@@ -350,12 +390,14 @@ def heartbeat_findings(rep: dict[str, Any], warn_seconds: float = 30.0) -> list[
                 "speed.",
             )
         )
-    replica = rep.get("replica")
-    channels = replica.get("channels") if isinstance(replica, dict) else None
-    if lags:
-        worst = max(lags)
-        for ch in channels or []:
+    if rows:
+        for ch in channels:
             behind = _to_float(ch.get("lag_seconds"))
+            source = str(ch.get("Source_Server_Id") or "")
+            if source in rows:
+                worst = rows[source]
+            else:  # no row for this source (chain): the freshest; source unknown: the oldest
+                worst = min(rows.values()) if source else max(rows.values())
             if behind is None or abs(worst - behind) <= HEARTBEAT_DISAGREE_SECONDS:
                 continue
             name = ch.get("channel") or ""
@@ -390,7 +432,13 @@ def housekeeping_findings(rep: dict[str, Any]) -> list[Finding]:
         updates = g.get("log_replica_updates")
         updates_off = updates is not None and str(updates).strip().upper() in ("OFF", "0")
         writes_every_trx = not log_bin or updates_off
-        if rows is not None and rows > GTID_EXECUTED_ROWS_WARN and period == 0 and writes_every_trx:
+        if (
+            rows is not None
+            and rows > GTID_EXECUTED_ROWS_WARN
+            and period == 0
+            and writes_every_trx
+            and not g.get("persister_compresses")
+        ):
             out.append(
                 make_finding(
                     "gtid_executed_table_bloat",
@@ -480,14 +528,20 @@ def _replication_findings(
                 )
             )
         lag = ch.get("lag_seconds")
-        if lag is not None and lag > 60:
+        delay = _delay(ch)
+        if lag is not None and lag - delay > 60:
+            detail = f"Seconds_Behind_Source = {lag}."
+            if delay:
+                detail += (
+                    f" SQL_Delay = {delay:g}s is intentional, so {lag - delay:g}s behind beyond it."
+                )
             out.append(
                 make_finding(
                     "replication_lag",
-                    "critical" if lag > 600 else "warning",
+                    "critical" if lag - delay > 600 else "warning",
                     "replication",
                     f"Replication lag on {label}",
-                    f"Seconds_Behind_Source = {lag}.",
+                    detail,
                     "Look for long transactions on the source, single-threaded apply and slow "
                     "disks on the replica.",
                 )
@@ -506,7 +560,11 @@ def _replication_findings(
                         "Fix the error shown; do not skip transactions without checking drift.",
                     )
                 )
-    out += _applier_findings(rep.get("appliers"))
+    delays = {
+        ch.get("Channel_Name") or ch.get("Connection_name") or "": _delay(ch)
+        for ch in replica.get("channels") or []
+    }
+    out += _applier_findings(rep.get("appliers"), delays)
     out += _errant_gtid_findings(rep.get("gtid"))
     return out
 
@@ -662,36 +720,69 @@ def semi_sync_findings(semi: Any) -> list[Finding]:
 
 
 def _errant_gtid_findings(gtid: Any) -> list[Finding]:
-    """Warning per errant GTID source on a replica; advice is text only, nothing is executed."""
-    if not isinstance(gtid, dict) or not gtid.get("applicable") or not gtid.get("errant"):
+    """A finding per possibly errant GTID source; advice is text only, nothing is executed.
+
+    Only writes under this server's own uuid or server_id are a warning. The rest cannot be
+    told apart from a former source's history on the replica alone, so it is info.
+    """
+    if not isinstance(gtid, dict) or not gtid.get("applicable"):
         return []
     out: list[Finding] = []
-    for e in gtid["errant"]:
+    entries = [(e, False) for e in gtid.get("errant") or []]
+    entries += [(e, True) for e in gtid.get("unverified") or []]
+    for e, unverified in entries:
+        severity, title = "warning", "Errant GTIDs on this replica"
         if "uuid" in e:  # MySQL
-            why = _ERRANT_WHY.get(e.get("reason"), "do not come from a source")
-            who = f"uuid {e['uuid']}"
-            detail = (
-                f"{e['count']} transaction(s) under {who} (intervals {e.get('intervals')}) are "
-                f"in gtid_executed but {why}."
-            )
+            who = f"uuid {e['uuid']}" + (f" tag {e['tag']}" if e.get("tag") else "")
+            found = f"{e['count']} transaction(s) under {who} (intervals {e.get('intervals')})"
+            if e.get("reason") == "own_server_uuid":
+                title = "Transactions under this replica's own uuid (verify against the source)"
+                detail = (
+                    f"{found} are in gtid_executed and {_ERRANT_WHY['own_server_uuid']}. This is "
+                    "expected if it was once a primary; otherwise they are errant."
+                )
+            else:
+                severity, title = "info", "Unverified GTIDs on this replica"
+                detail = (
+                    f"{found} are in gtid_executed but {_ERRANT_WHY['unknown_source_uuid']}. "
+                    "This is normal after a failover or a relay log purge."
+                )
         else:  # MariaDB
             who = f"domain {e.get('domain_id')} server_id {e.get('server_id')}"
-            detail = (
-                f"gtid_binlog_pos reaches sequence {e.get('last_seq')} for {who}, written by "
-                "this server itself, and gtid_slave_pos does not account for it."
-            )
+            if unverified:
+                severity, title = "info", "Unverified GTIDs on this replica"
+                detail = (
+                    f"gtid_binlog_state reaches sequence {e.get('last_seq')} for {who}: local "
+                    "writes, or history from when this server was a primary."
+                )
+            else:
+                where = (
+                    "gtid_binlog_state"
+                    if e.get("reason") == "own_server_id_in_gtid_binlog_state"
+                    else "gtid_binlog_pos"
+                )
+                detail = (
+                    f"{where} reaches sequence {e.get('last_seq')} for {who}, written by "
+                    "this server itself, and gtid_slave_pos does not account for it."
+                )
+        check = (
+            "Run SELECT GTID_SUBTRACT('<replica gtid_executed>', @@GLOBAL.gtid_executed) on "
+            "the source and act only if the result is not empty."
+            if "uuid" in e
+            else "Check on the source that it has these sequences in gtid_binlog_state or its "
+            "binary log, and act only if it does not."
+        )
         out.append(
             make_finding(
                 "errant_gtid",
-                "warning",
+                severity,
                 "replication",
-                f"Errant GTIDs on this replica: {who}",
+                f"{title}: {who}",
                 detail,
-                "Writes reached this replica directly. If it must stay a replica, inject empty "
-                "transactions with these GTIDs on the source (SET GTID_NEXT, BEGIN, COMMIT) or "
-                "rebuild the replica from a fresh backup; otherwise a failover to it loses or "
-                "conflicts with data. Verify first with GTID_SUBTRACT on the source. This server "
-                "executes nothing.",
+                f"{check} In that case, if it must stay a replica, inject empty transactions "
+                "with these GTIDs on the source (SET GTID_NEXT, BEGIN, COMMIT) or rebuild the "
+                "replica from a fresh backup; otherwise a failover to it loses or conflicts "
+                "with data. This server executes nothing.",
             )
         )
     return out
@@ -703,7 +794,7 @@ _ERRANT_WHY = {
 }
 
 
-def _applier_findings(appliers: Any) -> list[Finding]:
+def _applier_findings(appliers: Any, delays: dict[str, float] | None = None) -> list[Finding]:
     out: list[Finding] = []
     if not isinstance(appliers, dict) or _unavailable_reason(appliers):
         return out
@@ -730,15 +821,17 @@ def _applier_findings(appliers: Any) -> list[Finding]:
         behind = bool(ch.get("applying")) or bool(
             (ch.get("connection") or {}).get("queued_gtid_set")
         )
-        if lag is not None and lag > 60 and behind:
+        delay = (delays or {}).get(name, 0.0)
+        if lag is not None and lag - delay > 60 and behind:
+            note = f" SQL_Delay = {delay:g}s of it is intentional." if delay else ""
             out.append(
                 make_finding(
                     "replication_applier_lag",
-                    "critical" if lag > 600 else "warning",
+                    "critical" if lag - delay > 600 else "warning",
                     "replication",
                     f"Applier lag on {label}",
                     f"The last applied transaction took {lag:.0f}s from original commit to end of "
-                    "apply and the channel still has transactions queued or in progress.",
+                    "apply and the channel still has transactions queued or in progress." + note,
                     "Check worker parallelism (replica_parallel_workers), large transactions on "
                     "the source and replica disk speed.",
                 )
@@ -891,6 +984,9 @@ def _retention_seconds(variables: dict[str, Any]) -> float | None:
     days = _to_float(variables.get("expire_logs_days"))
     if seconds is None and days is None:
         return None
+    switch = variables.get("binlog_expire_logs_auto_purge")
+    if switch is not None and not _is_on(switch):
+        return 0.0
     return seconds if seconds else (days or 0.0) * 86400
 
 
@@ -959,7 +1055,9 @@ def binlog_findings(rep: dict[str, Any], platform: dict[str, Any] | None = None)
             )
         )
     replicas = (rep.get("connected_replicas") or {}).get("replicas")
-    retention = _retention_seconds(variables)
+    # RDS and Aurora purge by 'binlog retention hours', which the expiry variables do not reflect
+    blind = platform is not None and platform.get("name") in ("rds", "aurora")
+    retention = None if blind else _retention_seconds(variables)
     channels = ((rep.get("replica") or {}).get("channels")) or []
     lags = [v for c in channels if isinstance(c, dict) and (v := _to_float(c.get("lag_seconds")))]
     if replicas and retention and lags and retention < 2 * max(lags):

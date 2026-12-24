@@ -9,6 +9,7 @@ from .core import (
     _tool,
     mcp,
 )
+from .fleet import _audited
 
 
 @_tool
@@ -17,7 +18,8 @@ def explain_finding(code: str) -> dict[str, Any]:
     category, what it means, how to verify it and a text-only remediation. Takes no target and
     never touches a database. An unknown code returns found false with the closest codes. The
     full list is the resource mysqlops://findings."""
-    return catalog.explain(code)
+    with _audited("explain_finding"):
+        return catalog.explain(code)
 
 
 @mcp.resource("mysqlops://findings", mime_type="application/json")

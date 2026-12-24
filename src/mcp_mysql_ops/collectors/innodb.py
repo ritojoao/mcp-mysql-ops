@@ -98,7 +98,9 @@ ORDER BY wait_seconds DESC
 LIMIT %s
 """
 
-_MDL_WAITS = f"""
+
+def _mdl_sql(where: str = "") -> str:
+    return f"""
 SELECT ml.OBJECT_SCHEMA AS object_schema, ml.OBJECT_NAME AS object_name,
        ml.LOCK_TYPE AS lock_type, ml.LOCK_DURATION AS lock_duration,
        ml.LOCK_STATUS AS lock_status, t.PROCESSLIST_ID AS pid,
@@ -108,10 +110,14 @@ JOIN performance_schema.threads t ON t.THREAD_ID = ml.OWNER_THREAD_ID
 WHERE ml.OBJECT_TYPE = 'TABLE'
   AND EXISTS (SELECT 1 FROM performance_schema.metadata_locks p
               WHERE p.OBJECT_TYPE = 'TABLE' AND p.LOCK_STATUS = 'PENDING'
-                AND p.OBJECT_SCHEMA = ml.OBJECT_SCHEMA AND p.OBJECT_NAME = ml.OBJECT_NAME)
-ORDER BY ml.OBJECT_SCHEMA, ml.OBJECT_NAME, ml.LOCK_STATUS, t.PROCESSLIST_TIME DESC
+                AND p.OBJECT_SCHEMA = ml.OBJECT_SCHEMA AND p.OBJECT_NAME = ml.OBJECT_NAME){where}
+ORDER BY (ml.LOCK_STATUS <> 'PENDING'), ml.OBJECT_SCHEMA, ml.OBJECT_NAME, t.PROCESSLIST_TIME DESC
 LIMIT %s
 """
+
+
+_MDL_WAITS = _mdl_sql()
+_MDL_HOLDERS = _mdl_sql(" AND ml.LOCK_STATUS <> 'PENDING'")
 
 
 def _blocking_tree(s: Session, row_waits: Any) -> dict[str, Any]:
@@ -147,6 +153,28 @@ def _blocking_tree(s: Session, row_waits: Any) -> dict[str, Any]:
     return advisor.build_blocking_tree(row_waits, sessions)
 
 
+def _split_lock_tables(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """INNODB_LOCKS.lock_table is `` `db`.`table` `` (maybe with a partition comment): split it
+    into object_schema and object_name, as performance_schema.data_locks returns them."""
+    for row in rows:
+        parts = _ident_parts(str(row.get("object_name") or ""))
+        if len(parts) >= 2:
+            row["object_schema"], row["object_name"] = parts[0], parts[1]
+    return rows
+
+
+def _mdl_rows(s: Session, limit: int) -> list[dict[str, Any]]:
+    """Metadata lock rows, PENDING first. When they fill the limit, holders keep up to half of
+    it (more if few requests are pending), so neither side hides the other."""
+    rows = s.all(_MDL_WAITS, [limit])
+    if len(rows) < limit:
+        return rows
+    pending = [r for r in rows if r.get("lock_status") == "PENDING"]
+    holders = s.all(_MDL_HOLDERS, [limit])
+    kept = holders[: max(limit - len(pending), limit // 2)]
+    return pending[: limit - len(kept)] + kept
+
+
 def lock_waits(s: Session, limit: int = 50) -> dict[str, Any]:
     limit = clamp(limit, 1, 1000)
     source = s.info.lock_waits_source
@@ -154,6 +182,8 @@ def lock_waits(s: Session, limit: int = 50) -> dict[str, Any]:
     row_waits: Any
     try:
         row_waits = _rd_rows(s, s.all(sql, [limit]), "waiting_query", "blocking_query")
+        if source != "performance_schema":
+            row_waits = _split_lock_tables(row_waits)
     except pymysql.err.MySQLError as exc:
         row_waits = _unavailable(f"{source} lock views not readable: {exc.args[-1]}")
 
@@ -162,7 +192,7 @@ def lock_waits(s: Session, limit: int = 50) -> dict[str, Any]:
         mdl = _unavailable("performance_schema is OFF")
     else:
         try:
-            mdl = _rd_rows(s, s.all(_MDL_WAITS, [limit]), "query")
+            mdl = _rd_rows(s, _mdl_rows(s, limit), "query")
         except pymysql.err.MySQLError as exc:
             mdl = _unavailable(f"metadata_locks not readable: {exc.args[-1]}")
         else:
@@ -178,6 +208,7 @@ def lock_waits(s: Session, limit: int = 50) -> dict[str, Any]:
         "row_lock_waits": row_waits,
         "blocking_tree": _blocking_tree(s, row_waits),
         "metadata_lock_waits": mdl,
+        "truncated": any(isinstance(r, list) and len(r) >= limit for r in (row_waits, mdl)),
     }
 
 
@@ -223,9 +254,141 @@ def _history_list_length(s: Session) -> int | None:
     return int(m.group(1)) if m else None
 
 
+# Sections that print statement text and record dumps.
+_SQL_SECTIONS = ("LATEST FOREIGN KEY ERROR", "LATEST DETECTED DEADLOCK", "TRANSACTIONS")
+_EVENT_SECTIONS = ("LATEST DETECTED DEADLOCK", "LATEST FOREIGN KEY ERROR")
+_STATUS_STATEMENT = "[redacted: statement text and record data]"
+
+# Under redaction only lines that fully match one of these leave the server.
+_IDENT = r"(?:`(?:[^`]|``)*`)"
+_INDEX = rf"(?:{_IDENT}|[\w$]+)"
+_TABLE = rf"{_IDENT}(?:\.{_IDENT})?(?: /\* (?:Sub)?[Pp]artition {_IDENT} \*/)?"
+_TRX_ID = r"(?:\d+|\(0x[0-9a-f]+\))"
+_WHEN = r"(?:\d{4}-\d\d-\d\d|\d{6}) +\d{1,2}:\d\d:\d\d(?: (?:0x)?[0-9a-f]+)?"
+_STRUCTS = (
+    r"(?:(?:LOCK WAIT|ROLLING BACK|COMMITTING) )?\d+ lock struct\(s\), heap size \d+"
+    r"(?:, \d+ row lock\(s\))?(?:, undo log entries \d+)?"
+)
+_STATUS_SAFE = tuple(
+    re.compile(p)
+    for p in (
+        r"",
+        r"-+",
+        "|".join(_SQL_SECTIONS),
+        _WHEN,
+        _WHEN + r" Transaction:",
+        r"Trx id counter \d+",
+        r"Purge done for trx's n:o < \d+ undo n:o < \d+(?: state: [a-z ]+)?",
+        r"History list length \d+",
+        r"Total number of lock structs in row lock hash table \d+",
+        r"LIST OF TRANSACTIONS FOR (?:EACH|THE) SESSION:?",
+        rf"(?:---)?TRANSACTION {_TRX_ID}, (?:not started|(?:ACTIVE )?(?:\(PREPARED\) )?\d+ sec)"
+        r"[A-Za-z ()/_-]*",
+        r"(?:mysql|mariadb) tables in use \d+, locked \d+",
+        _STRUCTS,
+        r"Trx read view will not see trx with id >?=? ?\d+, sees <?=? ?\d+",
+        r"------- TRX HAS BEEN WAITING \d+ (?:SEC|us) FOR THIS LOCK TO BE GRANTED:",
+        r"\*\*\* (?:\(\d+\) )?(?:TRANSACTION:|HOLDS THE LOCK\(S\):"
+        r"|WAITING FOR THIS LOCK TO BE GRANTED:)",
+        r"\*\*\* CONFLICTING WITH:",
+        r"\*\*\* WE ROLL BACK TRANSACTION \(\d+\)",
+        rf"RECORD LOCKS space id \d+ page no \d+ n bits \d+ index (?:{_IDENT}|[\w$]+) "
+        rf"of table {_TABLE} "
+        rf"trx id {_TRX_ID} lock[_ ]mode [\w-]+[a-z ]*",
+        rf"TABLE LOCK table {_TABLE} trx id {_TRX_ID} lock mode [\w-]+[a-z ]*",
+        rf"Foreign key constraint fails for table {_TABLE}:",
+        rf",? *CONSTRAINT {_IDENT} FOREIGN KEY \({_IDENT}(?:, {_IDENT})*\) REFERENCES {_TABLE} "
+        rf"\({_IDENT}(?:, {_IDENT})*\)(?: ON (?:DELETE|UPDATE) (?:CASCADE|RESTRICT|SET NULL"
+        r"|NO ACTION))*"
+        rf"(?: in parent table, in index {_INDEX} tuple:)?",  # MariaDB joins these
+        rf"Trying to (?:add|insert)(?: to| in)? child table, in index {_INDEX} tuple:",
+        rf"Trying to (?:delete or update|update or delete|delete|update) (?:in )?parent table, "
+        rf"in index {_INDEX} tuple:",
+        rf"But in parent table {_TABLE}, in index {_INDEX},",
+        rf"But in child table {_TABLE}, in index {_INDEX}, (?:there is a record:|the record is "
+        r"not available)",
+        r"the closest match we can find is record:",
+    )
+)
+_STATUS_THREAD = re.compile(
+    r"((?:MySQL|MariaDB) thread id \d+, OS thread handle (?:0x)?[0-9a-f]+, query id \d+)\b.*"
+)
+_STATUS_HEAP = re.compile(r"(Record lock, heap no \d+)\b.*")
+# Lines that end the statement text following a thread line. A plain dash line does not: the
+# statement may imitate section headers.
+_STATEMENT_END = re.compile(
+    r"---TRANSACTION |------- TRX HAS BEEN |Trx read view |TABLE LOCK |RECORD LOCKS "
+    r"|Foreign key constraint |\*\*\* (?:\(\d|WE ROLL|CONFLICTING|WAITING FOR THIS LOCK)"
+)
+
+
+def _status_header(lines: list[str], i: int) -> bool:
+    return 0 < i < len(lines) - 1 and all(_DASHES.match(lines[j].strip()) for j in (i - 1, i + 1))
+
+
+def redact_innodb_status(text: str) -> str:
+    """SHOW ENGINE INNODB STATUS without statement text or record data (pure).
+
+    From the first section that can carry them up to the last FILE I/O header (statement text
+    may imitate headers), only allow-listed lines are kept; the rest is dropped.
+    """
+    lines = text.splitlines()
+    start = next(
+        (
+            i - 1
+            for i, ln in enumerate(lines)
+            if ln.strip() in _SQL_SECTIONS and _status_header(lines, i)
+        ),
+        None,
+    )
+    if start is None:
+        # no recognised layout: keep nothing that could be statement text
+        start = 0 if any(_STATUS_THREAD.match(ln) for ln in lines) else len(lines)
+    end = next(
+        (
+            i - 1
+            for i in range(len(lines) - 1, start, -1)
+            if lines[i].strip() == "FILE I/O" and _status_header(lines, i)
+        ),
+        len(lines),
+    )
+    # the server's own DEADLOCK and TRANSACTIONS headers also end a statement
+    headers = {
+        i - 1
+        for i, ln in enumerate(lines)
+        if _status_header(lines, i)
+        and (
+            ln.strip() == "LATEST DETECTED DEADLOCK"
+            or (
+                ln.strip() == "TRANSACTIONS"
+                and any(x.startswith("Trx id counter ") for x in lines[i + 2 : i + 3])
+            )
+        )
+    }
+    out = lines[:start]
+    statement = False
+    for i in range(start, end):
+        line = lines[i].rstrip()
+        if statement:
+            if i not in headers and not _STATEMENT_END.match(line):
+                continue
+            statement = False
+        thread, heap = _STATUS_THREAD.fullmatch(line), _STATUS_HEAP.fullmatch(line)
+        if thread:
+            out += [thread.group(1), _STATUS_STATEMENT]
+            statement = True
+        elif heap:
+            out.append(heap.group(1))
+        elif any(p.fullmatch(line.strip()) for p in _STATUS_SAFE):
+            out.append(line)
+    return "\n".join(out + lines[end:])
+
+
 def innodb_status(s: Session, sections: list[str] | None = None) -> dict[str, Any]:
     row = s.one("SHOW ENGINE INNODB STATUS")
     text = (row or {}).get("Status", "") or ""
+    if getattr(s, "redact_sql", True):
+        text = redact_innodb_status(text)
     parsed = parse_innodb_status(text)
     hll = re.search(r"History list length (\d+)", text)
     result: dict[str, Any] = {
@@ -237,6 +400,12 @@ def innodb_status(s: Session, sections: list[str] | None = None) -> dict[str, An
     if sections:
         wanted = {w.strip().upper() for w in sections}
         result["sections"] = {k: v for k, v in parsed.items() if k.upper() in wanted}
+        missing = wanted - {k.upper() for k in parsed}
+        if absent := sorted(missing.intersection(_EVENT_SECTIONS)):
+            result["sections_not_present"] = absent  # the server has logged no such event
+        if unknown := sorted(missing.difference(_EVENT_SECTIONS)):
+            result["unknown_sections"] = unknown
+            result["note"] = "unknown section names; use the names listed in sections_available"
     else:
         result["sections"] = parsed
     return result
@@ -304,17 +473,22 @@ _DL_THREAD = re.compile(
 )
 _DL_REC_LOCK = re.compile(
     r"^RECORD LOCKS space id (\d+) page no (\d+) n bits (\d+) index (.+?) of table (.+?) "
-    r"trx id (\d+) lock_mode (\w+)(?: locks (rec but not gap|gap before rec))?"
+    r"trx id (\d+) lock[_ ]mode ([\w-]+)(?: locks (rec but not gap|gap before rec))?"
     r"( insert intention)?( waiting)?\s*$"
 )
-_DL_TABLE_LOCK = re.compile(r"^TABLE LOCK table (.+?) trx id (\d+) lock mode (\w+)( waiting)?\s*$")
+_DL_TABLE_LOCK = re.compile(
+    r"^TABLE LOCK table (.+?) trx id (\d+) lock mode ([\w-]+)( waiting)?\s*$"
+)
 _DL_HEAP = re.compile(r"^Record lock, heap no (\d+)")
 _IPV4 = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
 
+def _ident_parts(name: str) -> list[str]:
+    return [p.replace("``", "`") for p in re.findall(r"`((?:[^`]|``)*)`", name)]
+
+
 def _unquote_ident(name: str) -> str:
-    parts = re.findall(r"`((?:[^`]|``)*)`", name)
-    return ".".join(p.replace("``", "`") for p in parts) if parts else name
+    return ".".join(_ident_parts(name)) or name
 
 
 def _parse_lock_line(line: str) -> dict[str, Any] | None:
@@ -515,6 +689,9 @@ def parse_deadlock(text: str | None) -> dict[str, Any]:
             elif mode == "conflict":
                 conflicts.append(lock)
             continue
+        if stripped.startswith(("RECORD LOCKS", "TABLE LOCK")):
+            pending = None  # unrecognised lock line: its records belong to no parsed lock
+            continue
         if pending is not None and stripped:
             rec = (pending["record"] or "") + stripped + "\n"
             pending["record"] = rec[:DEADLOCK_RECORD_MAX]
@@ -678,6 +855,7 @@ _INNODB_STATUS_NAMES = (
     "Com_xa_rollback",
 )
 _INNODB_VARIABLE_NAMES = (
+    "performance_schema",
     "innodb_temp_data_file_path",
     "innodb_buffer_pool_size",
     "innodb_max_dirty_pages_pct",
@@ -772,7 +950,7 @@ TX_INSTRUMENTATION_HINT = (
     "'events_transactions_current'); (run by the operator, never by this server)"
 )
 _XA_PREPARED_ENGINE = re.compile(
-    r"---TRANSACTION\s+\S+,\s+(?:ACTIVE\s+)?\(?PREPARED\)?(?:\s+(\d+)\s+sec)?", re.I
+    r"^---TRANSACTION\s+\S+,\s+(?:ACTIVE\s+)?\(?PREPARED\)?(?:\s+(\d+)\s+sec)?", re.I | re.M
 )
 
 
@@ -807,7 +985,7 @@ def _tx_prepared_from_engine(engine: Any) -> dict[str, Any] | None:
 
 
 def transaction_health(
-    s: Session, status: dict[str, Any] | None, engine: Any = None
+    s: Session, status: dict[str, Any] | None, engine: Any = None, perf_schema: Any = None
 ) -> dict[str, Any]:
     """Commit and rollback totals, read-write against read-only transactions, prepared XA.
 
@@ -849,7 +1027,14 @@ def transaction_health(
         return out
     row = rows[0] if rows else {}
     seen = int(_num(row.get("total")))
-    if seen == 0:
+    if seen == 0 and str(perf_schema).upper() in ("0", "OFF"):
+        out["instrumentation"] = {
+            "available": False,
+            "reason": "performance_schema is OFF",
+            "setting_needed": "set performance_schema=ON in the server configuration and "
+            "restart (done by the operator)",
+        }
+    elif seen == 0:
         out["instrumentation"] = {
             "available": False,
             "reason": "no transactions were counted; the transaction instrument looks disabled",
@@ -881,6 +1066,10 @@ def transaction_health(
             "count": len(cur),
             "oldest_seconds": max(ages) if ages else None,
         }
+        # a branch whose session disconnected has no row here; the engine status still lists it
+        if prepared_fallback and prepared_fallback["count"] > len(cur):
+            oldest = [*ages, prepared_fallback["oldest_seconds"] or 0]
+            out["xa_prepared"] = {**prepared_fallback, "oldest_seconds": max(oldest)}
     except pymysql.err.MySQLError as exc:
         out["xa_prepared"] = prepared_fallback or {
             "available": False,
@@ -895,10 +1084,13 @@ TEMP_TABLESPACE_LIMIT = 20
 def temp_tablespace(s: Session, variables: dict[str, Any]) -> dict[str, Any]:
     """Size of ibtmp1 and of the session temporary tablespace pool; fail-soft.
 
-    MariaDB has no InnoDB temporary tablespace file, so it reports unavailable with a reason.
+    On MariaDB the size is not read: it reports unavailable with a reason and the file path.
     The session pool exists from MySQL 8.0.13 only."""
     if s.info.is_mariadb:
-        return _unavailable("MariaDB has no InnoDB temporary tablespace file")
+        return {
+            **_unavailable("the size of the temporary tablespace file is not read on MariaDB"),
+            "file_path": variables.get("innodb_temp_data_file_path"),
+        }
     out: dict[str, Any] = {
         "available": True,
         "file_path": variables.get("innodb_temp_data_file_path"),
@@ -977,7 +1169,9 @@ def innodb_metrics(
     result = summarize_innodb(status, variables, engine, metrics)
     result["flavor"] = s.info.flavor
     try:
-        result["transactions"] = transaction_health(s, status, engine)
+        result["transactions"] = transaction_health(
+            s, status, engine, variables.get("performance_schema")
+        )
     except pymysql.err.MySQLError as exc:
         errors["transactions"] = str(exc.args[-1]) if exc.args else str(exc)
     result["temp_tablespace"] = temp_tablespace(s, variables)

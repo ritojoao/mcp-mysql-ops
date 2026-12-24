@@ -156,7 +156,7 @@ def _operation_entry(operation: str, info: ServerInfo) -> dict[str, Any]:
             ],
         )
     if operation == "add_index":
-        return _entry(
+        out = _entry(
             "INPLACE",
             "NONE",
             False,
@@ -168,6 +168,8 @@ def _operation_entry(operation: str, info: ServerInfo) -> dict[str, Any]:
                 "overflow it (innodb_online_alter_log_max_size).",
             ],
         )
+        out["scans_table"] = True
+        return out
     if operation == "drop_index":
         return _entry(
             "INPLACE",
@@ -180,7 +182,7 @@ def _operation_entry(operation: str, info: ServerInfo) -> dict[str, Any]:
             ],
         )
     if operation == "add_fk":
-        return _entry(
+        out = _entry(
             "INPLACE",
             "NONE",
             False,
@@ -192,6 +194,8 @@ def _operation_entry(operation: str, info: ServerInfo) -> dict[str, Any]:
                 "Referencing and referenced columns need matching types and an index.",
             ],
         )
+        out["scans_table"] = True
+        return out
     if operation == "change_charset":
         return _entry(
             "COPY",
@@ -273,6 +277,8 @@ def advise_operation(
             "describe InnoDB only.",
         )
         out["caveats"].append("Writes are blocked for the whole copy on this engine.")
+    if out["algorithm"] == "INSTANT" and not info.is_mariadb:
+        out["lock"] = "DEFAULT"  # MySQL rejects LOCK=NONE with INSTANT (error 1221)
     return out
 
 
@@ -296,7 +302,7 @@ def assess_risks(
     """Rebuild, replica-lag and metadata-lock-queue risk for the chosen algorithm."""
     tier = size_tier(total_bytes)
     instant = entry["algorithm"] == "INSTANT"
-    long_running = entry["rebuild"] or entry["algorithm"] == "COPY"
+    long_running = entry["rebuild"] or entry["algorithm"] == "COPY" or entry.get("scans_table")
     fmt = (binlog_format or "unknown").upper()
     if not entry["rebuild"]:
         rebuild_level = "none"
@@ -344,12 +350,16 @@ def assess_risks(
 
 def advice_lines(entry: dict[str, Any], risks: dict[str, Any]) -> list[str]:
     """Plain-text steps; none of them is a DDL statement."""
+    clause = f"ALGORITHM={entry['algorithm']}"
+    if entry["lock"] == "DEFAULT":
+        clause += " (omit LOCK)"
+    else:
+        clause += f", LOCK={entry['lock']}"
     lines = [
-        f"Best option here: ALGORITHM={entry['algorithm']}, LOCK={entry['lock']}. Name both in "
-        "the statement so the server refuses, instead of silently copying, when it cannot "
-        "honor them.",
-        "Check with ALGORITHM=INSTANT, LOCK=NONE on a replica or a restored copy first: an "
-        "error means this server needs a heavier algorithm.",
+        f"Best option here: {clause}. Spell it out in the statement so the server refuses, "
+        "instead of silently copying, when it cannot honor it.",
+        f"Check with {clause} on a replica or a restored copy first: an error means this "
+        "server needs a heavier algorithm or lock.",
         "Use a short lock_wait_timeout in the session that runs it, and watch long_transactions "
         "and ddl_progress before and during the change.",
     ]

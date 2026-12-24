@@ -92,7 +92,7 @@ def top_queries(
     if not has_q:
         result["quantiles_note"] = QUANTILES_NOTE
     if store_key is not None:
-        digest_baseline.attach(result, f"{store_key}:top_queries:{order_by}", rows)
+        digest_baseline.attach(result, f"{store_key}:top_queries:{order_by}:{schema or '*'}", rows)
     return result
 
 
@@ -490,8 +490,8 @@ def is_explainable(sql: str | None, max_len: int | None = None) -> tuple[bool, s
     """Safety gate for explain_digest. Returns (ok, reason). Pure.
 
     Accepts one complete SELECT (or WITH ... SELECT) and nothing that writes, locks or
-    exports. ``max_len`` is the smallest of the performance_schema text limits; a sample that
-    reaches it was cut off.
+    exports. ``max_len`` is the performance_schema limit on captured statement text; a sample
+    that reaches it was cut off.
     """
     if not sql or not sql.strip():
         return False, "empty statement text"
@@ -600,16 +600,21 @@ def _find_digest_sample(s: Session, digest: str) -> tuple[str | None, str, str] 
     return None
 
 
-def _redact_plan(node: Any) -> Any:
-    """EXPLAIN JSON copy whose condition strings (they embed constants) are redacted."""
+# MariaDB prints expressions in sort_key and expression, MySQL lists of them in the others
+_PLAN_EXPRESSION_KEYS = frozenset({"sort_key", "expression", "filesort_key", "partitioning_key"})
+
+
+def _redact_plan(node: Any, expression: bool = False) -> Any:
+    """EXPLAIN JSON copy whose condition and expression strings (they embed constants) are
+    redacted, alone or inside a list."""
     if isinstance(node, dict):
         return {
-            k: redact_sql(v) if isinstance(v, str) and "condition" in k else _redact_plan(v)
+            k: _redact_plan(v, "condition" in k or k in _PLAN_EXPRESSION_KEYS)
             for k, v in node.items()
         }
     if isinstance(node, list):
-        return [_redact_plan(v) for v in node]
-    return node
+        return [_redact_plan(v, expression) for v in node]
+    return redact_sql(node) if expression and isinstance(node, str) else node
 
 
 def explain_digest(s: Session, digest: str) -> dict[str, Any]:
@@ -639,8 +644,16 @@ def explain_digest(s: Session, digest: str) -> dict[str, Any]:
             "performance_schema_max_digest_length",
         ]
     )
+    # SQL_TEXT is cut at max_sql_text_length; the digest lengths bound DIGEST_TEXT only and are
+    # the fallback for a server that does not expose it.
+    text_limit = int(_num(limits.pop("performance_schema_max_sql_text_length", None)))
     positive = [int(_num(v)) for v in limits.values() if _num(v) > 0]
-    ok, reason = is_explainable(sample, min(positive) if positive else 1024)
+    ok, reason = is_explainable(sample, text_limit or (min(positive) if positive else 1024))
+    if text_limit and reason.startswith("sample text is truncated"):
+        reason += (
+            "; raise performance_schema_max_sql_text_length (needs a server restart) and run "
+            "the statement again"
+        )
     base = {"digest": digest, "schema": schema, "sample_redacted": redacted}
     if not ok:
         return {
@@ -854,10 +867,11 @@ def digest_detail(s: Session, digest: str) -> dict[str, Any]:
     else:
         try:
             buckets = s.all(
-                """SELECT BUCKET_NUMBER AS bucket, BUCKET_TIMER_HIGH AS timer_high_ps,
-                          COUNT_BUCKET AS count
+                """SELECT BUCKET_NUMBER AS bucket, MAX(BUCKET_TIMER_HIGH) AS timer_high_ps,
+                          SUM(COUNT_BUCKET) AS count
                    FROM performance_schema.events_statements_histogram_by_digest
                    WHERE DIGEST = %s
+                   GROUP BY BUCKET_NUMBER
                    ORDER BY BUCKET_NUMBER
                    LIMIT %s""",
                 [digest, HISTOGRAM_BUCKETS_MAX],
@@ -899,7 +913,8 @@ def digest_detail(s: Session, digest: str) -> dict[str, Any]:
             "source": source,
         }
 
-    result["findings"] = advisor.review_digests(rows, 20)
+    # the rows are one digest, so its share of "total" statement time would mean nothing
+    result["findings"] = advisor.review_digests(rows, 20, share_rules=False)
     result["explain"] = pointer
     result["skipped_checks"] = skipped
     return result
@@ -913,14 +928,27 @@ INDEX_ADVICE_MAX = 25
 
 
 def _table_indexes(s: Session, schema: str, table: str) -> dict[str, dict[str, Any]]:
+    # an index the optimizer is told not to use: column, value that says so, name of the state
+    flag: tuple[str, str, str] | None = None
+    if s.info.is_mariadb:
+        if s.info.at_least(10, 6, 0):
+            flag = ("IGNORED", "YES", "IGNORED")
+    elif s.info.at_least(8, 0, 0):
+        flag = ("IS_VISIBLE", "NO", "INVISIBLE")
     rows = s.all(
-        """SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME,
-                  SUB_PART, NULLABLE, INDEX_TYPE
-           FROM information_schema.STATISTICS
-           WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s""",
+        f"""SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME,
+                   SUB_PART, NULLABLE, INDEX_TYPE{f", {flag[0]}" if flag else ""}
+            FROM information_schema.STATISTICS
+            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s""",
         [schema, table],
     )
-    return advisor._index_groups(rows).get((schema, table), {})
+    indexes = advisor._index_groups(rows).get((schema, table), {})
+    if flag:
+        column, value, state = flag
+        for r in rows:
+            if str(r.get(column) or "").upper() == value:
+                indexes[r["INDEX_NAME"]]["disabled"] = state
+    return indexes
 
 
 def _histogram_cache(

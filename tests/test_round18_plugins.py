@@ -35,11 +35,12 @@ def probe(have):
     return answer
 
 
-def session(info, plugins, components=None, superusers=0, user_error=None, user_cols=()):
+def session(info, plugins, components=None, superusers=0, user_error=None, user_cols=(), locked=0):
     responses = [
         (r"information_schema\.PLUGINS", plugins),
         (r"mysql\.component", components if components is not None else []),
         (r"LIMIT 0", probe(user_cols)),
+        (r"FROM mysql\.global_priv", [{"n": locked}]),
         (
             r"FROM mysql\.user",
             user_error or [{"n": superusers}],

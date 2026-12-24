@@ -395,9 +395,9 @@ RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "warning",
         "performance",
         "Optimizer strategies that are on by default are switched off",
-        "optimizer_switch has index_merge, mrr or hash_join (MariaDB: index_merge, "
-        "index_condition_pushdown or rowid_filter) set to off although they default to on, so "
-        "queries lose access paths.",
+        "optimizer_switch has index_merge, mrr, block_nested_loop (8.0.20+) or hash_join (8.0.18 "
+        "only) (MariaDB: index_merge, index_condition_pushdown or rowid_filter) set to off "
+        "although they default to on, so queries lose access paths.",
         "SELECT @@GLOBAL.optimizer_switch.",
         "Restore the default in the configuration file; use SET_VAR or a session setting for "
         "the one query the workaround was for.",
@@ -547,8 +547,9 @@ RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "mysql_native_password is still active on 8.4 (removed in 9.0), or MariaDB still "
         "loads mysql_old_password or the query cache plugin.",
         "SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.PLUGINS.",
-        "Move accounts to caching_sha2_password (MySQL) or ed25519/unix_socket (MariaDB) and "
-        "stop loading the plugin once nothing depends on it.",
+        "For an authentication plugin, move accounts to caching_sha2_password (MySQL) or "
+        "ed25519/unix_socket (MariaDB). Stop loading the plugin once nothing depends on it (for "
+        "the query cache plugin: no monitoring reads information_schema.QUERY_CACHE_INFO).",
     ),
     "plugin_not_active": (
         "warning",

@@ -36,7 +36,12 @@ server version rather than assuming the newest one.
 ## Pull requests
 
 1. Open an issue first for anything bigger than a small fix.
-2. Add or update tests; a new tool needs an entry in `docs/tools.md` and `docs/output-shapes.md`.
+2. Add or update tests. A new tool also needs:
+   - a row in the tool table of `README.md` and of `docs/tools.md`;
+   - an entry in `CAPS` (`tests/test_output_bounds.py`) if it takes a row limit, else a reason in `UNBOUNDED_OK`
+     (`tests/test_tool_contract.py`);
+   - a regenerated `docs/output-shapes.md`: run `uv run python -I scripts/gen_output_shapes.py`. Do not edit that
+     file by hand.
 3. Add a line under `[Unreleased]` in `CHANGELOG.md`.
 4. Keep commits focused and the message in the imperative (`fix: ...`, `feat: ...`, `docs: ...`).
 

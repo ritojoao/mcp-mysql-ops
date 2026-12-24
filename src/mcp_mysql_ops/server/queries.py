@@ -152,8 +152,8 @@ def ddl_advice(
     is rebuilt, and three risks: rebuild cost by table size, replica lag (table size and
     binlog_format) and metadata-lock queueing (count of long transactions). Reads only what
     table_detail reads plus binlog_format and long_transactions. It never emits or runs DDL:
-    the answer is advice text, including how to check with ALGORITHM=INSTANT, LOCK=NONE on a
-    replica first. schema and table are bind parameters checked against information_schema.TABLES;
+    the answer is advice text, including how to check the advised clause on a replica first.
+    schema and table are bind parameters checked against information_schema.TABLES;
     an unknown table returns {found: false}. operation selects the change to assess."""
     return run(tools.ddl_advice, target=target, schema=schema, table=table, operation=operation)
 

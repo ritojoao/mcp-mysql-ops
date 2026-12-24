@@ -6,6 +6,100 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- `innodb_status` no longer returns statement text or record data while `MYSQL_REDACT_SQL` is on. It also joined the `sensitive` tool group.
+- Replication errors, `error_log` messages and the raw `Last_Error` columns lose row values and statement text while redaction is on. Error codes, GTID sets, and the names of objects and log files in the usual message forms stay.
+- Binary log events that carry a statement, including MariaDB compressed query events, are redacted.
+- `explain_digest` redacts literals in sort, grouping and partitioning expressions of the plan.
+
+### Added
+
+- `users` returns `schema_privileges` and the flags `write_on_mysql_schema` and `global_write_privileges`. It says when the list of schema grants was cut.
+- `users` returns `require_secure_transport` and `default_password_lifetime`.
+- `backup_readiness` returns `platform`, and `retention.note` when the retention cannot be judged or purge is held back.
+- `connection_summary` takes `limit` (default 50, at most 1000).
+- `variables` takes `limit` (default 200, at most 2000) and returns `truncated` and `total` when it cuts the matches of a pattern.
+- `lock_waits` sets `truncated` when a list reaches `limit`.
+- A runnable lock pile-up demo in `examples/lock-pileup/`.
+
+### Changed
+
+- On RDS and Aurora, `config_review`, `health_check` and `backup_readiness` no longer judge the binary log expiry variables. The rules are listed in `skipped_checks` with the place of the real setting. On Aurora `binlog_disabled` and `backup_no_pitr` are skipped too. Tested with mocked rows only.
+- `MYSQL_FINDINGS_FILE` rejects `nan`, `inf` and warning thresholds above the matching critical threshold.
+- A negative or out-of-range `MYSQL_QUERY_TIMEOUT` or `MYSQL_LOCK_WAIT_TIMEOUT` stops startup.
+- Refusing unauthenticated HTTP exits with code 2, like other configuration errors.
+- `upgrade_check`: `upgrade_deprecated_column_types` lists the affected columns (at most 50) and says when only the first 50 schemas are listed.
+- The package depends on `pymysql[ed25519,rsa]`, so MariaDB accounts that use ed25519 can connect.
+- `scripts/test-docker.sh` no longer runs `docker image prune` on the host. `PRUNE_DANGLING` is gone. The free disk check works on Linux and macOS without `FREE_PATH`.
+
+### Fixed
+
+Accounts:
+
+- `access_check` and `--doctor` report a missing `SELECT` on application schemas, and the documented grants include it.
+- Locked MariaDB accounts, including `mariadb.sys`, are no longer assessed as usable, and `risky_count` leaves out locked accounts and roles.
+- MariaDB accounts can be flagged `remote_without_tls`, and the `mysql_native_password` advice there suggests ed25519.
+- A `bind_address` list with only loopback addresses is no longer treated as network-facing.
+
+Replication and failover:
+
+- Errant GTIDs that cannot be proven local are reported as unverified. In `failover_readiness` they no longer block a promotion: the `errant` check is `skipped` and says how to settle it.
+- MySQL tagged GTIDs are compared as separate sequences, and MariaDB local writes hidden by later replicated events are detected.
+- Delayed replicas and left-over pt-heartbeat rows no longer raise false lag findings.
+- `cluster_status` detects Group Replication on MySQL 5.7.
+- `gtid_executed` bloat is no longer reported on MySQL 8.0.23 and later.
+- `failover_readiness` measures the binary log gap only on the channel that follows this source, reports an Aurora reader or writer, lists replicas above the caps, and names the error code and endpoint of an unreachable target.
+
+Backup and binary log:
+
+- `backup_readiness` and `config_review` no longer assume automatic purge when `binlog_expire_logs_auto_purge` is OFF, or while MariaDB waits for `slave_connections_needed_for_purge` replicas.
+- `backup_readiness` reports `read_only` as true when only `super_read_only` is OFF.
+- `health_check` lists the checks that `backup_readiness` skipped.
+
+Locks and InnoDB:
+
+- `lock_waits` keeps pending metadata lock requests and their holders within `limit`, and returns `object_schema` and `object_name` separately on MariaDB and MySQL 5.7. `row_lock_waits` counts waiting sessions, not wait edges.
+- The deadlock parser reads shared record locks and `AUTO-INC` table locks.
+- Prepared XA branches of disconnected sessions are counted from `SHOW ENGINE INNODB STATUS`.
+- With `performance_schema=OFF`, the transaction advice is a configuration change and restart instead of instrument updates.
+- `innodb_status` reports section names that do not exist or that the server did not print.
+
+Queries and indexes:
+
+- `top_queries` keeps its regression baseline per schema filter.
+- `digest_detail` percentiles include every histogram bucket when a digest runs in two or more schemas, and it no longer reports every digest as the dominant statement.
+- `explain_digest` and `index_advice` use `performance_schema_max_sql_text_length` to detect a cut sample. Findings recommend `explain_digest` only for statements it accepts.
+- `index_advice` no longer counts invisible or ignored indexes as usable, and recognises an index whose equality columns are in another order.
+- Redundant-index advice compares key direction and visibility, and is not given from a capped or timed-out scan.
+- `table_detail` no longer suggests dropping the only index of a foreign key, and reads current `AUTO_INCREMENT` and statistics on MySQL 8.0 and later.
+- `schema_diff` no longer reports integer display widths, MariaDB quoted defaults or `utf8`/`utf8mb3` naming as differences. It reports index direction and visibility.
+- Fragmentation in `schema_review` covers partitioned tables, and a capped partition scan no longer raises a false missing-MAXVALUE warning.
+- `unused_indexes` returns `count` and `truncated`.
+
+DDL and upgrades:
+
+- `ddl_progress` counts sessions waiting behind a DDL when the metadata lock instrument is disabled, and recognises more MariaDB index statements.
+- `ddl_advice` on MySQL reports `lock: DEFAULT` for INSTANT operations, because the server rejects `ALGORITHM=INSTANT, LOCK=NONE`. Replica lag of `add_index` and `add_fk` follows the table size.
+- `upgrade_check` compares MySQL 5.7 variables with the 5.7 defaults, reports `MAXDB`, and corrects the reserved words `INTERSECT`, `ARRAY`, `MEMBER`, `MANUAL` and `PARALLEL`.
+
+Configuration review:
+
+- `encryption_keyring_missing` is no longer hidden by the built-in `daemon_keyring_proxy_plugin`.
+- `insecure_transport_allowed` is evaluated on MariaDB servers that have `require_secure_transport`.
+- `optimizer_flag_disabled` reports `hash_join=off` only on MySQL 8.0.18, and `block_nested_loop=off` from 8.0.20.
+- `thread_cache_min_connections` also applies to `thread_cache_small`, and `plugin_deprecated` gives no account advice for the MariaDB query cache plugin.
+
+Server:
+
+- A connection lost during a tool call fails the call instead of returning a partial report, and `health_check` does not store such a run for `since_last`.
+- `since_last` no longer merges findings whose names differ only by digits, and `fleet_overview` never changes its baselines.
+- TLS handshake failures, unreadable certificate files, lock wait timeouts and errors 1049, 1130, 1820, 1862 and 3159 come with a hint.
+- Trimming a response could loop forever. The hint now names only parameters the tool accepts.
+- The audit log has a line for unexpected exceptions, `explain_finding`, `list_targets`, `fleet_overview`, `config_drift` and `schema_diff`. `--doctor` fails when the log cannot be written.
+- `config_drift` honours finding suppression, and fails with fewer than two configured targets.
+- `client_activity` lists hosts that only have authentication errors.
+
 ## [0.16.3] - 2026-12-23
 
 ### Verified

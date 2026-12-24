@@ -25,7 +25,7 @@ classifiers = [
 requires-python = ">=3.10"
 dependencies = [
     "fastmcp>=4.1.6",
-    "pymysql>=1.2.4",
+    "pymysql[ed25519,rsa]>=1.2.4",
 ]
 
 [project.urls]

@@ -7,8 +7,12 @@ import pytest
 
 from mcp_mysql_ops import advisor, tools
 from mcp_mysql_ops.collectors import gtid_housekeeping
+from mcp_mysql_ops.compat import ServerInfo
 from mcp_mysql_ops.rules import replication as repl_rules
 from tests.fakes import MARIADB118, MYSQL57, MYSQL84, FakeSession
+
+# before 8.0.23 compression_period = 0 really means the table is not compressed
+MYSQL8022 = ServerInfo("mysql", (8, 0, 22), "8.0.22")
 
 GTID_TABLE = r"information_schema\.TABLES.*gtid_executed"
 CLONE = r"performance_schema\.clone_status"
@@ -55,9 +59,11 @@ def _ids(findings):
     return {f["id"] for f in findings}
 
 
-def test_84_reports_both_blocks_and_findings():
+def test_80_reports_both_blocks_and_findings():
     s = _session(
-        MYSQL84, BLOAT, [(GTID_TABLE, _table(900_000)), (CLONE, _clone("Failed", 3, 3862, "boom"))]
+        MYSQL8022,
+        BLOAT,
+        [(GTID_TABLE, _table(900_000)), (CLONE, _clone("Failed", 3, 3862, "boom"))],
     )
     out = tools.replication_status(s)
     g = out["gtid_housekeeping"]
@@ -116,7 +122,7 @@ def test_mariadb_skips_both_silently():
     ],
 )
 def test_bloat_conditions(variables, rows, quiet):
-    out = tools.replication_status(_session(MYSQL84, variables, [(GTID_TABLE, _table(rows))]))
+    out = tools.replication_status(_session(MYSQL8022, variables, [(GTID_TABLE, _table(rows))]))
     assert (not repl_rules.housekeeping_findings(out)) is quiet
 
 

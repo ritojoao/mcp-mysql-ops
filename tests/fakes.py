@@ -65,7 +65,9 @@ _FK_BACKING_PROBE = re.compile(
 _TZ_PROBE = re.compile(r"mysql\.time_zone_name", re.I)
 
 _PLUGIN_PROBE = re.compile(
-    r"information_schema\.PLUGINS|mysql\.component|FROM mysql\.user WHERE Super_priv", re.I
+    r"information_schema\.PLUGINS|mysql\.component|FROM mysql\.user WHERE Super_priv"
+    r"|FROM mysql\.global_priv g JOIN",
+    re.I,
 )
 
 

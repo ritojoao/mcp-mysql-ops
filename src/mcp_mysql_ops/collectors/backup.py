@@ -6,6 +6,7 @@ from typing import Any
 
 import pymysql
 
+from ..compat import PLATFORM_VARIABLES, detect_platform
 from ..db import Session
 from ..rules._core import _is_on, _to_float
 from ._common import _ACCESS_DENIED, fmt_bytes
@@ -15,6 +16,8 @@ BACKUP_VARIABLES = (
     "log_bin",
     "binlog_expire_logs_seconds",
     "expire_logs_days",
+    "binlog_expire_logs_auto_purge",  # MySQL 8.0.29+
+    "slave_connections_needed_for_purge",  # MariaDB 11.4+
     "sync_binlog",
     "innodb_flush_log_at_trx_commit",
     "gtid_mode",
@@ -24,9 +27,21 @@ BACKUP_VARIABLES = (
     "read_only",
     "super_read_only",
     "have_backup_locks",  # Percona Server 5.7
-    "version_comment",
+    *PLATFORM_VARIABLES,  # includes version_comment
 )
 DAY_SECONDS = 86400
+# RDS and Aurora purge by their own setting, not by the server's expiry variables.
+_RDS_PLATFORMS = ("rds", "aurora")
+RDS_RETENTION_NOTE = (
+    "managed platform: binary log retention is set by 'binlog retention hours', which this tool "
+    "cannot see; the server's expiry variables do not reflect it. Read it with "
+    "CALL mysql.rds_show_configuration (run it yourself; this server never calls it)."
+)
+AURORA_PITR_NOTE = (
+    "managed platform (aurora): point-in-time recovery comes from cluster storage, not the "
+    "binary log, and this tool cannot see its settings; enable the binary log only for external "
+    "replication or CDC"
+)
 
 
 def _error(exc: BaseException) -> str:
@@ -46,6 +61,39 @@ def retention_days(variables: dict[str, Any]) -> tuple[float | None, str | None]
     if days and days > 0:
         return days, "expire_logs_days"
     return None, None
+
+
+def _retention(
+    s: Session, variables: dict[str, Any], platform: str | None, errors: dict[str, str]
+) -> dict[str, Any]:
+    """Retention as the server applies it; None where it cannot be told."""
+    if platform in _RDS_PLATFORMS:
+        return {"days": None, "variable": None, "auto_purge": None, "note": RDS_RETENTION_NOTE}
+    switch = variables.get("binlog_expire_logs_auto_purge")
+    if switch is not None and not _is_on(switch):
+        return {"days": None, "variable": "binlog_expire_logs_auto_purge", "auto_purge": False}
+    days, source = retention_days(variables)
+    out: dict[str, Any] = {
+        "days": round(days, 2) if days is not None else None,
+        "variable": source,
+        "auto_purge": days is not None,
+    }
+    needed = _to_float(variables.get("slave_connections_needed_for_purge"))
+    if days is None or not s.info.is_mariadb or not needed:
+        return out
+    try:
+        connected = _to_float(s.status(("Slaves_connected",)).get("Slaves_connected"))
+    except pymysql.err.MySQLError as exc:
+        errors["connected_replicas"] = _error(exc)
+        connected = None
+    if connected is None or connected < needed:
+        out["auto_purge"] = None if connected is None else False
+        seen = "an unknown number" if connected is None else str(int(connected))
+        out["note"] = (
+            f"automatic purge needs slave_connections_needed_for_purge = {int(needed)} connected "
+            f"replica(s); {seen} connected"
+        )
+    return out
 
 
 def _backup_lock(s: Session, variables: dict[str, Any], errors: dict[str, str]) -> dict[str, Any]:
@@ -101,9 +149,11 @@ def backup_signals(
             errors["variables"] = _error(exc)
 
     log_bin = _is_on(have["log_bin"]) if "log_bin" in have else None
+    platform = detect_platform(have)["name"]
     out: dict[str, Any] = {
         "flavor": s.info.flavor,
         "version": s.info.version_str,
+        "platform": platform,
         "log_bin": log_bin,
         "binlog_format": have.get("binlog_format"),
         "gtid_mode": have.get("gtid_mode"),
@@ -112,12 +162,12 @@ def backup_signals(
             "innodb_flush_log_at_trx_commit": have.get("innodb_flush_log_at_trx_commit"),
         },
     }
-    days, source = retention_days(have)
-    out["retention"] = {
-        "days": round(days, 2) if days is not None else None,
-        "variable": source,
-        "auto_purge": days is not None,
-    }
+    out["retention"] = _retention(s, have, str(platform) if platform else None, errors)
+    # errors become skipped_checks: say what was not judged
+    if log_bin is False and platform == "aurora":
+        errors["pitr"] = AURORA_PITR_NOTE
+    elif log_bin is not False and platform in _RDS_PLATFORMS:
+        errors["retention"] = RDS_RETENTION_NOTE
 
     if binlogs is None and log_bin is not False:
         try:
@@ -146,11 +196,11 @@ def backup_signals(
         out["binlog_files"] = {"available": False, "reason": binlogs.get("reason")}
 
     replica_updates = have.get("log_replica_updates", have.get("log_slave_updates"))
-    read_only_var = have.get("super_read_only", have.get("read_only"))
+    read_only_vars = [have[n] for n in ("read_only", "super_read_only") if have.get(n) is not None]
     out["backup_source"] = {
         "replica": (role or {}).get("replica"),
         "source": (role or {}).get("source"),
-        "read_only": _is_on(read_only_var) if read_only_var is not None else None,
+        "read_only": any(map(_is_on, read_only_vars)) if read_only_vars else None,
         "log_replica_updates": _is_on(replica_updates) if replica_updates is not None else None,
     }
     out["backup_lock"] = _backup_lock(s, have, errors)

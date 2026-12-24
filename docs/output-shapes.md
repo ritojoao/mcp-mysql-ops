@@ -51,6 +51,7 @@ Top-level keys:
 - `flavor`: str
 - `gtid_mode`: null
 - `log_bin`: null
+- `platform`: null
 - `retention`: dict
 - `skipped_checks`: list
 - `version`: str
@@ -322,6 +323,7 @@ Top-level keys:
 - `metadata_lock_waits`: list
 - `row_lock_source`: str
 - `row_lock_waits`: list
+- `truncated`: bool
 
 ## long_transactions
 
@@ -549,9 +551,11 @@ Top-level keys:
 Top-level keys:
 
 - `available`: bool
+- `count`: number
 - `indexes`: list
 - `note`: str
 - `observed_for_seconds`: number
+- `truncated`: bool
 
 ## upgrade_check
 

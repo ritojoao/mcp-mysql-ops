@@ -10,13 +10,13 @@ from __future__ import annotations
 import copy
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .db import to_jsonable
 
 DEFAULT_MAX_RESPONSE_KB = 256
-HINT = "narrow with schema/limit/sections"
+RAISE_HINT = "raise MCP_MAX_RESPONSE_KB"
 
 
 def response_budget_kb(env: Mapping[str, str] | None = None) -> int:
@@ -77,7 +77,18 @@ def _generic_path(path: str) -> str:
     return "".join(out)
 
 
-def trim_to_budget(result: dict[str, Any], limit_kb: int) -> dict[str, Any]:
+def _hint(narrow: Sequence[str] | None) -> str:
+    """``narrow`` names the parameters the tool accepts; None when the caller does not know."""
+    if narrow is None:
+        return f"narrow the call, or {RAISE_HINT}"
+    if not narrow:
+        return RAISE_HINT
+    return f"narrow with {'/'.join(narrow)}, or {RAISE_HINT}"
+
+
+def trim_to_budget(
+    result: dict[str, Any], limit_kb: int, narrow: Sequence[str] | None = None
+) -> dict[str, Any]:
     """Return ``result`` itself when it fits (or ``limit_kb`` is 0), else a trimmed copy.
 
     The copy carries ``response_truncated`` {limit_kb, trimmed_paths, items_kept, hint} and
@@ -97,15 +108,19 @@ def trim_to_budget(result: dict[str, Any], limit_kb: int) -> dict[str, Any]:
             "limit_kb": limit_kb,
             "trimmed_paths": list(kept),
             "items_kept": {k: {"kept": v[0], "of": v[1]} for k, v in kept.items()},
-            "hint": HINT,
+            "hint": _hint(narrow),
         }
 
     mark()
     while json_size(work) > limit:
-        found = _longest_list(work)
+        # The marker is left out of the search: its own lists are rebuilt on every pass.
+        data = {k: v for k, v in work.items() if k != "response_truncated"}
+        found = _longest_list(data)
         if found is None:
             break
         length, path, items, parent = found
+        if parent is data:
+            parent = work
         del items[max(1, length // 2) :]
         if isinstance(parent, dict):
             parent["truncated"] = True

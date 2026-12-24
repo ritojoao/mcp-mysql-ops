@@ -254,7 +254,7 @@ from .collectors.upgrade import (
     upgrade_check as upgrade_check,
 )
 from .compat import PLATFORM_VARIABLES, detect_platform
-from .db import Session
+from .db import Session, is_connection_lost
 from .report import render_health_markdown
 from .rules._core import apply_suppressions
 
@@ -321,6 +321,7 @@ def backup_readiness(
 
 _CONFIG_STATUS = (
     "Ssl_server_not_after",
+    "Slaves_connected",
     "Uptime",
     "Com_insert",
     "Com_update",
@@ -455,6 +456,7 @@ def health_check(
     sections: list[str] | None = None,
     since_last: bool = False,
     store_key: str | None = None,
+    record: bool = True,
     format: str = "json",
 ) -> dict[str, Any]:
     """One ranked report across status, configuration, replication, transactions, locks, accounts.
@@ -471,7 +473,8 @@ def health_check(
     that ran. Unknown names raise ValueError listing the valid ones.
 
     Every call remembers its finding set (code plus subject) in process memory under
-    ``store_key`` (the target name; a few targets at most, nothing on disk). ``since_last=True``
+    ``store_key`` (the target name; a few targets at most, nothing on disk), unless ``record``
+    is false. ``since_last=True``
     adds a ``changes`` block against the previous call: ``new``, ``resolved``, ``worsened``
     (severity went up) and ``previous_run_at``; a first run returns it empty with a ``note``.
 
@@ -515,6 +518,8 @@ def health_check(
         try:
             return fn()
         except pymysql.err.MySQLError as exc:
+            if is_connection_lost(exc, getattr(s, "conn", None)):
+                raise  # every later check would fail too: not a report about this server
             msg = str(exc.args[-1]) if exc.args else str(exc)
             if as_input and exc.args and exc.args[0] in _ACCESS_DENIED:
                 return _unavailable(msg)  # evaluate_health files it under skipped_checks
@@ -551,11 +556,14 @@ def health_check(
     inputs["backup"] = gather(
         "backup", lambda: backup_readiness(s, variables or None, inputs["replication"])
     )
-    inputs["innodb"] = gather(
-        "innodb",
-        lambda: innodb_metrics(s, status, variables) if status and variables else None,
-        as_input=False,
-    )
+
+    def innodb() -> Any:
+        if status and variables:
+            return innodb_metrics(s, status, variables)
+        skipped.append({"check": "innodb", "reason": "needs the status and variables sections"})
+        return None
+
+    inputs["innodb"] = gather("innodb", innodb, as_input=False)
     inputs["long_transactions"] = gather("long_transactions", lambda: long_transactions(s, 300, 20))
     inputs["lock_waits"] = gather("lock_waits", lambda: lock_waits(s, 20))
     inputs["ddl"] = gather("ddl_progress", lambda: ddl_progress(s))
@@ -585,19 +593,24 @@ def health_check(
     inputs["slow_log"] = gather("slow_log", lambda: slow_log(s, 20, 60, 0.0))
     inputs["capacity"] = gather("capacity", lambda: capacity_overview(s))
     inputs["engine_review"] = gather("engine_review", lambda: engine_review(s))
+    lost = getattr(s, "lost", None)
+    if lost is not None:  # a collector caught it: record no finding set for a partial run
+        raise lost
     inputs["heartbeat_warn_seconds"] = getattr(s, "heartbeat_warn_seconds", 30.0)
     inputs["skipped_checks"] = skipped
     report = advisor.evaluate_health(inputs)
     report = apply_suppressions(report, findings_config.suppress_rules())
-    run_changes = changes.record_and_diff(
-        store_key,
-        report["findings"],
-        [str(c.get("check")) for c in report.get("skipped_checks") or [] if isinstance(c, dict)],
-    )
+    run_changes: dict[str, Any] = {}
+    if record:
+        run_changes = changes.record_and_diff(
+            store_key,
+            report["findings"],
+            [str(c.get("check")) for c in report.get("skipped_checks") or []],
+        )
     mix = (inputs.get("query_review") or {}).get("workload_mix")
     if isinstance(mix, dict):
         report["workload_mix"] = mix
-    if since_last:
+    if since_last and record:
         report["changes"] = run_changes
     if min_severity != "info":
         floor = advisor.SEVERITIES.index(min_severity)

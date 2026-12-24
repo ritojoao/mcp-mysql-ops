@@ -23,6 +23,7 @@ REPLICA_SUMMARY_KEYS = (
     "Connection_name",
     "Source_Host",
     "Source_Port",
+    "Source_Server_Id",
     "Replica_IO_Running",
     "Replica_SQL_Running",
     "Seconds_Behind_Source",
@@ -61,6 +62,138 @@ def normalize_replica_row(row: dict[str, Any]) -> dict[str, Any]:
     summary["health"] = health
     summary["lag_seconds"] = int(lag) if lag not in (None, "") else None
     return {"summary": summary, "raw": full}
+
+
+# Server error messages quote row values and whole statements (applier errors, error log).
+_MSG_STATEMENT = re.compile(r"\b(Query|Statement|SQL):\s*(?=\S)", re.I)
+_MSG_QUERY_ID = re.compile(r"(\bquery id \d+[^\n]*\n).+", re.S)  # InnoDB transaction dumps
+_MSG_RECORD = re.compile(r"\b(asc) .*?;;|\b(hex) [0-9a-f]+", re.S)  # InnoDB record dumps
+_MSG_TAIL_CODE = re.compile(r",? ?(?:Internal MariaDB )?[Ee]rror_code: (?:MY-)?\d+$")
+_MSG_MASKED = "\x00"  # a value already masked; printed as ?
+# messages that wrap another server message in quotes: the inner text is scrubbed on its own
+_MSG_WRAPPER = re.compile(
+    r"(?P<head>\bError (?:executing row event: )?'|(?P<binlog>\bfrom binary log: ')|\breported: ')"
+    r"(?P<inner>.*)(?P<tail>'(?= on query\b|, Error_code\b|, Internal MariaDB error code\b|\s*$"
+    r"|(?(binlog)[,;] the first event\b|(?!))).*)",
+    re.S,
+)
+# a value with a known end: mask greedily, so apostrophes inside the value stay masked
+_MSG_VALUES = (
+    (re.compile(r"(\bDuplicate entry ').*(?=' for key\b)", re.S), "\\1\x00"),
+    (re.compile(r"(\bvalue: ').*(?=' for column\b)", re.S), "\\1\x00"),
+    (re.compile(r"(\bnear ').*(?=' at line\b)", re.S), "\\1\x00"),
+    (re.compile(r"(\bDuplicate entry '(?!\x00' for key\b)).+", re.S), "\\1\x00'"),
+    (re.compile(r"(\bnear '(?!\x00' at line\b)).+", re.S), "\\1\x00'"),
+    (re.compile(r'".*"', re.S), '"?"'),
+)
+# a quoted identifier: an object, account or transaction name, kept in the message
+_MSG_NAME_BEFORE = re.compile(
+    r"(?:\b(?:table|database|db|schema|column|key|name|index|constraint|user|host|master|source"
+    r"|transaction|channel|plugin|engine|event|type|record in|log|file)\b:?\s{0,3}|@)$",
+    re.I,
+)
+_MSG_LOG_BEFORE = re.compile(r"\bread from\s{0,3}$", re.I)
+_MSG_LOG_NAME = re.compile(r"'[\w$.@:%#/\-]{0,200}\.\d{6,10}'(?![\w'])")  # binlog.000001
+_MSG_LOOKBEHIND = 80  # longest text the *_BEFORE patterns need; keeps the scan linear
+# GTID sets in the "purged required binary logs" message: uuid[:tag]:interval lists, no row data
+_MSG_GTID_BEFORE = re.compile(
+    r"\b(?:GTID set sent by the \w+ is|missing transactions are)\s{0,3}$", re.I
+)
+_MSG_GTID_SET = re.compile(
+    r"'(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    r"(?::(?:[a-z_][a-z0-9_]{0,31}:)?\d+(?:-\d+)?)+(?:[,\s]+|(?=')))*'",  # one way to match: linear
+    re.I,
+)
+_MSG_NAME = re.compile(r"'[\w$.@:%#/\-]{0,200}'(?![\w'])")
+_MSG_QUOTE = re.compile(r"(?<![^\W\d_])'|'(?![^\W\d_])")  # not the apostrophe of "doesn't"
+
+
+def _kept_quote(text: str, start: int) -> int | None:
+    """End of the quoted identifier, log name or GTID set that opens at ``start``, else None."""
+    before = text[max(0, start - _MSG_LOOKBEHIND) : start]
+    for value, context in (
+        (_MSG_NAME, _MSG_NAME_BEFORE),
+        (_MSG_LOG_NAME, _MSG_LOG_BEFORE),
+        (_MSG_GTID_SET, _MSG_GTID_BEFORE),
+    ):
+        found = value.match(text, start)
+        if found and context.search(before):
+            return found.end()
+    return None
+
+
+def _outside_value(text: str, end: int) -> bool:
+    """True when no quoted value is open at ``end``: a row value can imitate a wrapper."""
+    pos = 0
+    while (m := _MSG_QUOTE.search(text, pos, end)) is not None:
+        kept = _kept_quote(text, m.start())
+        if kept is None or kept > end:
+            return False
+        pos = kept
+    return '"' not in text[:end]
+
+
+def _mask_quoted(text: str) -> str:
+    """Mask quoted text that is not an identifier; fails closed (to the last quote or the end)."""
+    pos = 0
+    while (m := _MSG_QUOTE.search(text, pos)) is not None:
+        start = m.start()
+        if text.startswith(f"'{_MSG_MASKED}'", start):
+            pos = start + 3
+            continue
+        kept = _kept_quote(text, start)
+        if kept is not None:
+            pos = kept
+            continue
+        quotes = [q.start() for q in _MSG_QUOTE.finditer(text, start + 1)]
+        # a last quote after a space opens a value that never closes: mask to the end
+        if not quotes or text[quotes[-1] - 1] in " (=":
+            return text[:start] + "'?'"
+        return text[:start] + "'?'" + text[quotes[-1] + 1 :]
+    return text
+
+
+def _scrub_body(text: str) -> str:
+    wrapped = _MSG_WRAPPER.search(text)
+    if wrapped and _outside_value(text, wrapped.start()):
+        return (
+            _scrub_body(text[: wrapped.start()])
+            + wrapped["head"]
+            + _scrub_body(wrapped["inner"])
+            + wrapped["tail"][0]
+            + _scrub_body(wrapped["tail"][1:])
+        )
+    for pattern, repl in _MSG_VALUES:
+        text = pattern.sub(repl, text)
+    return _mask_quoted(text)
+
+
+def scrub_message(text: str) -> str:
+    """A server error message without statement text or quoted values (pure).
+
+    ``redact_sql`` does not work here: the message is not SQL and its quotes nest. Everything
+    after ``Query:`` is dropped; quoted text is kept only where it names an object.
+    """
+    tail = ""
+    cut = _MSG_STATEMENT.search(text)
+    if cut:
+        code = _MSG_TAIL_CODE.search(text.rstrip(), cut.end())
+        tail = f"{cut.group(1)}: [redacted]{code.group(0) if code else ''}"
+        text = text[: cut.start()]
+    text = text.replace(_MSG_MASKED, "")
+    text = _MSG_QUERY_ID.sub(r"\1[redacted]", text)
+    text = _MSG_RECORD.sub(lambda m: f"{m[1]} ?;;" if m[1] else f"{m[2]} ?", text)
+    return _scrub_body(text).replace(_MSG_MASKED, "?") + tail
+
+
+def scrub_rows(s: Session, rows: Sequence[dict[str, Any]], *keys: str) -> None:
+    """``scrub_message`` on ``keys`` of each row, unless MYSQL_REDACT_SQL=false."""
+    if not getattr(s, "redact_sql", True):
+        return
+    for row in rows:
+        for key in keys:
+            if isinstance(row.get(key), str):
+                row[key] = scrub_message(row[key])
 
 
 _APPLIER_CONNECTION = """
@@ -105,15 +238,20 @@ def applier_status(s: Session) -> dict[str, Any]:
             {"channel": name, "connection": None, "coordinator": None, "workers": []},
         )
 
-    for r in s.all(_APPLIER_CONNECTION):
+    def rows(sql: str) -> list[dict[str, Any]]:
+        out = s.all(sql)
+        scrub_rows(s, out, "last_error_message")
+        return out
+
+    for r in rows(_APPLIER_CONNECTION):
         conn = {k: v for k, v in r.items() if k != "channel"}
         for key in ("received_gtid_set", "queued_gtid_set"):
             if isinstance(conn.get(key), str) and len(conn[key]) > 500:
                 conn[key] = conn[key][:500] + "..."
         entry(r["channel"])["connection"] = conn
-    for r in s.all(_APPLIER_COORDINATOR):
+    for r in rows(_APPLIER_COORDINATOR):
         entry(r["channel"])["coordinator"] = {k: v for k, v in r.items() if k != "channel"}
-    for r in s.all(_APPLIER_WORKERS):
+    for r in rows(_APPLIER_WORKERS):
         worker = {k: v for k, v in r.items() if k != "channel"}
         if worker.get("lag_seconds") is not None:
             worker["lag_seconds"] = round(_num(worker["lag_seconds"]), 3)
@@ -331,6 +469,9 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
     try:
         used, rows = s.first_supported(s.info.replica_status_sql())
         channels = [normalize_replica_row(r) for r in rows]
+        for c in channels:
+            keys = ("Last_Error", "Last_IO_Error", "Last_SQL_Error")
+            scrub_rows(s, (c["summary"], c["raw"]), *keys)
         all_channels = channels
         result["replica"] = {
             "statement": used,
@@ -380,6 +521,7 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
             "innodb_buffer_pool_size",
             "binlog_expire_logs_seconds",
             "expire_logs_days",
+            "binlog_expire_logs_auto_purge",
             "server_id",
             "read_only",
             "super_read_only",
@@ -396,6 +538,7 @@ def replication_status(s: Session, include_raw: bool = False) -> dict[str, Any]:
             "server_uuid",
             "gtid_slave_pos",
             "gtid_binlog_pos",
+            "gtid_binlog_state",
             "relay_log_recovery",
             "relay_log_purge",
             "relay_log_space_limit",
@@ -601,7 +744,7 @@ def parse_gtid_set(text: str | None) -> dict[str, list[tuple[int, int]]]:
     """Parse a MySQL GTID set into ``{uuid: [(first, last), ...]}`` (pure).
 
     Accepts ``uuid:1-5:7:10-12,uuid2:1-3``, newlines and spaces between entries, and the 8.4
-    tagged form ``uuid:tag:1-5``; tags are dropped and their intervals merged under the uuid.
+    tagged form ``uuid:tag:1-5``; tagged intervals are a separate sequence, keyed ``uuid:tag``.
     Intervals come back sorted and merged. Raises ValueError on a malformed entry.
     """
     out: dict[str, list[tuple[int, int]]] = {}
@@ -612,18 +755,19 @@ def parse_gtid_set(text: str | None) -> dict[str, list[tuple[int, int]]]:
         uuid = uuid.lower()
         if not _UUID_RE.fullmatch(uuid) or not parts:
             raise ValueError(f"malformed GTID set entry: {entry[:60]!r}")
-        found = out.setdefault(uuid, [])
+        key = uuid
         for part in parts:
             m = _INTERVAL_RE.fullmatch(part)
             if m is None:
                 if _GTID_TAG_RE.fullmatch(part):
-                    continue  # tag
+                    key = f"{uuid}:{part.lower()}"  # applies to the intervals that follow
+                    continue
                 raise ValueError(f"malformed GTID interval: {part[:30]!r}")
             lo = int(m.group(1))
             hi = int(m.group(2)) if m.group(2) else lo
             if hi < lo:
                 raise ValueError(f"malformed GTID interval: {part[:30]!r}")
-            found.append((lo, hi))
+            out.setdefault(key, []).append((lo, hi))
     for uuid, spans in out.items():
         merged: list[tuple[int, int]] = []
         for lo, hi in sorted(spans):
@@ -696,35 +840,39 @@ def gtid_status(
         if uuid and uuid not in sources:
             sources.append(uuid)
     errant: list[dict[str, Any]] = []
-    for uuid, spans in executed.items():
+    for key, spans in executed.items():
+        uuid, _, tag = key.partition(":")
         if uuid == own:
             reason = "own_server_uuid"
-        elif uuid in sources or uuid in retrieved:
+        elif uuid in sources or uuid in {k.partition(":")[0] for k in retrieved}:
             continue
         else:
             reason = "unknown_source_uuid"
-        errant.append(
-            {
-                "uuid": uuid,
-                "count": gtid_count(spans),
-                "intervals": _fmt_intervals(spans),
-                "reason": reason,
-            }
-        )
+        entry = {
+            "uuid": uuid,
+            "count": gtid_count(spans),
+            "intervals": _fmt_intervals(spans),
+            "reason": reason,
+        }
+        if tag:
+            entry["tag"] = tag
+        errant.append(entry)
     errant.sort(key=lambda e: -e["count"])
     return {
         "applicable": True,
         "method": "gtid_executed",
         "server_uuid": own,
-        "executed_uuids": sorted(executed),
+        "executed_uuids": sorted({k.partition(":")[0] for k in executed}),
         "source_uuids": sources,
-        "retrieved_uuids": sorted(retrieved),
+        "retrieved_uuids": sorted({k.partition(":")[0] for k in retrieved}),
         "errant": errant[:ERRANT_GTID_LIMIT],
         "errant_count": sum(e["count"] for e in errant),
         "note": (
             "Transactions under this server's own uuid are only errant when they are missing on "
             "the source (a former primary legitimately has its own uuid in gtid_executed). "
-            "Compare with GTID_SUBTRACT on the source before acting; nothing is executed here."
+            "unknown_source_uuid entries are unverified: they can be the history of a former "
+            "source. Compare with GTID_SUBTRACT on the source before acting; nothing is "
+            "executed here."
         ),
     }
 
@@ -736,6 +884,7 @@ def _mariadb_gtid_status(variables: dict[str, Any]) -> dict[str, Any]:
         own = int(_num(variables["server_id"]))
         binlog = parse_mariadb_gtid_pos(variables.get("gtid_binlog_pos"))
         slave = parse_mariadb_gtid_pos(variables.get("gtid_slave_pos"))
+        state = parse_mariadb_gtid_pos(variables.get("gtid_binlog_state"))
     except ValueError as exc:
         return {"applicable": False, "reason": f"GTID position not parseable: {exc}"}
     if not binlog:
@@ -752,6 +901,25 @@ def _mariadb_gtid_status(variables: dict[str, Any]) -> dict[str, Any]:
         for d, sid, seq in binlog
         if sid == own and covered.get((d, sid), 0) < seq
     ]
+    # gtid_binlog_pos keeps one GTID per domain (the last logged), so a later replicated event
+    # hides a local write. gtid_binlog_state keeps the last one per (domain, server_id).
+    reached: dict[int, int] = {}
+    for d, _, seq in slave:
+        reached[d] = max(reached.get(d, 0), seq)
+    in_pos = {(d, sid) for d, sid, _ in binlog}
+    unverified: list[dict[str, Any]] = []
+    for d, sid, seq in state:
+        if sid != own or (d, sid) in in_pos or covered.get((d, sid), 0) >= seq:
+            continue
+        ahead = seq > reached.get(d, 0)  # beyond everything replicated: cannot be history
+        entry = {
+            "domain_id": d,
+            "server_id": sid,
+            "last_seq": seq,
+            "slave_pos_seq": covered.get((d, sid)),
+            "reason": "own_server_id_in_gtid_binlog_state",
+        }
+        (errant if ahead else unverified).append(entry)
     return {
         "applicable": True,
         "method": "gtid_binlog_pos_vs_gtid_slave_pos",
@@ -760,9 +928,12 @@ def _mariadb_gtid_status(variables: dict[str, Any]) -> dict[str, Any]:
         "slave_pos_domains": sorted({d for d, _, _ in slave}),
         "errant": errant[:ERRANT_GTID_LIMIT],
         "errant_count": len(errant),
+        "unverified": unverified[:ERRANT_GTID_LIMIT],
         "note": (
             "MariaDB GTIDs written here (server_id equal to this server's) that gtid_slave_pos "
-            "does not account for; the count is the number of domains, not transactions."
+            "does not account for; the count is the number of domains, not transactions. "
+            "unverified entries (from gtid_binlog_state) are local writes or the history of a "
+            "former primary. A count of 0 does not prove there are no errant transactions."
         ),
     }
 
@@ -776,12 +947,19 @@ _GR_MEMBERS = """
     FROM performance_schema.replication_group_members
     ORDER BY MEMBER_HOST, MEMBER_PORT"""
 
+# MySQL 5.7 has no member role, version or applier queue columns (8.0.2+).
+_GR_MEMBERS_57 = _GR_MEMBERS.replace("MEMBER_ROLE AS role", "NULL AS role").replace(
+    "MEMBER_VERSION AS version", "NULL AS version"
+)
+
 _GR_STATS = """
     SELECT MEMBER_ID AS member_id, COUNT_TRANSACTIONS_IN_QUEUE AS transactions_in_queue,
            COUNT_TRANSACTIONS_REMOTE_IN_APPLIER_QUEUE AS remote_applier_queue,
            COUNT_TRANSACTIONS_CHECKED AS transactions_checked,
            COUNT_CONFLICTS_DETECTED AS conflicts_detected
     FROM performance_schema.replication_group_member_stats"""
+
+_GR_STATS_57 = _GR_STATS.replace("COUNT_TRANSACTIONS_REMOTE_IN_APPLIER_QUEUE AS", "NULL AS")
 
 GALERA_STATUS = (
     "wsrep_cluster_status",
@@ -807,10 +985,11 @@ def cluster_status(s: Session) -> dict[str, Any]:
     """Group Replication / InnoDB Cluster / Galera state. Not clustered is a normal result."""
     errors: dict[str, str] = {}
     denied: str | None = None
+    modern_gr = s.info.at_least(8, 0, 2)
 
     if not s.info.is_mariadb:
         try:
-            members = s.all(_GR_MEMBERS)
+            members = s.all(_GR_MEMBERS if modern_gr else _GR_MEMBERS_57)
         except pymysql.err.MySQLError as exc:
             members = []
             msg = str(exc.args[-1]) if exc.args else str(exc)
@@ -836,7 +1015,7 @@ def cluster_status(s: Session) -> dict[str, Any]:
             )
             result["total_members"] = len(members)
             try:
-                result["stats"] = s.all(_GR_STATS)
+                result["stats"] = s.all(_GR_STATS if modern_gr else _GR_STATS_57)
             except pymysql.err.MySQLError as exc:
                 _record(result, errors, "stats", exc)
             try:
@@ -887,7 +1066,10 @@ BINLOG_INFO_MAX = 300
 _BINLOG_NAME = re.compile(r"[A-Za-z0-9_.-]{1,255}")
 _ROW_EVENT = re.compile(r"(?:Write|Update|Delete)_rows", re.I)
 _GTID_EVENTS = frozenset({"gtid", "anonymous_gtid", "gtid_log_event"})
-_STMT_EVENTS = frozenset({"query", "annotate_rows"})
+# every event type whose text carries literals (query_compressed: MariaDB log_bin_compress)
+_STMT_EVENTS = frozenset(
+    {"query", "query_compressed", "annotate_rows", "execute_load_query", "user var"}
+)
 _MYSQL_GTID = re.compile(r"'([0-9a-fA-F-]{36}:\d+)'")
 _MARIA_GTID = re.compile(r"GTID (\d+-\d+-\d+)")
 _TABLE_MAP = re.compile(r"\((.{1,200})\)\s*$")

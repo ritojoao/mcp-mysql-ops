@@ -207,9 +207,13 @@ def test_self_managed_profile_is_not_managed_and_still_reports_findings():
 
 def test_binlog_retention_hint_on_rds_is_text_only_advice():
     s, report = _run(_BY_ID["rds-mysql-8.0"], "health_check")
-    hints = [f["recommendation"] for f in report["findings"] if f["id"] == "binlog_never_purged"]
-    assert hints and "mysql.rds_set_configuration('binlog retention hours'" in hints[0]
-    assert not s.sql_seen(r"rds_set_configuration")  # never called
+    # the expiry variables do not apply there, so the rule is skipped and the reason says where
+    # the real setting is
+    assert "binlog_never_purged" not in {f["id"] for f in report["findings"]}
+    skipped = {i["check"]: i["reason"] for i in report["skipped_checks"]}
+    assert "'binlog retention hours'" in skipped["config_review.binlog_retention"]
+    assert "mysql.rds_show_configuration" in skipped["config_review.binlog_retention"]
+    assert not s.sql_seen(r"rds_(set|show)_configuration")  # never called
 
 
 @pytest.mark.parametrize(
