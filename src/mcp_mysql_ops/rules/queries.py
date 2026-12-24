@@ -27,6 +27,28 @@ QUERY_REVIEW_SKIP_SCHEMAS = frozenset({"performance_schema", "mysql", "sys", "in
 QUERY_REVIEW_TEXT_MAX = 300
 
 
+_EXPLAIN_REFUSED = re.compile(r"@|\binto\b|\bfor\s+(?:update|share)\b|\block\s+in\s+share\s+mode\b")
+
+
+def _digest_recommendation(digest: str, rule: str, text: str) -> str:
+    """Next step for one finding. explain_digest takes plain SELECT / WITH ... SELECT only."""
+    if rule == "errors":
+        return (
+            f"Run digest_detail('{digest}') for the counters, and look for the error messages "
+            "in the application logs and the server error log."
+        )
+    low = re.sub(r"`[^`]*`", "x", text).lower()
+    m = re.match(r"[\s(]*(\w+)", low)
+    word = m.group(1) if m else ""
+    writes = word == "with" and re.search(r"\b(?:insert|update|delete|replace)\b", low)
+    if word and (word not in ("select", "with") or writes or _EXPLAIN_REFUSED.search(low)):
+        return (
+            f"Run digest_detail('{digest}') for the counters. explain_digest refuses this kind "
+            "of statement, so run EXPLAIN on it outside this server."
+        )
+    return f"Run explain_digest('{digest}') to see the plan."
+
+
 def _digest_finding(
     row: dict[str, Any], rule: str, severity: str, title: str, detail: str
 ) -> dict[str, Any]:
@@ -44,7 +66,7 @@ def _digest_finding(
         "digest": digest,
         "db": row.get("db"),
         "query": text,
-        "recommendation": f"Run explain_digest('{digest}') to see the plan.",
+        "recommendation": _digest_recommendation(digest, rule, str(row.get("query") or "")),
     }
 
 
@@ -68,12 +90,16 @@ def latency_regression_findings(regressed: Sequence[dict[str, Any]]) -> list[dic
     return out
 
 
-def review_digests(rows: Sequence[dict[str, Any]], limit: int = 20) -> list[dict[str, Any]]:
+def review_digests(
+    rows: Sequence[dict[str, Any]], limit: int = 20, share_rules: bool = True
+) -> list[dict[str, Any]]:
     """Rank workload findings over events_statements_summary_by_digest rows. Pure.
 
     ``rows`` use the keys top_queries returns (db, digest, query, exec_count, total_latency_s,
     rows_examined, rows_sent, no_index_used, tmp_disk_tables, sort_merge_passes, errors).
     Digests of system schemas are ignored. Sorted by severity, then by total latency.
+    ``share_rules=False`` drops the rules that compare a row with the total of ``rows``, for a
+    caller that does not pass the whole workload.
     """
     user_rows = [r for r in rows if str(r.get("db") or "").lower() not in QUERY_REVIEW_SKIP_SCHEMAS]
     total = sum(_to_float(r.get("total_latency_s")) or 0.0 for r in user_rows)
@@ -153,7 +179,7 @@ def review_digests(rows: Sequence[dict[str, Any]], limit: int = 20) -> list[dict
                     f"{errors / n:.1%} of {int(n)} executions returned an error.",
                 )
             )
-        if total > 0 and latency / total > DOMINANT_SHARE:
+        if share_rules and total > 0 and latency / total > DOMINANT_SHARE:
             hits.append(
                 _digest_finding(
                     r,
@@ -505,17 +531,23 @@ def _ref_columns(nodes: Sequence[dict[str, Any]], table: str) -> list[str]:
 
 
 def _index_covering(
-    columns: list[str], indexes: dict[str, dict[str, Any]]
+    columns: list[str],
+    indexes: dict[str, dict[str, Any]],
+    n_eq: int = 0,
+    disabled: bool = False,
 ) -> tuple[str | None, str | None]:
-    """(index that starts with all columns, index that only starts with the first column)."""
+    """(index that starts with all columns, index that only starts with the first column).
+
+    The first ``n_eq`` columns are equality columns, which an index may hold in any order.
+    Only usable indexes are looked at, or only INVISIBLE / IGNORED ones with ``disabled``."""
     full: str | None = None
     partial: str | None = None
     for name in sorted(indexes):
         idx = indexes[name]
-        if idx["type"] in ("FULLTEXT", "SPATIAL"):
+        if idx["type"] in ("FULLTEXT", "SPATIAL") or bool(idx.get("disabled")) != disabled:
             continue
         have = [c[0].lower() for c in idx["cols"]]
-        if have[: len(columns)] == columns:
+        if set(have[:n_eq]) == set(columns[:n_eq]) and have[n_eq : len(columns)] == columns[n_eq:]:
             full = full or name
         elif have[:1] == columns[:1]:
             partial = partial or name
@@ -564,6 +596,7 @@ def suggest_for_table(
         notes.append("a sort after a range column usually still needs a filesort")
     return {
         "columns": suggested[:INDEX_ADVICE_MAX_COLUMNS],
+        "n_eq": min(len(eq), INDEX_ADVICE_MAX_COLUMNS),
         "reason": "; ".join(parts),
         "notes": notes,
     }
@@ -639,8 +672,9 @@ def index_advice_for_plan(
     """Advice for every scanned table of one plan (pure; ``indexes_of`` reads STATISTICS,
     ``histogram_of`` returns the lower-cased column to histogram info of one table).
 
-    Returns ``advice`` (new index suggested), ``already_indexed`` (an existing index starts with
-    the suggested columns) and ``skipped`` (nothing indexable, or table not resolvable).
+    Returns ``advice`` (new index suggested), ``already_indexed`` (an existing index serves the
+    suggested columns; ``existing_index_state`` is set when it is INVISIBLE or IGNORED) and
+    ``skipped`` (nothing indexable, or table not resolvable).
     """
     nodes = [e for e in plan_table_nodes(plan) if not str(e["node"]["table_name"]).startswith("<")]
     sole = len(nodes) == 1
@@ -685,19 +719,48 @@ def index_advice_for_plan(
             )
             continue
         cols = suggestion["columns"]
-        full, partial = _index_covering(cols, indexes_of(t_schema, real))
+        indexes = indexes_of(t_schema, real)
+        n_eq = suggestion["n_eq"]
+        full, partial = _index_covering(cols, indexes, n_eq)
         base["suggested_columns"] = cols
         base["histogram_notes"] = (
             histogram_notes(cols, histogram_of(t_schema, real)) if histogram_of else []
         )
         if full:
+            have = [c[0].lower() for c in indexes[full]["cols"]][: len(cols)]
+            covers = f"Index {full} already starts with ({', '.join(cols)})"
+            if have != cols:
+                covers = (
+                    f"Index {full} ({', '.join(have)}) already serves ({', '.join(cols)}): "
+                    "equality columns work in any order"
+                )
             out["already_indexed"].append(
                 {
                     **base,
                     "existing_index": full,
-                    "rationale": f"Index {full} already starts with ({', '.join(cols)}); no new "
-                    "index suggested. The optimizer still scanned: check selectivity, stale "
-                    "statistics (ANALYZE TABLE) and data type or collation mismatches.",
+                    "rationale": f"{covers}; no new index suggested. The optimizer still "
+                    "scanned: check selectivity, stale statistics (ANALYZE TABLE) and data type "
+                    "or collation mismatches.",
+                }
+            )
+            continue
+        off, _ = _index_covering(cols, indexes, n_eq, disabled=True)
+        if off:
+            state = indexes[off]["disabled"]
+            have = [c[0].lower() for c in indexes[off]["cols"]]
+            unless = (
+                " (unless optimizer_switch has use_invisible_indexes=on)"
+                if state == "INVISIBLE"
+                else ""
+            )
+            out["already_indexed"].append(
+                {
+                    **base,
+                    "existing_index": off,
+                    "existing_index_state": state,
+                    "rationale": f"Index {off} ({', '.join(have)}) exists but is {state}, so the "
+                    f"optimizer does not use it{unless}; no duplicate index suggested. Find out "
+                    f"why it was made {state} before you enable it again.",
                 }
             )
             continue
