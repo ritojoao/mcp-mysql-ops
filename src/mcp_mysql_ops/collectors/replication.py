@@ -72,8 +72,8 @@ _MSG_TAIL_CODE = re.compile(r",? ?(?:Internal MariaDB )?[Ee]rror_code: (?:MY-)?\
 _MSG_MASKED = "\x00"  # a value already masked; printed as ?
 # messages that wrap another server message in quotes: the inner text is scrubbed on its own
 _MSG_WRAPPER = re.compile(
-    r"(?P<head>\bError '|(?P<binlog>\bfrom binary log: ')|\breported: ')(?P<inner>.*)"
-    r"(?P<tail>'(?= on query\b|, Error_code\b|, Internal MariaDB error code\b|\s*$"
+    r"(?P<head>\bError (?:executing row event: )?'|(?P<binlog>\bfrom binary log: ')|\breported: ')"
+    r"(?P<inner>.*)(?P<tail>'(?= on query\b|, Error_code\b|, Internal MariaDB error code\b|\s*$"
     r"|(?(binlog)[,;] the first event\b|(?!))).*)",
     re.S,
 )
@@ -101,7 +101,7 @@ _MSG_GTID_BEFORE = re.compile(
 )
 _MSG_GTID_SET = re.compile(
     r"'(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-    r"(?:(?::[a-z_][a-z0-9_]{0,31})?(?::\d+(?:-\d+)?)+)+[,\s]*)*'",
+    r"(?::(?:[a-z_][a-z0-9_]{0,31}:)?\d+(?:-\d+)?)+(?:[,\s]+|(?=')))*'",  # one way to match: linear
     re.I,
 )
 _MSG_NAME = re.compile(r"'[\w$.@:%#/\-]{0,200}'(?![\w'])")

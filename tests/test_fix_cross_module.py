@@ -229,3 +229,27 @@ def test_mariadb_hidden_local_writes_are_not_reported_as_clean(src):
     variables = {"gtid_slave_pos": "0-1-99", "gtid_current_pos": "0-1-99"}
     gap = failover._gap(True, True, variables, [], src, report)
     assert gap["errant"] == 0 and gap["unverified"] == 1
+
+
+@pytest.mark.parametrize("end", ["", "...", "x'"])
+@pytest.mark.parametrize("before", ["the missing transactions are ", "Truncated value: "])
+def test_scrub_message_time_with_unterminated_gtid_set(before, end):
+    gtid = "11111111-1111-1111-1111-111111111111" + ":1-5" * 2000
+    started = time.monotonic()
+    out = scrub_message(f"{before}'{gtid}{end}")
+    assert time.monotonic() - started < 5
+    assert "11111111" not in out
+
+
+def test_scrub_message_keeps_multi_line_and_tagged_gtid_sets():
+    one, two = "1" * 8 + "-1111-1111-1111-" + "1" * 12, "a" * 8 + "-2222-2222-2222-" + "b" * 12
+    message = f"the missing transactions are '{one}:1-5:11,\n{two}:7:tag_a:1-3:9'"
+    assert scrub_message(message) == message
+
+
+def test_scrub_message_keeps_the_table_of_a_failed_row_event():
+    message = "Error executing row event: 'Table 'shop.orders' doesn't exist'"
+    assert scrub_message(message) == message
+    leak = "Error executing row event: 'Duplicate entry 'SECRET' for key 't.uk''"
+    assert "SECRET" not in scrub_message(leak)
+    assert "t.uk" in scrub_message(leak)
