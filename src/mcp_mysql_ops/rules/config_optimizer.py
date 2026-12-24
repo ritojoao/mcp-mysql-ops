@@ -25,7 +25,7 @@ def parse_optimizer_switch(value: Any) -> dict[str, bool]:
 
 
 # Flags that are ON by default and whose removal is almost never intended.
-_MYSQL_DEFAULT_ON = ("index_merge", "mrr", "hash_join")
+_MYSQL_DEFAULT_ON = ("index_merge", "mrr", "hash_join", "block_nested_loop")
 _MARIADB_DEFAULT_ON = ("index_merge", "index_condition_pushdown", "rowid_filter")
 # MariaDB defaults (10.6 to 11.8) for the flags worth reporting when they were changed.
 _MARIADB_DEFAULTS: dict[str, bool] = {
@@ -68,11 +68,12 @@ def _optimizer_disabled(c: _Ctx) -> Any:
     if flags is None:
         return _SKIP
     names = _MARIADB_DEFAULT_ON if c.info.is_mariadb else _MYSQL_DEFAULT_ON
-    off = [
-        n
-        for n in names
-        if flags.get(n) is False and (n != "hash_join" or c.info.at_least(8, 0, 18))
-    ]
+    # hash_join only has an effect on 8.0.18; from 8.0.20 block_nested_loop controls hash joins.
+    applies = {
+        "hash_join": c.info.version == (8, 0, 18),
+        "block_nested_loop": c.info.at_least(8, 0, 20),
+    }
+    off = [n for n in names if flags.get(n) is False and applies.get(n, True)]
     if not off:
         return None
     return make_finding(

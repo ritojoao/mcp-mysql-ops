@@ -39,7 +39,7 @@ def test_defaults_are_quiet():
     } & set(ids({"optimizer_switch": MY_SWITCH}))
 
 
-@pytest.mark.parametrize("flag", ["index_merge", "mrr", "hash_join"])
+@pytest.mark.parametrize("flag", ["index_merge", "mrr"])
 def test_mysql_default_on_flag_disabled(flag):
     value = MY_SWITCH.replace(f"{flag}=on", f"{flag}=off")
     found = ids({"optimizer_switch": value}, MYSQL84)

@@ -369,8 +369,9 @@ def _print_deadlocks(c: _Ctx) -> Any:
 
 
 def _secure_transport(c: _Ctx) -> Any:
-    # MariaDB has no require_secure_transport.
-    if c.info.is_mariadb or not c.info.at_least(5, 7, 8) or not c.has("require_secure_transport"):
+    # MySQL 5.7.8+ and MariaDB 10.5.2+ have it; an older MariaDB lacks the variable.
+    too_old = not c.info.is_mariadb and not c.info.at_least(5, 7, 8)
+    if too_old or not c.has("require_secure_transport"):
         return _SKIP
     if c.on("require_secure_transport"):
         return None
