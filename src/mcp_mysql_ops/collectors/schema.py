@@ -31,6 +31,39 @@ from .histograms import histograms_by_column, parse_timestamp, read_histograms
 from .innodb import _server_now
 
 
+def _top_n_note(
+    s: Session, collector: str, limit: int, returned: int, schema: str | None
+) -> dict[str, Any] | None:
+    """``truncation_note`` for a top-N list, cut by ``limit`` and not by the scan cap."""
+    note = truncation_note(s, collector, limit, returned, schema)
+    if note:
+        note["advice"] = (
+            "Showing the top N by size; pass a larger limit (max 1000) or schema to see more."
+        )
+    return note
+
+
+def _hidden_column(s: Session, alias: str) -> str:
+    """SQL giving 'YES' for an index the optimizer cannot use (INVISIBLE or IGNORED)."""
+    if s.info.is_mariadb:
+        return f"{alias}.IGNORED" if s.info.at_least(10, 6, 0) else "'NO'"
+    if s.info.at_least(8, 0, 0):
+        return f"IF({alias}.IS_VISIBLE = 'NO', 'YES', 'NO')"
+    return "'NO'"
+
+
+def _drop_last_object(rows: list[dict[str, Any]], keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Rows of an ordered scan that hit its cap, without the last object: it can be partial."""
+    if not rows:
+        return rows
+
+    def ident(r: dict[str, Any]) -> tuple[str, ...]:
+        return tuple(str(r[k]).lower() for k in keys)
+
+    last = ident(rows[-1])
+    return [r for r in rows if ident(r) != last]
+
+
 def table_sizes(
     s: Session,
     schema: str | None = None,
@@ -88,7 +121,7 @@ def _table_sizes_result(
             "pass fresh_stats=true for current values."
         )
     out: dict[str, Any] = {"tables": rows, "note": note}
-    trunc = truncation_note(s, "table_sizes", limit, len(rows), schema)
+    trunc = _top_n_note(s, "table_sizes", limit, len(rows), schema)
     if trunc:
         out["truncated"] = True
         out["truncation"] = trunc
@@ -331,15 +364,18 @@ def index_sizes(s: Session, schema: str | None = None, limit: int = 30) -> dict[
         "indexes": rows,
         "note": "Sizes come from persistent InnoDB stats.",
     }
-    trunc = truncation_note(s, "index_sizes", limit, len(rows), schema)
+    trunc = _top_n_note(s, "index_sizes", limit, len(rows), schema)
     if trunc:
         out["truncated"] = True
         out["truncation"] = trunc
     return out
 
 
-def _fk_rows(s: Session, schema: str, tables: list[str]) -> list[dict[str, Any]]:
-    """Foreign key columns of ``tables`` (referencing side). Fail-soft: unreadable means none."""
+def _fk_rows(
+    s: Session, schema: str, tables: list[str], unread: set[str] | None = None
+) -> list[dict[str, Any]]:
+    """Foreign key columns of ``tables`` (referencing side). Fail-soft: unreadable means none,
+    and the schema lands in ``unread``."""
     marks = ", ".join(["%s"] * len(tables))
     try:
         return s.all(
@@ -350,10 +386,14 @@ def _fk_rows(s: Session, schema: str, tables: list[str]) -> list[dict[str, Any]]
             [schema, *tables],
         )
     except pymysql.err.MySQLError:
+        if unread is not None:
+            unread.add(schema)
         return []
 
 
-def _fk_backed(s: Session, tables: set[tuple[str, str]]) -> set[tuple[str, str, str]]:
+def _fk_backed(
+    s: Session, tables: set[tuple[str, str]], unread: set[str] | None = None
+) -> set[tuple[str, str, str]]:
     """Indexes in ``tables`` that are the only index serving a foreign key (see advisor).
 
     One foreign key read per 100 tables of a schema, and an index read only for tables that have
@@ -365,7 +405,7 @@ def _fk_backed(s: Session, tables: set[tuple[str, str]]) -> set[tuple[str, str, 
     backed: set[tuple[str, str, str]] = set()
     for sch, names in by_schema.items():
         for i in range(0, len(names), 100):
-            fks = _fk_rows(s, sch, names[i : i + 100])
+            fks = _fk_rows(s, sch, names[i : i + 100], unread)
             keyed = sorted({r["TABLE_NAME"] for r in fks if r.get("TABLE_NAME")})
             if not keyed:
                 continue
@@ -379,6 +419,8 @@ def _fk_backed(s: Session, tables: set[tuple[str, str]]) -> set[tuple[str, str, 
                     [sch, *keyed],
                 )
             except pymysql.err.MySQLError:
+                if unread is not None:
+                    unread.add(sch)
                 continue
             backed |= advisor.fk_backing_indexes(stats, fks)
     return backed
@@ -457,6 +499,7 @@ def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> di
     backed = _fk_backed(s, {(r["table_schema"], r["table_name"]) for r in rows})
     kept = [r for r in rows if (r["table_schema"], r["table_name"], r["index_name"]) not in backed]
     skipped = len(rows) - len(kept)
+    capped = len(rows) >= _UNUSED_ROW_CAP or len(candidates) >= _UNUSED_CANDIDATE_CAP
     rows = kept[:limit]
     for row in rows:
         advisor.with_safer_step(s.info, row)
@@ -468,7 +511,17 @@ def unused_indexes(s: Session, schema: str | None = None, limit: int = 50) -> di
         "indexes are never listed because they enforce constraints, nor is the only index "
         "serving a foreign key (the engine refuses to drop it). Counters reset on "
         "restart; an index used only by monthly jobs can look unused.",
+        "count": len(kept),
+        "truncated": capped or len(kept) > limit,
     }
+    if result["truncated"]:
+        advice = "The list is not complete; pass schema or a larger limit (max 1000) to see more."
+        if capped:
+            advice = (
+                "The scan stopped at its cap, so the list is not complete and count is a lower "
+                "bound; pass schema to narrow it."
+            )
+        result["truncation"] = {"rows_returned": len(rows), "advice": advice}
     if skipped:
         result["foreign_key_indexes_skipped"] = skipped
     removal_note = advisor.index_removal_advice(s.info)[1]
@@ -539,11 +592,15 @@ def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> di
         f"""SELECT t.TABLE_SCHEMA AS TABLE_SCHEMA, t.TABLE_NAME AS TABLE_NAME,
                    t.INDEX_NAME AS INDEX_NAME, t.NON_UNIQUE AS NON_UNIQUE,
                    t.SEQ_IN_INDEX AS SEQ_IN_INDEX, t.COLUMN_NAME AS COLUMN_NAME,
-                   t.SUB_PART AS SUB_PART, t.INDEX_TYPE AS INDEX_TYPE, t.NULLABLE AS NULLABLE
+                   t.SUB_PART AS SUB_PART, t.INDEX_TYPE AS INDEX_TYPE, t.NULLABLE AS NULLABLE,
+                   t.COLLATION AS COLLATION, {_hidden_column(s, "t")} AS IS_HIDDEN
             FROM information_schema.STATISTICS t
             WHERE t.TABLE_SCHEMA NOT IN ({_SYS_PLACEHOLDERS}){flt_t}
             ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME, t.INDEX_NAME, t.SEQ_IN_INDEX LIMIT {scap}""",
     )
+    stats_capped = len(stats) >= scap
+    if stats_capped:
+        stats = _drop_last_object(stats, ("TABLE_SCHEMA", "TABLE_NAME", "INDEX_NAME"))
     autoinc = scan(
         "auto_increment",
         tcap,
@@ -559,6 +616,12 @@ def schema_review(s: Session, schema: str | None = None, limit: int = 200) -> di
     )
     binlog = s.variables(["log_bin", "binlog_format", "read_only"])
     report = advisor.review_schema(tables, pk_less, stats, autoinc, limit, s.info)
+    if stats_capped or any(c["check"] == "schema_review.statistics" for c in skipped):
+        report["redundant_indexes"]["incomplete"] = True
+        report["redundant_indexes"]["note"] = (
+            "The index scan did not finish, so redundant indexes can be missing from this list; "
+            "pass schema to narrow it."
+        )
     report["findings"] = advisor.engine_review_findings(tables, s.info, binlog)
     report.update(_storage_report(s, tables, schema, limit))
     report["partitions"] = _partition_report(s, flt_t, sch_args, limit, notes, schema)
@@ -844,6 +907,7 @@ def _partition_report(
     note = truncation_note(s, "partitions", cap, len(rows), schema)
     if note:
         notes.append(note)
+        rows = _drop_last_object(rows, ("TABLE_SCHEMA", "TABLE_NAME"))
     return advisor.review_partitions(rows, limit)
 
 
@@ -915,9 +979,10 @@ def _guarded(label: str, fn: Callable[[], Any]) -> Any:
 
 def _table_indexes_detail(s: Session, schema: str, table: str, rows: int | None) -> dict[str, Any]:
     stats = s.all(
-        """SELECT INDEX_NAME AS index_name, NON_UNIQUE AS non_unique, SEQ_IN_INDEX AS seq,
+        f"""SELECT INDEX_NAME AS index_name, NON_UNIQUE AS non_unique, SEQ_IN_INDEX AS seq,
                   COLUMN_NAME AS column_name, SUB_PART AS sub_part, INDEX_TYPE AS index_type,
-                  CARDINALITY AS cardinality
+                  CARDINALITY AS cardinality, COLLATION AS key_order,
+                  {_hidden_column(s, "STATISTICS")} AS is_hidden
            FROM information_schema.STATISTICS
            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
            ORDER BY INDEX_NAME, SEQ_IN_INDEX LIMIT 2000""",
@@ -964,9 +1029,14 @@ def _table_indexes_detail(s: Session, schema: str, table: str, rows: int | None)
             },
         )
         col = str(r["column_name"]) if r["column_name"] is not None else "(expression)"
-        g["columns"].append(col + (f"({r['sub_part']})" if r["sub_part"] else ""))
+        col += f"({r['sub_part']})" if r["sub_part"] else ""
+        g["columns"].append(col + (" DESC" if r.get("key_order") == "D" else ""))
+        if r.get("is_hidden") == "YES":
+            g["visible"] = False
         g["cardinality"] = r["cardinality"]  # last column carries the whole-key cardinality
     uptime = int(_num(s.status(["Uptime"]).get("Uptime"))) if usage else None
+    unread: set[str] = set()
+    backed = _fk_backed(s, {(schema, table)}, unread) if usage else set()
     out: list[dict[str, Any]] = []
     for name, g in grouped.items():
         card = advisor._to_float(g["cardinality"])
@@ -978,13 +1048,18 @@ def _table_indexes_detail(s: Session, schema: str, table: str, rows: int | None)
             g["reads"], g["writes"] = reads, writes
             # same rule as unused_indexes: never UNIQUE, never PRIMARY
             g["unused_candidate"] = name != "PRIMARY" and not g["unique"] and int(_num(reads)) == 0
+            if (schema, table, name) in backed:
+                g["serves_foreign_key"] = True
+            if (schema, table, name) in backed or unread:
+                g["unused_candidate"] = False
             if g["unused_candidate"]:
                 step = advisor.safer_step(s.info, schema, table, name)
                 if step:
                     g["safer_step"] = step
         out.append(g)
     result: dict[str, Any] = {"available": True, "indexes": out, "observed_for_seconds": uptime}
-    notes = [n for n in (size_note, usage_note) if n]
+    fk_note = "foreign keys not readable: index removal advice withheld" if unread else None
+    notes = [n for n in (size_note, usage_note, fk_note) if n]
     if notes:
         result["notes"] = notes
     result["_stats"] = stats
@@ -1081,6 +1156,8 @@ def table_detail(s: Session, schema: str, table: str) -> dict[str, Any]:
     for label, value in (("schema", schema), ("table", table)):
         if not isinstance(value, str) or not value.strip() or len(value) > 256:
             raise ValueError(f"{label} must be a non-empty string")
+    if s.info.has_stats_expiry:
+        s.try_set("SET SESSION information_schema_stats_expiry = 0")  # fresh AUTO_INCREMENT
     head = s.all(
         """SELECT TABLE_SCHEMA AS table_schema, TABLE_NAME AS table_name, TABLE_TYPE AS table_type,
                   ENGINE AS engine, ROW_FORMAT AS row_format, TABLE_COLLATION AS collation,
@@ -1267,6 +1344,8 @@ def table_detail(s: Session, schema: str, table: str) -> dict[str, Any]:
             "SUB_PART": r["sub_part"],
             "INDEX_TYPE": r["index_type"],
             "NULLABLE": "",
+            "COLLATION": r.get("key_order"),
+            "IS_HIDDEN": r.get("is_hidden"),
         }
         for r in stats
     ]
@@ -1505,7 +1584,8 @@ def read_schema_snapshot(s: Session, schema: str | None = None) -> dict[str, Any
     stats = s.all(
         f"""SELECT x.TABLE_SCHEMA AS s, x.TABLE_NAME AS n, x.INDEX_NAME AS idx,
                    x.NON_UNIQUE AS non_unique, x.SEQ_IN_INDEX AS seq, x.COLUMN_NAME AS col,
-                   x.SUB_PART AS sub_part, x.INDEX_TYPE AS type
+                   x.SUB_PART AS sub_part, x.INDEX_TYPE AS type, x.COLLATION AS key_order,
+                   {_hidden_column(s, "x")} AS is_hidden
             FROM information_schema.STATISTICS x
             JOIN information_schema.TABLES t
               ON t.TABLE_SCHEMA = x.TABLE_SCHEMA AND t.TABLE_NAME = x.TABLE_NAME
@@ -1532,12 +1612,16 @@ def read_schema_snapshot(s: Session, schema: str | None = None) -> dict[str, Any
                 "index": key[1],
                 "unique": not int(_num(r["non_unique"], 1)),
                 "type": r.get("type"),
+                "hidden": r.get("is_hidden") == "YES",
                 "columns": [],
             },
         )
         col = str(r["col"]) if r["col"] is not None else "<expression>"
-        entry["columns"].append(f"{col}({r['sub_part']})" if r.get("sub_part") else col)
+        col = f"{col}({r['sub_part']})" if r.get("sub_part") else col
+        entry["columns"].append(f"{col} DESC" if r.get("key_order") == "D" else col)
     return {
+        "flavor": s.info.flavor,
+        "version": s.info.version,
         "tables": [{"table": f"{r['s']}.{r['n']}", "engine": r["engine"]} for r in tables],
         "columns": [
             {

@@ -85,18 +85,23 @@ def _index_groups(
                 "unique": int(r.get("NON_UNIQUE", 1)) == 0,
                 "type": str(r.get("INDEX_TYPE") or "BTREE").upper(),
                 "cols": [],
+                "desc": [],
                 "nullable": [],
+                # MySQL INVISIBLE or MariaDB IGNORED: the optimizer cannot use it
+                "hidden": str(r.get("IS_HIDDEN") or "").upper() == "YES",
             },
         )
         sub = r.get("SUB_PART")
         col = r.get("COLUMN_NAME") or f"(expression {r['INDEX_NAME']}#{r.get('SEQ_IN_INDEX')})"
         idx["cols"].append((col, int(sub) if sub not in (None, "") else None))
+        idx["desc"].append(str(r.get("COLLATION") or "").upper() == "D")
         idx["nullable"].append(str(r.get("NULLABLE") or "").upper() == "YES")
     return tables
 
 
-def _col_label(col: tuple[str, int | None]) -> str:
-    return col[0] if col[1] is None else f"{col[0]}({col[1]})"
+def _col_label(col: tuple[str, int | None], desc: bool = False) -> str:
+    label = col[0] if col[1] is None else f"{col[0]}({col[1]})"
+    return f"{label} DESC" if desc else label
 
 
 def _is_left_prefix(a: list[tuple[str, int | None]], b: list[tuple[str, int | None]]) -> bool:
@@ -205,9 +210,10 @@ def find_redundant_indexes(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any
     """Duplicate and left-prefix-redundant secondary indexes.
 
     rows come from information_schema.STATISTICS (TABLE_SCHEMA, TABLE_NAME, INDEX_NAME,
-    NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART, INDEX_TYPE). PRIMARY, FULLTEXT and
-    SPATIAL indexes are ignored. A UNIQUE index enforces a constraint, so it is only reported
-    when another index has exactly the same columns (and then only one of the pair).
+    NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART, INDEX_TYPE, COLLATION, IS_HIDDEN). PRIMARY,
+    FULLTEXT and SPATIAL indexes are ignored. Key direction must match, and an invisible or
+    ignored index never stands in for another one. A UNIQUE index enforces a constraint, so it is
+    only reported when another index has exactly the same columns (and then only one of the pair).
     """
     result: list[dict[str, Any]] = []
     for (schema, table), indexes in _index_groups(rows).items():
@@ -231,26 +237,35 @@ def find_redundant_indexes(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any
                     "table_schema": schema,
                     "table_name": table,
                     "index_name": name,
-                    "columns": [_col_label(c) for c in indexes[name]["cols"]],
+                    "columns": [
+                        _col_label(c, d)
+                        for c, d in zip(indexes[name]["cols"], indexes[name]["desc"], strict=True)
+                    ],
                     "unique": indexes[name]["unique"],
                     "redundant_with": other,
-                    "redundant_with_columns": [_col_label(c) for c in indexes[other]["cols"]],
+                    "redundant_with_columns": [
+                        _col_label(c, d)
+                        for c, d in zip(indexes[other]["cols"], indexes[other]["desc"], strict=True)
+                    ],
                     "reason": reason,
                 }
             )
 
-        # exact duplicates: keep the unique one (else the first by name), report the others
-        by_shape: dict[tuple[str, tuple[tuple[str, int | None], ...]], list[str]] = defaultdict(
-            list
-        )
+        # exact duplicates: keep a visible one, unique first (else by name), report the others
+        by_shape: dict[tuple[Any, ...], list[str]] = defaultdict(list)
         for n in names:
-            by_shape[(indexes[n]["type"], tuple(indexes[n]["cols"]))].append(n)
+            idx = indexes[n]
+            by_shape[(idx["type"], tuple(idx["cols"]), tuple(idx["desc"]))].append(n)
         for group in by_shape.values():
             if len(group) < 2:
                 continue
-            keep = next((n for n in group if indexes[n]["unique"]), group[0])
+            visible = [n for n in group if not indexes[n]["hidden"]]
+            if not visible:
+                continue
+            keep = next((n for n in visible if indexes[n]["unique"]), visible[0])
             for n in group:
-                if n != keep:
+                # a hidden UNIQUE index still enforces what a plain one does not
+                if n != keep and (indexes[keep]["unique"] or not indexes[n]["unique"]):
                     emit(n, keep, "duplicate")
 
         # left prefixes of a longer index with the same type; UNIQUE indexes are left alone
@@ -258,12 +273,13 @@ def find_redundant_indexes(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any
             if a in reported or indexes[a]["unique"]:
                 continue
             for b in names:
-                if a == b or b in reported:
+                if a == b or b in reported or indexes[b]["hidden"]:
                     continue
                 if indexes[a]["type"] != indexes[b]["type"]:
                     continue
                 ca, cb = indexes[a]["cols"], indexes[b]["cols"]
-                if len(ca) <= len(cb) and _is_left_prefix(ca, cb):
+                same_order = indexes[a]["desc"] == indexes[b]["desc"][: len(ca)]
+                if len(ca) <= len(cb) and same_order and _is_left_prefix(ca, cb):
                     emit(a, b, "left_prefix")
                     break
     return sorted(result, key=lambda r: (r["table_schema"], r["table_name"], r["index_name"]))
