@@ -39,16 +39,21 @@ def backup_findings(signals: dict[str, Any]) -> list[Finding]:
 
     retention = signals.get("retention") or {}
     days = _to_float(retention.get("days"))
-    purging = retention.get("auto_purge") is not False  # held back: old logs are still there
-    if purging and days is not None and days < MIN_RETENTION_DAYS:
+    if days is not None and days < MIN_RETENTION_DAYS:
+        source = retention.get("variable")
+        kept = f"{source} keeps binary logs for {days:.2f} days"
+        if retention.get("auto_purge") is False:  # held back: old logs are still there for now
+            kept = (
+                f"purge is held back now, but {source} limits binary logs to {days:.2f} days "
+                "once enough replicas are connected"
+            )
         out.append(
             make_finding(
                 "backup_retention_short",
                 "warning",
                 "backup",
                 "Binary log retention is under 3 days",
-                f"{retention.get('variable')} keeps binary logs for {days:.2f} days; a weekend "
-                "outage or a missed backup leaves no logs to roll forward from.",
+                f"{kept}; a weekend outage or a missed backup leaves no logs to roll forward from.",
                 "Keep at least as many days of binary logs as the longest gap between full "
                 "backups plus a margin (7 days is common); size the disk for it.",
             )

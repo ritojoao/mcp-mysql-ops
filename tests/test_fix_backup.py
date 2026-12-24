@@ -84,7 +84,8 @@ def test_mariadb_purge_held_back_without_enough_replicas():
     retention = report["retention"]
     assert retention["auto_purge"] is False and retention["days"] == 2.0
     assert "slave_connections_needed_for_purge = 1" in retention["note"]
-    assert "backup_retention_short" not in ids(report)
+    (short,) = [f for f in report["findings"] if f["id"] == "backup_retention_short"]
+    assert "held back" in str(short) and "keeps binary logs" not in str(short)
 
 
 @pytest.mark.parametrize(("needed", "connected"), [("0", "0"), ("1", "1")])
