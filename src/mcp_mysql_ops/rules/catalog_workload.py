@@ -13,7 +13,7 @@ RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "queries",
         "Statement runs without a usable index",
         "A digest executes mostly without an index (full scans).",
-        "Run query_review, then explain_digest on the digest.",
+        "Run query_review, then explain_digest on the digest (SELECT only).",
         "Add or adjust an index (index_advice suggests candidates) as a planned change.",
     ),
     "query_latency_regressed": (
@@ -24,7 +24,7 @@ RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "top_queries calls is at least twice the baseline average, with at least 20 "
         "executions in both. The baseline is the previous call in this server process.",
         "Run query_review again later and read the regression block; explain_digest on the "
-        "digest shows the current plan.",
+        "digest shows the current plan of a SELECT.",
         "Compare the plan with an earlier one, check for a dropped index, stale statistics, "
         "a plan flip after an upgrade or data growth, then fix as a planned change.",
     ),
@@ -33,7 +33,7 @@ RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "queries",
         "Statement examines far more rows than it returns",
         "The statement reads many more rows than it sends back, wasting I/O and CPU.",
-        "Run query_review and explain_digest on the digest.",
+        "Run query_review, then explain_digest on the digest (SELECT only).",
         "Add a selective index or rewrite the predicate.",
     ),
     "query_tmp_disk_tables": (
@@ -75,7 +75,7 @@ RAW: dict[str, tuple[str, str, str, str, str, str]] = {
         "One statement dominates total latency",
         "A single digest accounts for most of the workload time.",
         "Run top_queries ordered by total_latency.",
-        "Optimising this statement gives the largest gain; start with explain_digest.",
+        "Optimising this statement gives the largest gain; start with explain_digest (SELECT).",
     ),
     "slow_log_disabled": (
         "info",
